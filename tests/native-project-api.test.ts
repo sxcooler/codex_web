@@ -15,7 +15,7 @@ async function fixture(t:any,mode='normal'){
   const runtime=new Runtime({executable:process.execPath,args:[fileURLToPath(new URL('./fixtures/runtime-server.mjs',import.meta.url)),mode],cwd:dir,idleMs:60_000});
   const projects=new Projects(root),workspaces=await projects.list(),app=Fastify();
   app.setErrorHandler((error:any,_request,reply)=>reply.code(error.statusCode??500).send({error:error.message,code:error.code,partial:error.partial}));
-  registerApi(app,{dataDir:dir,runtime,projects,authenticated:()=>()=>true});
+  registerApi(app,{dataDir:dir,runtime,projects,authenticated:()=>()=>true});runtime.setViewerCount(1); // This HTTP fixture represents a visible client.
   t.after(async()=>{await app.close();await rm(dir,{recursive:true,force:true});});
   const rpc=async(method:string,params:any={})=>(await (runtime as any).getServer()).request(method,params);
   const post=(url:string,payload:any)=>app.inject({method:'POST',url,payload});
@@ -46,16 +46,16 @@ test('manual project assignment endpoints are retired without changing native me
   await f.rpc('fixture/native-thread',{threadId:'internal',status:{type:'idle'},thread:{parentThreadId:'parent'}});assert.equal((await f.post('/api/sessions/internal/project',{nativeProjectId:null})).statusCode,404);
 });
 
-test('an old installation upgrades its directory-based history automatically, including archives and missing Web metadata, without loading model turns',async t=>{
+test('foreground project refresh upgrades directory-based history, including archives and missing Web metadata, without loading model turns',async t=>{
  const f=await fixture(t),store=new MetadataStore(f.metadataPath);try{
  for(const [id,cwd] of [['legacy-web',f.root+'/dated/502'],['legacy-vscode',f.workspaces[1].path],['legacy-archive',f.workspaces[0].path],['internal',f.workspaces[0].path],['temporary',f.workspaces[0].path]])await f.rpc('fixture/native-thread',{threadId:id,status:{type:'notLoaded'},thread:{cwd,projectId:null,...(id==='internal'?{parentThreadId:'parent'}:{}),...(id==='temporary'?{ephemeral:true}:{})}});
  store.save('legacy-web',f.workspaces[0].path,'Legacy title');store.update('legacy-web',{favorite:true,hidden:true});const saved=store.get('legacy-web');
  await f.rpc('thread/archive',{threadId:'legacy-archive'});
  const ids=['legacy-web','legacy-vscode','legacy-archive'],read=(id:string)=>f.rpc('thread/read',{threadId:id,includeTurns:false});
- const before=await Promise.all(ids.map(read));await f.app.ready();
+ const before=await Promise.all(ids.map(read));await f.app.inject({method:'POST',url:'/api/projects/refresh',payload:{}});
  let current:any[]=[];const deadline=Date.now()+5000;
  do{current=await Promise.all(ids.map(read));if(current.every(row=>row.thread.projectId))break;await new Promise(r=>setTimeout(r,20));}while(Date.now()<deadline);
- assert.ok(current.every(row=>typeof row.thread.projectId==='string'),'Startup automatically fills all eligible legacy memberships');
+ assert.ok(current.every(row=>typeof row.thread.projectId==='string'),'Foreground refresh fills all eligible legacy memberships');
  const catalog=(await f.app.inject('/api/project-catalog')).json();
  for(let i=0;i<ids.length;i++){const expected=catalog.workspaces.find((row:any)=>row.workspaceId===f.workspaces[i===1?1:0].id).nativeProjectId;assert.equal(current[i].thread.projectId,expected);assert.equal(current[i].thread.cwd,before[i].thread.cwd);assert.equal(current[i].thread.name,before[i].thread.name);}
  assert.deepEqual(store.get('legacy-web'),saved);assert.equal((await read('internal')).thread.projectId,null);assert.equal((await read('temporary')).thread.projectId,null);

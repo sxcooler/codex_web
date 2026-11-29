@@ -23,7 +23,7 @@ Windows x64 和 Linux x64 glibc 可使用各自自带 Node 的便携包；首次
 
 “重启Codex”重启 Web 管理的 Codex 后台进程并刷新模型列表，不升级 CLI。“重启 Web 服务”暂时断开所有设备；目前仅支持项目启动脚本管理的 Windows 服务，要求同一用户已登录桌面。
 
-点击按钮后打开页内确认框，自动查询本机 Codex App Server 的全部已加载会话；存在运行任务、待审批、待输入，或活动状态无法核实时，不允许确认重启。历史会话无需删除，也无需逐个检查 Web 客户端。Web 重启复用 `scripts/windows/restart-server.ps1 -RequireIdle`，预检通过后延迟 90 秒执行；执行前会再次查询活动状态。页面提供“检查重启结果”，计划与结果记录位于 `.local/web/restart-latest.json` 及其指向的 `.result.json`、`.log`。
+点击按钮后打开页内确认框，自动查询本机 Codex App Server 的全部已加载会话。存在运行任务、待审批、待输入，或活动状态无法核实时，不允许确认重启。历史会话无需删除，也无需逐个检查 Web 客户端。设置页和 agent 均使用 `scripts/windows/restart-server.ps1 -RequireIdle`，桌面预检通过后默认等待 5 秒，执行前会再次查询活动状态。直接调用脚本时，可用 `-DelaySeconds` 指定 5 至 3600 秒。页面提供“检查重启结果”，计划与结果记录位于 `.local/web/restart-latest.json` 及其指向的 `.result.json`、`.log`。
 
 后台列表、历史与文件读取不阻碍显式重启，关闭时这些读取可能断开并由页面恢复。仍在提交任务或写入时应等待提交结束；任务启动、待审批／输入以及无法核实的状态继续受保护。详见[任务空闲重启规则](../design/2026-10-14-language-control-and-restart.md)。
 

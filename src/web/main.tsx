@@ -1,31 +1,35 @@
-import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import './style.css';
 import {LocaleProvider,useLocale} from './i18n/LocaleProvider.tsx';
 import {LanguageSelect} from './i18n/LanguageSelect.tsx';
 import {initialLocaleState} from './i18n/locale.ts';
 import {msg,type UiText} from './i18n/text.ts';
-import { submissionId, type Submission } from './submission.ts';
-import { api, setCsrfToken } from './api.ts';
+import { submissionId, submissionUnknown, type Submission } from './submission.ts';
+import { api, authenticationVersion, invalidateAuthentication, setCsrfToken, type ReadMode } from './api.ts';
+import {observeViewer,viewerAvailable,whenViewerAvailable} from './viewer.ts';
 import { PaneLayout, PaneSeparator, PaneToolbar, usePanes } from './PaneLayout.tsx';
 import { TurnOptions, type TurnSettings } from './TurnOptions.tsx';
-import { loadTurnSettings, rememberNewTaskSettings } from './turnSettings.ts';
+import {clearModelCatalog} from './modelCatalog.ts';
+import { followsLastTask, loadLocalTaskPermission, rememberTaskPermission } from './turnSettings.ts';
+import {isLastTaskSettings} from '../codex/last-task-settings.ts';
 import { Attachments, type Attachment } from './Attachments.tsx';
 import { Session } from './SessionView.tsx';
 import { GitPanel } from './GitPanel.tsx';
+import { DetachedFileDrafts, WorkspaceFileDrafts } from './WorkspaceFileActions.tsx';
 import { drafts } from './drafts.ts';
 import { releaseOnLeave,markSessionWrite,clearSessionWrite } from './handoff.ts';
 import { Settings } from './Settings.tsx';
 import { navigate,requestLeave } from './navigation.ts';
 import {readSendShortcut,shouldSubmit,readSessionSort,sessionSortKey,readSessionGrouping,writeSessionGrouping,sessionGroupingKey,readCollapsedProjects,writeCollapsedProjects,projectCollapseKey} from './preferences.ts';
 import {forwardSharedState,sharedStateEvent,type SharedStateChange} from './sharedState.ts';
-import {ProjectPicker,emptyCatalog,type ProjectCatalog} from './ProjectPicker.tsx';
+import {ProjectPicker,emptyCatalog,matchesWorkspaceRoot,projectRootKey,type ProjectCatalog} from './ProjectPicker.tsx';
 import {sessionGroups} from './sessionGroups.ts';
 import {notificationTarget,notificationFromRoute,consumedNotificationRoute,routeThreadId,type NotificationTarget} from '../codex/notificationTarget.ts';
 
 type Project = {id:string;name:string;path:string};
 type Json = Record<string, any>;
-type SessionRecovery='foreground'|'stream-ready'|'shared-update'|'manual';
+type SessionRecovery='foreground'|'shared-update'|'manual';
 const releasedNavigation=new Set<string>();
 const titleOf=(thread:Json,fallback:string)=>String(thread.name||thread.metadata?.web_title||thread.preview||fallback).replace(/\s+/g,' ').slice(0,80);
 const pretty=(value:unknown)=>typeof value==='string'?value:JSON.stringify(value,null,2);
@@ -54,6 +58,7 @@ function App() {
   const [loginExpired,setLoginExpired]=useState(false);
   const [route,setRoute]=useState(location.pathname+location.search),[projects,setProjects]=useState<Project[]>([]),[sessions,setSessions]=useState<Json[]>([]),[cursor,setCursor]=useState<string|null>(null);
   const [catalog,setCatalog]=useState<ProjectCatalog>(emptyCatalog);
+  const [projectsError,setProjectsError]=useState<UiText>('');
   const threadId=routeThreadId(route);
   const [notification,setNotification]=useState<(NotificationTarget&{token:number})|null>(()=>{const target=notificationFromRoute(location.pathname+location.search);return target?{...target,token:0}:null;});
   const notificationToken=useRef(0);
@@ -64,7 +69,6 @@ function App() {
   const searchPending=search.trim()!==searchTerm;
   const [sessionsPending,setSessionsPending]=useState(false),[sessionsLoading,setSessionsLoading]=useState(false),[sessionsError,setSessionsError]=useState<UiText>(''),sessionsRequest=useRef(0),sessionsController=useRef<AbortController|null>(null),sessionPages=useRef<{cursor?:string;result:Json}[]>([]),sessionsRefreshPending=useRef(false);
   const sessionsRecovery=useRef<SessionRecovery>('shared-update'),sessionsActiveRecovery=useRef<SessionRecovery|null>(null),sessionsWakeTimer=useRef<ReturnType<typeof setTimeout>|undefined>(undefined);
-  const sessionsNeedsRecovery=useRef(document.visibilityState!=='visible'),sessionsErrorRef=useRef(sessionsError);sessionsErrorRef.current=sessionsError;
   const [sessionSort,setSessionSort]=useState(readSessionSort),[forksPending,setForksPending]=useState(false),[forkReadsFailed,setForkReadsFailed]=useState(false);
   const [releaseStates,setReleaseStates]=useState<Record<string,Json>>({}),[archived,setArchived]=useState(false),[includeHidden,setIncludeHidden]=useState(false),routeRef=useRef(route);
   const bootstrap=useCallback(async()=>{try{const data=await api('/auth/session');setCsrfToken(data.csrfToken);setAuthenticated(data.authenticated);setLoginExpired(!!data.expired);setError('');}catch(e:any){setError(e);}},[]);
@@ -74,7 +78,7 @@ function App() {
   useEffect(()=>setShownCounts(new Map()),[searchTerm,archived,includeHidden]);
   const loadSessions=useCallback(async(nextCursor?:string,passive=false,fresh=false,recovery:SessionRecovery='shared-update')=>{
     if(searchPending)return;
-    if(document.visibilityState!=='visible'){sessionsRefreshPending.current=true;sessionsNeedsRecovery.current=true;sessionsRecovery.current=recovery;return;}
+    if(!viewerAvailable()){sessionsRefreshPending.current=true;sessionsRecovery.current=recovery;return;}
     if(passive&&sessionsController.current){if(recovery==='foreground'&&sessionsActiveRecovery.current==='foreground')return;sessionsRefreshPending.current=true;sessionsRecovery.current=recovery;return;}
     clearTimeout(sessionsWakeTimer.current);sessionsWakeTimer.current=undefined;sessionsRefreshPending.current=false;sessionsRecovery.current='shared-update';sessionsActiveRecovery.current=recovery;
     const query=new URLSearchParams({sortKey:sessionSort});if(includeHidden)query.set('includeHidden','true');if(archived)query.set('archived','true');if(searchTerm)query.set('searchTerm',searchTerm);
@@ -83,22 +87,23 @@ function App() {
     const request=++sessionsRequest.current;sessionsController.current?.abort();const controller=new AbortController();sessionsController.current=controller;setSessionsLoading(true);
     try {
       const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(40_000)]);
-      const readPage=async(cursor?:string)=>{const pageQuery=new URLSearchParams(query);pageQuery.set('recovery',recovery);if(cursor)pageQuery.set('cursor',cursor);if(fresh)pageQuery.set('refresh','true');return {cursor,result:await api('/sessions?'+pageQuery,undefined,signal)};};
+      const readPage=async(cursor?:string)=>{const pageQuery=new URLSearchParams(query);pageQuery.set('recovery',recovery);if(cursor)pageQuery.set('cursor',cursor);if(fresh)pageQuery.set('refresh','true');return {cursor,result:await api('/sessions?'+pageQuery,undefined,signal,recovery==='foreground'||recovery==='manual'||!passive?'foreground':'passive')};};
       let pages,resetPages=false;
       try{pages=await Promise.all(pageCursors.map(readPage));}catch(e:any){if(e.data?.code!=='SESSION_CURSOR_INVALID'||!pageCursors.some(Boolean))throw e;pages=[await readPage()];resetPages=true;}
       if(request!==sessionsRequest.current)return;
-      if(pages.some(page=>page.result.pending)){setSessionsPending(true);setSessionsError(msg('app.pendingSync'));sessionsNeedsRecovery.current=true;return;}
+      if(pages.some(page=>page.result.deferred)){return;}
+      if(pages.some(page=>page.result.pending)){setSessionsPending(true);setSessionsError(msg('app.pendingSync'));return;}
       setSessionsPending(false);
       const nextPages=nextCursor&&!resetPages?[...sessionPages.current,...pages]:pages,rows=new Map<string,Json>();
       for(const page of nextPages)for(const item of page.result.data)if(!rows.has(item.id))rows.set(item.id,item);
       const data=[...rows.values()];sessionPages.current=nextPages;
       const failedPage=nextPages.find(page=>page.result.stale||page.result.error);
-      sessionsNeedsRecovery.current=!!failedPage;
+
       setSessionsError(failedPage?msg('app.syncFailed',failedPage.result.error?.message||msg('app.sharedPending')):'');
       setReleaseStates(old=>({...old,...Object.fromEntries(data.filter(item=>item.release).map(item=>[item.id,{...item.release,status:item.release.handoffReady?'released':item.release.requested?'pending':'skipped'}]))}));
       setSessions(data);setCursor(nextPages.at(-1)!.result.nextCursor);
       setForksPending(nextPages.some(page=>!!page.result.forksPending));setForkReadsFailed(nextPages.some(page=>!!page.result.forkReadsFailed));
-    }catch(e:any){if(request===sessionsRequest.current&&!controller.signal.aborted){sessionsNeedsRecovery.current=true;setSessionsPending(false);setSessionsError(msg('app.syncFailed',e));}}
+    }catch(e:any){if(request===sessionsRequest.current&&!controller.signal.aborted){setSessionsPending(false);setSessionsError(msg('app.syncFailed',e));}}
     finally{if(request===sessionsRequest.current){sessionsController.current=null;sessionsActiveRecovery.current=null;setSessionsLoading(false);if(sessionsRefreshPending.current){sessionsRefreshPending.current=false;void latestLoadSessions.current(undefined,true,false,sessionsRecovery.current);}}}
   },[includeHidden,archived,sessionSort,searchTerm,searchPending]);
   const latestLoadSessions=useRef(loadSessions);latestLoadSessions.current=loadSessions;
@@ -110,26 +115,85 @@ function App() {
   useEffect(()=>{const changed=()=>setCollapsedProjects(readCollapsedProjects());const storage=(event:StorageEvent)=>{if(event.key===projectCollapseKey||event.key===null)changed();};window.addEventListener('project-collapse-changed',changed);window.addEventListener('storage',storage);return()=>{window.removeEventListener('project-collapse-changed',changed);window.removeEventListener('storage',storage);};},[]);
   useEffect(()=>{const changed=()=>setSessionGrouping(readSessionGrouping());const storage=(event:StorageEvent)=>{if(event.key===sessionGroupingKey||event.key===null)changed();};window.addEventListener('session-grouping-changed',changed);window.addEventListener('storage',storage);return()=>{window.removeEventListener('session-grouping-changed',changed);window.removeEventListener('storage',storage);};},[]);
   useEffect(()=>{const changed=()=>{const value=readSessionSort();if(value===sessionSort)return;++sessionsRequest.current;sessionsController.current?.abort();sessionsController.current=null;sessionsRefreshPending.current=false;setCursor(null);setSessionSort(value);};const storage=(event:StorageEvent)=>{if(event.key===sessionSortKey||event.key===null)changed();};window.addEventListener('session-sort-changed',changed);window.addEventListener('storage',storage);return()=>{window.removeEventListener('session-sort-changed',changed);window.removeEventListener('storage',storage);};},[sessionSort]);
-  const catalogRequest=useRef(0);
-  const loadCatalog=useCallback(async()=>{const request=++catalogRequest.current;try{const value=await api('/project-catalog');if(!Array.isArray(value.projects)||!Array.isArray(value.workspaces))throw Object.assign(new Error('原生项目目录响应无效，归属待确认。'),{i18n:msg('app.catalogInvalid')});if(request===catalogRequest.current)setCatalog(value);}catch(e:any){if(request===catalogRequest.current)setCatalog(old=>({...old,state:'unavailable',error:e}));}},[]);
-  const retryProject=async(id:string)=>{try{setCatalog(await api('/project-catalog/'+encodeURIComponent(id)+'/retry',{}));}catch(e:any){setError(e);await loadCatalog();}};
+  const catalogRequest=useRef(0),catalogController=useRef<AbortController|null>(null),catalogPending=useRef(false),projectsAuthenticated=useRef(false);
+  const projectRetries=useRef<AbortController|null>(null);
+  const scan=useRef<{controller:AbortController;deadline:number;phase:'scan'|'read'}|null>(null);
+  const [catalogVerified,setCatalogVerified]=useState(false),[verifiedWorkRoot,setVerifiedWorkRoot]=useState<string|null>(null),[projectsReread,setProjectsReread]=useState(false),[projectsRefreshError,setProjectsRefreshError]=useState<UiText>('');
+  projectsAuthenticated.current=!!authenticated;
+  const cancelCatalog=useCallback(()=>{++catalogRequest.current;catalogController.current?.abort();catalogController.current=null;catalogPending.current=false;setCatalogVerified(false);setVerifiedWorkRoot(null);},[]);
+  const loadCatalog=useCallback(async(readMode:ReadMode='foreground',deadline=Date.now()+30_000,reconcile=true)=>{
+    if(!projectsAuthenticated.current)return;
+    if(!viewerAvailable()){catalogPending.current=true;return;}
+    if(scan.current?.phase==='scan'||readMode==='passive'&&catalogController.current){catalogPending.current=true;return;}
+    cancelCatalog();const request=catalogRequest.current,controller=new AbortController();catalogController.current=controller;
+    const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(Math.max(0,deadline-Date.now()))]);
+    try{
+      const [native,local]=await Promise.allSettled([
+        api('/project-catalog',undefined,signal,readMode).then(value=>{if(!value.deferred&&(!Array.isArray(value.projects)||!value.projects.every((project:any)=>project&&typeof project.id==='string'&&typeof project.name==='string'&&Array.isArray(project.roots)&&project.roots.every((root:any)=>root&&typeof root.path==='string'&&(root.workspaceId===null||typeof root.workspaceId==='string')&&typeof root.available==='boolean'))||!Array.isArray(value.workspaces)||!value.workspaces.every((workspace:any)=>workspace&&typeof workspace.workspaceId==='string'&&typeof workspace.status==='string')))throw Object.assign(new Error('Invalid project catalog'),{i18n:msg('app.catalogInvalid')});return value;}),
+        api('/projects',undefined,signal,readMode).then(value=>{if(!value.deferred&&(!Array.isArray(value.projects)||!value.projects.every((project:any)=>project&&typeof project.id==='string'&&typeof project.name==='string'&&typeof project.path==='string')))throw Object.assign(new Error('Invalid workspace list'),{i18n:msg('app.catalogInvalid')});if(request===catalogRequest.current&&projectsAuthenticated.current&&!signal.aborted&&!value.stale&&!value.deferred&&typeof value.workRoot==='string'&&value.workRoot.trim())setVerifiedWorkRoot(value.workRoot);return value;})
+      ]);
+      if(request!==catalogRequest.current||!projectsAuthenticated.current||controller.signal.aborted)return;
+      if(native.status==='rejected')setCatalog(old=>({...old,state:'unavailable',error:native.reason}));
+      else if(!native.value.deferred)setCatalog(native.value);
+      if(local.status==='rejected')setProjectsError(local.reason);
+      else if(!local.value.deferred){const value=local.value;setProjects(value.projects);setWorkRoot(typeof value.workRoot==='string'?value.workRoot:null);setDesktopProjectlessRoot(typeof value.desktopProjectlessRoot==='string'?value.desktopProjectlessRoot:null);setProjectsError('');}
+      const sourcesComplete=native.status==='fulfilled'&&local.status==='fulfilled'&&native.value.state==='ready'&&!native.value.stale&&!native.value.deferred&&!local.value.stale&&!local.value.deferred;
+      const rootsMatch=sourcesComplete&&native.value.projects.every((project:any)=>project.roots.every((root:any)=>!root.available||local.value.projects.some((workspace:Project)=>matchesWorkspaceRoot(root,workspace))));
+      const complete=sourcesComplete&&rootsMatch;
+      if(sourcesComplete&&!rootsMatch&&reconcile)catalogPending.current=true;
+      setCatalogVerified(sourcesComplete);setProjectsReread(!complete);
+      if(complete){setProjectsRefreshError('');scan.current=null;}
+      else setProjectsRefreshError(old=>old||msg('app.catalogUnconfirmed'));
+    }finally{
+      if(catalogController.current!==controller)return;
+      catalogController.current=null;
+      if(catalogPending.current){catalogPending.current=false;if(Date.now()<deadline)void loadCatalog('passive',deadline,false);else{scan.current=null;setProjectsReread(true);setProjectsRefreshError(msg('app.catalogUnconfirmed'));}}
+      else if(scan.current?.phase==='read')scan.current=null;
+    }
+  },[cancelCatalog]);
+  const retryProject=async(id:string)=>{
+    cancelCatalog();const request=catalogRequest.current,authentication=projectRetries.current??=new AbortController();
+    try{await api('/project-catalog/'+encodeURIComponent(id)+'/retry',{},AbortSignal.any([authentication.signal,AbortSignal.timeout(30_000)]));}
+    catch(e:any){if(request===catalogRequest.current&&projectsAuthenticated.current&&!authentication.signal.aborted)setError(e);}
+    finally{if(request===catalogRequest.current&&!authentication.signal.aborted)await loadCatalog();}
+  };
   useEffect(()=>{if(!authenticated)return;let timer:ReturnType<typeof setTimeout>|undefined;
-    const schedule=()=>{if(document.visibilityState!=='visible'||timer)return;timer=setTimeout(()=>{timer=undefined;void loadCatalog();},100);};
-    const changed=(event:Event)=>{if(['ready','project-catalog-invalidated'].includes((event as CustomEvent<SharedStateChange>).detail.kind))schedule();};
-    window.addEventListener(sharedStateEvent,changed);window.addEventListener('focus',schedule);window.addEventListener('online',schedule);window.addEventListener('pageshow',schedule);document.addEventListener('visibilitychange',schedule);
-    return()=>{clearTimeout(timer);window.removeEventListener(sharedStateEvent,changed);window.removeEventListener('focus',schedule);window.removeEventListener('online',schedule);window.removeEventListener('pageshow',schedule);document.removeEventListener('visibilitychange',schedule);};
-  },[authenticated,loadCatalog]);
-  const loadProjects=useCallback(async()=>{try{const result=await api('/projects');setProjects(result.projects);setWorkRoot(typeof result.workRoot==='string'?result.workRoot:null);setDesktopProjectlessRoot(typeof result.desktopProjectlessRoot==='string'?result.desktopProjectlessRoot:null);}catch(e:any){setError(e);}},[]);
-  const refreshProjects=async()=>{setProjectsRefreshing(true);try{const result=await api('/projects/refresh',{});setProjects(result.projects);setWorkRoot(typeof result.workRoot==='string'?result.workRoot:null);setDesktopProjectlessRoot(typeof result.desktopProjectlessRoot==='string'?result.desktopProjectlessRoot:null);}catch(e:any){setError(e);}finally{setProjectsRefreshing(false);await loadCatalog();}};
-  const load=useCallback(async()=>{await Promise.all([loadProjects(),refreshSessions()]);},[loadProjects,refreshSessions]);
-  useEffect(()=>{void bootstrap();const change=()=>{const next=location.pathname+location.search,oldId=routeThreadId(routeRef.current),nextId=routeThreadId(next);if(oldId&&oldId!==nextId){if(releasedNavigation.has(oldId))releasedNavigation.delete(oldId);else void releaseLeft(oldId);}routeRef.current=next;setRoute(next);const target=notificationFromRoute(next);setNotification(target?{...target,token:++notificationToken.current}:null);setNotice('');};const lost=()=>{drafts.clear();setLoginExpired(true);setAuthenticated(false);};window.addEventListener('popstate',change);window.addEventListener('auth-lost',lost);return()=>{window.removeEventListener('popstate',change);window.removeEventListener('auth-lost',lost);};},[bootstrap,releaseLeft]);
+    const cancel=()=>{clearTimeout(timer);timer=undefined;cancelCatalog();if(scan.current){const pending=scan.current;scan.current=null;pending.controller.abort();setProjectsRefreshing(false);setProjectsReread(true);setProjectsRefreshError(msg(pending.phase==='scan'?'app.catalogScanUnknown':'app.catalogUnconfirmed'));}};
+    const unwatch=observeViewer(initial=>{
+      if(initial)void loadCatalog();
+      else if(catalogPending.current&&!catalogController.current){
+        const pendingScan=scan.current;
+        void loadCatalog(pendingScan?.phase==='read'?'foreground':'passive',pendingScan?.deadline);
+      }
+    });
+    const changed=(event:Event)=>{
+      if((event as CustomEvent<SharedStateChange>).detail.kind!=='project-catalog-invalidated')return;
+      ++catalogRequest.current;setCatalogVerified(false);setVerifiedWorkRoot(null);
+      if(!viewerAvailable()||catalogController.current||scan.current?.phase==='scan'){catalogPending.current=true;return;}
+      if(!timer)timer=setTimeout(()=>{timer=undefined;void loadCatalog('passive');},100);
+    };
+    window.addEventListener(sharedStateEvent,changed);
+    return()=>{projectRetries.current?.abort();projectRetries.current=null;unwatch();cancel();window.removeEventListener(sharedStateEvent,changed);};
+  },[authenticated,loadCatalog,cancelCatalog]);
+  const refreshProjects=async()=>{
+    if(scan.current?.phase==='scan')return;
+    cancelCatalog();
+    if(projectsReread||scan.current?.phase==='read'){await loadCatalog('foreground',scan.current?.deadline??Date.now()+30_000);return;}
+    const controller=new AbortController(),deadline=Date.now()+30_000,signal=AbortSignal.any([controller.signal,AbortSignal.timeout(30_000)]),operation={controller,deadline,phase:'scan' as 'scan'|'read'};
+    scan.current=operation;setProjectsRefreshing(true);setProjectsRefreshError('');
+    try{await api('/projects/refresh',{},signal);if(scan.current!==operation)return;operation.phase='read';setProjectsRefreshing(false);await loadCatalog('foreground',deadline);}
+    catch(e:any){if(scan.current!==operation)return;scan.current=null;setProjectsRefreshing(false);setProjectsReread(true);setProjectsRefreshError(msg('app.catalogScanUnknown'));}
+  };
+  const load=useCallback(async()=>{await Promise.all([loadCatalog(),refreshSessions()]);},[loadCatalog,refreshSessions]);
+  useEffect(()=>{void bootstrap();const change=()=>{const next=location.pathname+location.search,oldId=routeThreadId(routeRef.current),nextId=routeThreadId(next);if(oldId&&oldId!==nextId){if(releasedNavigation.has(oldId))releasedNavigation.delete(oldId);else void releaseLeft(oldId);}routeRef.current=next;setRoute(next);const target=notificationFromRoute(next);setNotification(target?{...target,token:++notificationToken.current}:null);setNotice('');};const lost=()=>{invalidateAuthentication();projectsAuthenticated.current=false;projectRetries.current?.abort();cancelCatalog();scan.current?.controller.abort();scan.current=null;drafts.clear();setLoginExpired(true);setAuthenticated(false);};window.addEventListener('popstate',change);window.addEventListener('auth-lost',lost);return()=>{window.removeEventListener('popstate',change);window.removeEventListener('auth-lost',lost);};},[bootstrap,releaseLeft,cancelCatalog]);
   useEffect(()=>{
     if(!('serviceWorker' in navigator))return;
     const receive=(event:MessageEvent)=>{
       const source=event.source as ServiceWorker|null;let trusted=false;try{const url=new URL(source?.scriptURL??'');trusted=url.origin===location.origin&&url.pathname==='/sw.js';}catch{}
       if(!trusted)return;
-      if(event.data?.type==='codex-notification-route'){
-        event.ports[0]?.postMessage({type:'codex-notification-route',threadId:routeThreadId(location.pathname)});event.ports[0]?.close();return;
+      if(event.data?.type==='codex-notification-route'||event.data?.type==='codex-notification-view'){
+        const viewing=event.data.type==='codex-notification-route'||authenticated&&document.visibilityState==='visible'&&document.hasFocus();
+        event.ports[0]?.postMessage({type:event.data.type,threadId:viewing?routeThreadId(location.pathname):null});event.ports[0]?.close();return;
       }
       if(event.data?.type!=='codex-notification-target')return;
       const target=notificationTarget(event.data.target);if(!target||target.threadId!==routeThreadId(location.pathname))return;
@@ -142,7 +206,7 @@ function App() {
     navigator.serviceWorker.addEventListener('message',receive);navigator.serviceWorker.startMessages();let disposed=false;
     void navigator.serviceWorker.getRegistration().then(registration=>{if(!disposed)registration?.active?.postMessage({type:'codex-notification-ready'});}).catch(()=>{});
     return()=>{disposed=true;navigator.serviceWorker.removeEventListener('message',receive);};
-  },[]);
+  },[authenticated]);
   const consumeNotification=useCallback((target:NotificationTarget&{token:number})=>{
     if(target.token!==notificationToken.current)return;
     const next=consumedNotificationRoute(location.pathname+location.search+location.hash,target);if(next===null)return;
@@ -151,48 +215,47 @@ function App() {
   },[]);
   useEffect(()=>{
     if(!authenticated)return;
-    let timer:number|undefined,lastRenewed=0,disposed=false;
-    const renew=()=>{timer=undefined;lastRenewed=Date.now();void api('/auth/renew',{}).catch(e=>{if(!disposed&&e.status===401)window.dispatchEvent(new Event('auth-lost'));});};
+    let timer:number|undefined,lastRenewed=0;
+    const renew=()=>{timer=undefined;lastRenewed=Date.now();void api('/auth/renew',{}).catch(()=>{});};
     // Coalesce activity to one request per minute, including the final interaction; polling and SSE never renew.
     const activity=(event:Event)=>{if(!event.isTrusted||document.visibilityState!=='visible'||timer!==undefined)return;const delay=Math.max(0,60_000-(Date.now()-lastRenewed));if(delay)timer=window.setTimeout(renew,delay);else renew();};
     const events=['pointerdown','pointermove','keydown','input','wheel','touchmove'];
     for(const event of events)window.addEventListener(event,activity,{passive:true,capture:true});
-    return()=>{disposed=true;clearTimeout(timer);for(const event of events)window.removeEventListener(event,activity,true);};
+    return()=>{clearTimeout(timer);for(const event of events)window.removeEventListener(event,activity,true);};
   },[authenticated]);
-  useEffect(()=>{if(authenticated){void loadProjects();void loadCatalog();}else{setProjects([]);setCatalog(emptyCatalog);}},[authenticated,loadProjects]);
-  useEffect(()=>{setCursor(null);if(authenticated)void loadSessions(undefined,false,false,'foreground');else{drafts.clear();cancelList();}},[authenticated,loadSessions]);
+  useEffect(()=>{if(authenticated)return;clearModelCatalog();setProjects([]);setCatalog(emptyCatalog);setProjectsError('');setProjectsRefreshError('');setProjectsReread(false);setProjectsRefreshing(false);setCatalogVerified(false);setWorkRoot(null);setDesktopProjectlessRoot(null);},[authenticated]);
+  useEffect(()=>{setCursor(null);if(authenticated)return whenViewerAvailable(()=>void loadSessions(undefined,true,false,'foreground'));drafts.clear();cancelList();},[authenticated,loadSessions]);
   useEffect(()=>{
     if(!authenticated)return;
     const schedule=(recovery:SessionRecovery)=>{
       if(recovery==='foreground'||sessionsRecovery.current!=='foreground')sessionsRecovery.current=recovery;
-      if(document.visibilityState!=='visible'){sessionsRefreshPending.current=true;sessionsNeedsRecovery.current=true;return;}
+      if(!viewerAvailable()){sessionsRefreshPending.current=true;return;}
       if(sessionsWakeTimer.current!==undefined)return;
       sessionsWakeTimer.current=setTimeout(()=>{sessionsWakeTimer.current=undefined;void latestLoadSessions.current(undefined,true,false,sessionsRecovery.current);},100);
     };
-    const wake=(event?:Event)=>{if(document.visibilityState==='visible'&&!(sessionsController.current&&sessionsActiveRecovery.current==='foreground')&&(sessionsNeedsRecovery.current||sessionsRefreshPending.current||sessionsErrorRef.current||(event as PageTransitionEvent|undefined)?.persisted))schedule('foreground');};
-    const offline=()=>{sessionsNeedsRecovery.current=true;};
-    const visibility=()=>{
-      if(document.visibilityState==='visible'){wake();return;}
-      clearTimeout(sessionsWakeTimer.current);sessionsWakeTimer.current=undefined;++sessionsRequest.current;sessionsController.current?.abort();sessionsController.current=null;sessionsRefreshPending.current=true;sessionsNeedsRecovery.current=true;sessionsRecovery.current='foreground';setSessionsLoading(false);
+    const unwatch=observeViewer(()=>{
+      if(sessionsRefreshPending.current&&!sessionsController.current)schedule(sessionsRecovery.current);
+    });
+    const change=(event:Event)=>{
+      const {kind,value}=(event as CustomEvent<SharedStateChange>).detail;
+      if(kind==='sessions'&&Number.isSafeInteger(value?.revision))schedule('shared-update');
     };
-    const change=(event:Event)=>{const {kind,value}=(event as CustomEvent<SharedStateChange>).detail;if(kind==='ready')schedule('stream-ready');else if(kind==='sessions'&&Number.isSafeInteger(value?.revision))schedule('shared-update');};
     window.addEventListener(sharedStateEvent,change);
-    window.addEventListener('focus',wake);window.addEventListener('pageshow',wake);window.addEventListener('online',wake);window.addEventListener('offline',offline);document.addEventListener('visibilitychange',visibility);
-    return()=>{clearTimeout(sessionsWakeTimer.current);sessionsWakeTimer.current=undefined;window.removeEventListener(sharedStateEvent,change);window.removeEventListener('focus',wake);window.removeEventListener('pageshow',wake);window.removeEventListener('online',wake);window.removeEventListener('offline',offline);document.removeEventListener('visibilitychange',visibility);};
+    return()=>{unwatch();clearTimeout(sessionsWakeTimer.current);sessionsWakeTimer.current=undefined;window.removeEventListener(sharedStateEvent,change);};
   },[authenticated]);
   useEffect(()=>{
     if(!authenticated||threadId)return;
-    let disposed=false,checking=false;
-    const source=new EventSource('/api/state/events'),detach=forwardSharedState(source);
-    source.onerror=()=>{if(disposed||checking)return;checking=true;void api('/auth/session').then(state=>{if(disposed)return;setCsrfToken(state.csrfToken);if(!state.authenticated)window.dispatchEvent(new Event('auth-lost'));}).catch(()=>{}).finally(()=>{checking=false;});};
-    return()=>{disposed=true;detach();source.close();};
+    let source:EventSource|undefined,detach:(()=>void)|undefined;
+    const close=()=>{detach?.();detach=undefined;source?.close();source=undefined;};
+    const connect=()=>{close();source=new EventSource('/api/state/events');detach=forwardSharedState(source,connect);};
+    return observeViewer(connect,close);
   },[authenticated,threadId]);
   if(authenticated===null)return <main className="login"><Brand/><p>{t('app.connecting')}</p><ErrorBox error={error}/>{error?<button onClick={()=>void bootstrap()}>{t('app.reconnect')}</button>:null}</main>;
   if(!authenticated)return <Login expired={loginExpired} onLogin={()=>void bootstrap()}/>;
   const sessionTime=(thread:Json)=>Number(sessionSort==='created_at'?thread.createdAt:thread.recencyAt??thread.createdAt)||0;
   const orderedSessions=[...sessions].sort((a,b)=>Number(!!b.metadata?.favorite)-Number(!!a.metadata?.favorite)||sessionTime(b)-sessionTime(a)||String(a.id).localeCompare(String(b.id)));
   const groups=sessionGrouping!=='flat'?sessionGroups(orderedSessions,projects,workRoot,desktopProjectlessRoot,catalog):[{key:'flat',name:'',path:'',items:orderedSessions}];
-  return <PaneLayout className="shell">
+  return <WorkspaceFileDrafts key={authenticationVersion()}><PaneLayout className="shell" viewKey={threadId??''}>
     <aside className="sidebar" id="left-sidebar" aria-label={t('app.sidebar')}><Brand/><a className="primary new-task" href="/" onClick={event=>{if(event.defaultPrevented||event.button||event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;event.preventDefault();navigate('/');}}>{t('app.newTask')}</a>
       <div className="side-section"><span className="muted">{t('app.recent')}</span><button className="quiet" aria-label={t('app.refreshSessions')} disabled={sessionsLoading} onClick={()=>{setShownCounts(new Map());void loadSessions(undefined,false,true,'manual');}}>{sessionsLoading?t('common.refreshing'):t('common.refresh')}</button></div>
       <div className="session-search"><input type="search" aria-label={t('app.search')} placeholder={t('app.search')} maxLength={200} value={search} onChange={e=>{if(e.target.value.trim()!==search.trim())cancelList();setSearch(e.target.value);}}/>{search?<button type="button" className="quiet" aria-label={t('app.clearSearch')} onClick={()=>{if(search.trim())cancelList();setSearch('');setSearchTerm('');}}>×</button>:null}</div>
@@ -203,9 +266,9 @@ function App() {
       <div className="side-footer"><a href="/settings" onClick={event=>{if(event.defaultPrevented||event.button||event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;event.preventDefault();navigate('/settings');}}>{t('app.settings')}</a><button onClick={()=>requestLeave(async()=>{try{await api('/auth/logout',{});setAuthenticated(false);}catch(e:any){setError(e);}})}>{t('app.logout')}</button></div>
     </aside>
     <PaneSeparator side="left"/>
-    <div className="workspace">{!threadId?<PaneToolbar/>:null}<div className="workspace-content" tabIndex={-1}>{threadId?<Session catalog={catalog} projects={projects} workRoot={workRoot} desktopProjectlessRoot={desktopProjectlessRoot} key={threadId} id={threadId} notification={notification?.threadId===threadId?notification:undefined} onNotificationHandled={consumeNotification} onChanged={refreshSessions} onReleased={()=>{clearSessionWrite(threadId);releasedNavigation.add(threadId);navigate('/',true);setNotice(msg('app.released'));}}/>:route.split('?')[0]==='/settings'?<Settings route={route} projects={projects} onChanged={()=>setAuthenticated(false)}/>:<Home catalog={catalog} workRoot={workRoot} onRetryProject={retryProject} key={route} projects={projects} onRefreshProjects={refreshProjects} projectsRefreshing={projectsRefreshing} onChanged={load} onLeaveThread={releaseLeft} onNotice={setNotice}/>}</div></div>
-    <div className="app-notifications" aria-label={t('app.notices')}>{error?<AppNotice message={error} label={t('app.closeError')} error onClose={()=>setError('')}/>:null}{sessionsError?<AppNotice message={sessionsError} label={t('app.closeSync')} error={!sessionsPending} onClose={()=>setSessionsError('')}/>:null}{notice?<AppNotice message={notice} label={t('app.closeSuccess')} onClose={()=>setNotice('')}/>:null}</div>
-  </PaneLayout>;
+    <div className="workspace">{!threadId?<PaneToolbar/>:null}<div className="workspace-content" tabIndex={-1}>{threadId?<Session catalog={catalog} projects={projects} workRoot={workRoot} desktopProjectlessRoot={desktopProjectlessRoot} key={threadId} id={threadId} notification={notification?.threadId===threadId?notification:undefined} onNotificationHandled={consumeNotification} onChanged={refreshSessions} onReleased={()=>{clearSessionWrite(threadId);releasedNavigation.add(threadId);navigate('/',true);setNotice(msg('app.released'));}}/>:route.split('?')[0]==='/settings'?<Settings route={route} projects={projects} onChanged={()=>setAuthenticated(false)}/>:<Home catalog={catalog} projectsReady={catalogVerified&&!projectsError} verifiedWorkRoot={verifiedWorkRoot} onRetryProject={retryProject} key={route} projects={projects} onRefreshProjects={refreshProjects} projectsRefreshing={projectsRefreshing} projectsReread={projectsReread} projectsRefreshError={projectsRefreshError} onChanged={load} onLeaveThread={releaseLeft} onNotice={setNotice}/>}</div></div>
+    <div className="app-notifications" aria-label={t('app.notices')}><ErrorBox error={projectsError}/>{error?<AppNotice message={error} label={t('app.closeError')} error onClose={()=>setError('')}/>:null}{sessionsError?<AppNotice message={sessionsError} label={t('app.closeSync')} error={!sessionsPending} onClose={()=>setSessionsError('')}/>:null}{notice?<AppNotice message={notice} label={t('app.closeSuccess')} onClose={()=>setNotice('')}/>:null}<DetachedFileDrafts/></div>
+  </PaneLayout></WorkspaceFileDrafts>;
 }
 
 function SessionMenu({thread,archived,onChanged,onArchive}:{thread:Json;archived:boolean;onChanged:(hiddenId?:string)=>Promise<void>;onArchive:(id:string,archived:boolean)=>Promise<void>}){
@@ -224,8 +287,22 @@ function Login({onLogin,expired}:{onLogin:()=>void;expired:boolean}) {
   return <main className="login"><Brand/><h1>{t('app.login.heading')}</h1><p className="muted">{t('app.login.description')}</p>{expired?<p role="status" className="notice">{t('app.login.expired')}</p>:null}<form onSubmit={submit}><label>{t('app.login.password')}<input type="password" autoComplete="current-password" required minLength={12} maxLength={256} value={password} onChange={e=>setPassword(e.target.value)}/></label><ErrorBox error={error}/><button className="primary" disabled={busy}>{busy?t('app.login.busy'):t('app.login.submit')}</button></form><p className="muted small">{t('app.login.network')}</p><LanguageSelect/></main>;
 }
 
-function Home({catalog,workRoot,onRetryProject,projects,onRefreshProjects,projectsRefreshing,onChanged,onLeaveThread,onNotice}:{catalog:ProjectCatalog;workRoot:string|null;onRetryProject:(id:string)=>void;projects:Project[];onRefreshProjects:()=>Promise<void>;projectsRefreshing:boolean;onChanged:()=>Promise<void>;onLeaveThread:(id:string)=>Promise<void>;onNotice:(notice:UiText)=>void}) {
-  const panes=usePanes(),{t}=useLocale();
+function ProjectDirectoryHint({description,reserveHeight}:{description?:string;reserveHeight:boolean}) {
+  const hint=useRef<HTMLParagraphElement>(null);
+  useLayoutEffect(()=>{
+    const element=hint.current;
+    if(!element||!description)return;
+    const measure=()=>element.style.setProperty('--directory-hint-height',element.getBoundingClientRect().height+'px');
+    measure();
+    const observer=new ResizeObserver(measure);
+    observer.observe(element);
+    return ()=>observer.disconnect();
+  },[description]);
+  return <p ref={hint} className="muted small" style={!description&&reserveHeight?{minBlockSize:'var(--directory-hint-height, 0px)'}:undefined}>{description}</p>;
+}
+
+function Home({catalog,projectsReady,verifiedWorkRoot,onRetryProject,projects,onRefreshProjects,projectsRefreshing,projectsReread,projectsRefreshError,onChanged,onLeaveThread,onNotice}:{catalog:ProjectCatalog;projectsReady:boolean;verifiedWorkRoot:string|null;onRetryProject:(id:string)=>void;projects:Project[];onRefreshProjects:()=>Promise<void>;projectsRefreshing:boolean;projectsReread:boolean;projectsRefreshError:UiText;onChanged:()=>Promise<void>;onLeaveThread:(id:string)=>Promise<void>;onNotice:(notice:UiText)=>void}) {
+  const panes=usePanes(),{t,text}=useLocale();
   const saved=useRef(drafts.get('new:'+location.search));
   const settingsEdited=useRef(!!Object.keys(saved.current?.settings??{}).length);
   const [mode,setMode]=useState(saved.current?.creation?.mode??'existing'),[projectId,setProjectId]=useState(()=>saved.current?.creation?.projectId??new URLSearchParams(location.search).get('project')??''),[name,setName]=useState(saved.current?.creation?.name??''),[folder,setFolder]=useState(saved.current?.creation?.folder??''),[repo,setRepo]=useState(saved.current?.creation?.repo??''),[prompt,setPrompt]=useState(()=>drafts.get('new:'+location.search)?.text??'');
@@ -234,15 +311,31 @@ function Home({catalog,workRoot,onRetryProject,projects,onRefreshProjects,projec
   const selectedMatch=catalog.workspaces.find(row=>'workspace:'+row.workspaceId===nativeSelection&&row.status==='synced')?.nativeProjectId;
   const selection=selectedMatch?'native:'+selectedMatch:nativeSelection||(matchedProject?'native:'+matchedProject:projectId?'workspace:'+projectId:'');
   const selectedNative=catalog.projects.find(p=>'native:'+p.id===selection),workspaceId=nativeSelection?selectedWorkspace:projectId;
-  const selectionReady=!selection||(selectedNative?catalog.state==='ready'&&selectedNative.roots.some(root=>root.available&&root.workspaceId===workspaceId):selection.startsWith('workspace:')&&catalog.workspaces.some(p=>p.workspaceId===workspaceId&&['syncing','synced'].includes(p.status)));
-  const fileProject=mode==='existing'&&selection?projects.find(project=>project.id===workspaceId):undefined;
-  const fileSelectionReady=fileProject&&(selection==='workspace:'+fileProject.id||selectedNative?.roots.some(root=>root.available&&root.workspaceId===fileProject.id));
-  const fileContext=mode==='existing'&&selection?(fileSelectionReady?{id:'files-project:'+fileProject.id,root:fileProject.path,base:'/projects/'+encodeURIComponent(fileProject.id)+'/files'}:null):workRoot?{id:'files-root:'+workRoot,root:workRoot,base:'/files'}:null;
-  useEffect(()=>{panes.setRightAvailable(!!fileContext);return()=>panes.setRightAvailable(false);},[fileContext?.id,panes.setRightAvailable]);
-  const draftKey=useRef('new:'+location.search),[settings,setSettings]=useState<TurnSettings>(()=>Object.keys(saved.current?.settings??{}).length?saved.current!.settings:loadTurnSettings()),[attachments,setAttachments]=useState<Attachment[]>(()=>drafts.get(draftKey.current)?.attachments??[]);
+  const selectedProject=projects.find(project=>project.id===workspaceId);
+  const matchingNativeRoot=selectedNative?.roots.some(root=>matchesWorkspaceRoot(root,selectedProject));
+  const workspaceSelection=!!selectedProject&&selection==='workspace:'+selectedProject.id;
+  const selectionReady=!selection?!!verifiedWorkRoot:projectsReady&&(selectedNative?matchingNativeRoot:workspaceSelection&&catalog.workspaces.some(p=>p.workspaceId===workspaceId&&['syncing','synced'].includes(p.status)));
+  const fileProject=projectsReady&&catalog.state==='ready'&&(workspaceSelection||matchingNativeRoot)?selectedProject:undefined;
+  const usesProjectFiles=mode==='existing'&&!!selection;
+  const fileContext=usesProjectFiles
+    ? fileProject&&{id:'files-project:'+fileProject.id+':'+projectRootKey(fileProject.path),root:fileProject.path,base:'/projects/'+encodeURIComponent(fileProject.id)+'/files'}
+    : verifiedWorkRoot&&{id:'files-root:'+verifiedWorkRoot,root:verifiedWorkRoot,base:'/files'};
+  const canReadFiles=!!fileContext;
+  const selectedRootDisagrees=usesProjectFiles&&!matchingNativeRoot&&selectedNative?.roots.some(root=>root.available&&root.workspaceId===workspaceId);
+  const scopeSettled=projectsReady&&!selectedRootDisagrees;
+  const [hadFilePanel,setHadFilePanel]=useState(false);
+  // Only the slot survives revalidation. File operations require the current fileContext.
+  const panelAvailable=canReadFiles||(hadFilePanel&&!scopeSettled);
+  useLayoutEffect(()=>{
+    if(canReadFiles||scopeSettled)setHadFilePanel(canReadFiles);
+  },[canReadFiles,scopeSettled]);
+  useEffect(()=>{
+    panes.setRightAvailable(panelAvailable);
+    return ()=>panes.setRightAvailable(false);
+  },[panelAvailable,panes.setRightAvailable]);
+  const draftKey=useRef('new:'+location.search),[settings,setSettings]=useState<TurnSettings>(()=>settingsEdited.current?saved.current!.settings:loadLocalTaskPermission()),[attachments,setAttachments]=useState<Attachment[]>(()=>drafts.get(draftKey.current)?.attachments??[]);
   useEffect(()=>{drafts.set(draftKey.current,{...drafts.get(draftKey.current),text:prompt,settings:settingsEdited.current?settings:{},attachments,creation:{mode,projectId,nativeSelection,selectedWorkspace,name,folder,repo}});},[prompt,settings,attachments,mode,projectId,nativeSelection,selectedWorkspace,name,folder,repo]);
   const [busy,setBusy]=useState(false),[error,setError]=useState<UiText>(''),[partial,setPartial]=useState<Json|null>(null);
-  const models=useRef<Json[]>([]),modelCatalog=useRef<Json>({});
   const defaultsVersion=useRef<string|null>(null);
   useEffect(()=>{defaultsVersion.current=null;},[mode==='existing'?projectId:undefined]);
   const intent=useRef<Submission['current']>(drafts.get(draftKey.current)?.intent??null),mounted=useRef(true),submitting=useRef(false),createdPartial=useRef<string|undefined>(undefined);
@@ -250,33 +343,70 @@ function Home({catalog,workRoot,onRetryProject,projects,onRefreshProjects,projec
   const canSubmit=(mode!=='existing'||selectionReady)&&!busy&&!uncertain&&!partial?.project&&attachments.every(a=>a.status==='ready')&&(!!prompt.trim()||attachments.length>0);
   useEffect(()=>{const cached=drafts.get(draftKey.current);if(cached)drafts.set(draftKey.current,{...cached,uncertain,intent:intent.current});},[uncertain]);
   useEffect(()=>()=>{mounted.current=false;const id=createdPartial.current;if(id&&location.pathname!=='/sessions/'+id)void onLeaveThread(id).then(onChanged);},[]);
-  const submit=async(e:FormEvent)=>{
-    e.preventDefault();if(submitting.current||!canSubmit)return;let submittedId:string|undefined;const expectedVersion=defaultsVersion.current;submitting.current=true;setBusy(true);setError('');setPartial(null);
+  const submit=async()=>{
+    if(submitting.current||!canSubmit)return;let submittedId:string|undefined;const expectedVersion=defaultsVersion.current,login=authenticationVersion();submitting.current=true;setBusy(true);setError('');setPartial(null);
     try {
-      const clientRequestId=submissionId(intent,{mode,projectId,nativeProjectId:selectedNative?.id,nativeSelection,selectedWorkspace,name,folder,repo,prompt,...settings,attachmentIds:attachments.map(a=>a.uploadId)});
+      const taskSettings=followsLastTask(settings)?{...settings,useLastTaskSettings:true}:settings;
+      const clientRequestId=submissionId(intent,{mode,projectId,nativeProjectId:selectedNative?.id,nativeSelection,selectedWorkspace,name,folder,repo,prompt,...taskSettings,attachmentIds:attachments.map(a=>a.uploadId)});
       submittedId=clientRequestId;const cached=drafts.get(draftKey.current);if(cached)drafts.set(draftKey.current,{...cached,intent:intent.current,uncertain:true});
       let result,createdProjectId=projectId;
-      if(mode==='existing')result=await api('/sessions',{...(workspaceId?{projectId:workspaceId}:{}),...(selectedNative?{nativeProjectId:selectedNative.id}:!selection?{nativeProjectId:null}:{}),clientRequestId,...(prompt.trim()?{prompt}:{}),...settings,attachmentIds:attachments.map(a=>a.uploadId)});
-      else {const created=await api(mode==='clone'?'/projects/clone':'/projects',{name,folderName:folder,clientRequestId,...(prompt.trim()?{initialPrompt:prompt}:{}),...(mode==='clone'?{repoUrl:repo}:{}),...settings,attachmentIds:attachments.map(a=>a.uploadId)});result=created.session;createdProjectId=created.project.id;}
+      if(mode==='existing')result=await api('/sessions',{...(workspaceId?{projectId:workspaceId}:{}),...(selectedNative?{nativeProjectId:selectedNative.id}:!selection?{nativeProjectId:null}:{}),clientRequestId,...(prompt.trim()?{prompt}:{}),...taskSettings,attachmentIds:attachments.map(a=>a.uploadId)});
+      else {const created=await api(mode==='clone'?'/projects/clone':'/projects',{name,folderName:folder,clientRequestId,...(prompt.trim()?{initialPrompt:prompt}:{}),...(mode==='clone'?{repoUrl:repo}:{}),...taskSettings,attachmentIds:attachments.map(a=>a.uploadId)});result=created.session;createdProjectId=created.project.id;}
+      if(login!==authenticationVersion())return;
       markSessionWrite(result.threadId);
       intent.current=null;const latest=drafts.get(draftKey.current);if(latest?.intent?.id===clientRequestId&&latest.text===prompt&&JSON.stringify(latest.settings)===JSON.stringify(settingsEdited.current?settings:{})&&JSON.stringify(latest.creation)===JSON.stringify({mode,projectId,nativeSelection,selectedWorkspace,name,folder,repo})&&JSON.stringify(latest.attachments.map(a=>a.uploadId))===JSON.stringify(attachments.map(a=>a.uploadId)))drafts.delete(draftKey.current);
-      if(result.status!=='idle')drafts.set(result.threadId,{initialSnapshot:result.initialSnapshot,text:'',settings:{},attachments:[],outgoing:[{id:clientRequestId,text:prompt,settings,attachments,status:'accepted'}]});
-      const model=settings.model??modelCatalog.current.model??models.current.find(m=>m.isDefault)?.model;
-      const entry=models.current.find(m=>m.model===model),effort=settings.effort??(settings.model&&settings.model!==modelCatalog.current.model?entry?.defaultReasoningEffort:modelCatalog.current.effort??entry?.defaultReasoningEffort);
-      if(model){rememberNewTaskSettings({model,effort,permissionMode:settings.permissionMode});if(expectedVersion)void api('/model-defaults',{model,expectedVersion,...(effort?{effort}:{}),...(createdProjectId?{projectId:createdProjectId}:{})}).then(saved=>{if(saved.effectiveModel!==saved.model||saved.effectiveEffort!==saved.effort)onNotice(msg('app.defaultsOverride'));}).catch(e=>onNotice(msg('app.defaultsFailed',e)));}
+      if(result.status!=='idle')drafts.set(result.threadId,{initialSnapshot:result.initialSnapshot,text:'',settings:{},attachments:[],outgoing:[{id:clientRequestId,text:prompt,settings,attachments,status:'accepted',position:{}}]});
+      rememberTaskPermission(settings.permissionMode);
+      const receipt=isLastTaskSettings(result.lastTaskSettings)?result.lastTaskSettings:null;
+      const used=receipt?.lastUsed;
+      if(receipt&&used?.effort&&expectedVersion){
+        void api('/model-defaults',{...used,expectedVersion,lastTaskRevision:receipt.revision,...(createdProjectId?{projectId:createdProjectId}:{})}).then(saved=>{
+          if(login===authenticationVersion()&&(saved.effectiveModel!==saved.model||saved.effectiveEffort!==saved.effort))onNotice(msg('app.defaultsOverride'));
+        }).catch(e=>{if(login===authenticationVersion()&&e.data?.code!=='SETTINGS_LAST_TASK_SUPERSEDED')onNotice(msg('app.defaultsFailed',e));});
+      }
       void onChanged();if(mounted.current)navigate('/sessions/'+result.threadId);else if(location.pathname!=='/sessions/'+result.threadId)void onLeaveThread(result.threadId).then(onChanged);
-      if(model&&!expectedVersion)onNotice(msg('app.defaultsNoVersion'));
-    }catch(e:any){if(e.data?.partial?.threadId){markSessionWrite(e.data.partial.threadId);if(mounted.current){const previous=createdPartial.current;if(previous&&previous!==e.data.partial.threadId)void onLeaveThread(previous).then(onChanged);createdPartial.current=e.data.partial.threadId;}}const unknown=!e.status||e.status>=500;if(e.status&&e.status<500)intent.current=null;const cached=drafts.get(draftKey.current);if(cached&&cached.intent?.id===submittedId)drafts.set(draftKey.current,{...cached,intent:intent.current,uncertain:unknown});if(mounted.current){setError(e);setPartial(e.data??null);setUncertain(unknown);}else if(e.data?.partial?.threadId&&location.pathname!=='/sessions/'+e.data.partial.threadId)void onLeaveThread(e.data.partial.threadId).then(onChanged);void onChanged();}finally{submitting.current=false;if(mounted.current)setBusy(false);}
+      if(!used)onNotice(msg('app.lastTaskSaveUnconfirmed'));
+      else if(!used.effort)onNotice(msg('app.defaultsUnconfirmed'));
+      else if(!expectedVersion)onNotice(msg('app.defaultsNoVersion'));
+    }catch(e:any){
+      if(login!==authenticationVersion())return;
+      const id=e.data?.partial?.threadId,unknown=submissionUnknown(e);
+      if(id){
+        markSessionWrite(id);
+        if(submittedId){
+          const saved=drafts.get(id)??{text:'',settings:{},attachments:[]},outgoing=saved.outgoing??[];
+          if(!outgoing.some(message=>message.id===submittedId)){
+            drafts.set(id,{...saved,uncertain:!!saved.uncertain||unknown,outgoing:[...outgoing,{id:submittedId,text:prompt,settings,attachments,position:{},status:unknown?'unknown':'failed',error:e}]});
+            window.dispatchEvent(new CustomEvent('outgoing-changed',{detail:id}));
+          }
+        }
+        if(mounted.current){
+          const previous=createdPartial.current;
+          if(previous&&previous!==id)void onLeaveThread(previous).then(onChanged);
+          createdPartial.current=id;
+        }
+      }
+      if(!unknown)intent.current=null;
+      const cached=drafts.get(draftKey.current);
+      if(cached&&cached.intent?.id===submittedId)drafts.set(draftKey.current,{...cached,intent:intent.current,uncertain:unknown});
+      if(mounted.current){setError(e);setPartial(e.data??null);setUncertain(unknown);}
+      else if(id&&location.pathname!=='/sessions/'+id)void onLeaveThread(id).then(onChanged);
+      void onChanged();
+    }finally{submitting.current=false;if(mounted.current)setBusy(false);}
   };
-  return <div className={`session-layout new-task-layout ${fileContext&&panes.rightVisible?'with-git':''}`}><main className="home" inert={panes.mobile&&panes.drawer!==null}><div className="page-heading"><h1>{t('app.home.heading')}</h1><p className="muted">{t('app.home.description')}</p></div><form className="home-form" onSubmit={submit}><fieldset className="creation-fields" disabled={busy}>
-    <div className="tabs" role="group" aria-label={t('app.home.type')}>{[['existing',t('app.home.existing')],['new',t('app.home.new')],['clone',t('app.home.clone')]].map(([value,label])=><button type="button" key={value} aria-pressed={mode===value} className={mode===value?'active':''} onClick={()=>{setMode(value);setPartial(null);setError('');}} disabled={busy}>{label}</button>)}</div>
-    {mode==='existing'?<><div className="project-picker"><ProjectPicker projects={projects} catalog={catalog} value={selection} workspaceId={workspaceId} disabled={busy} onRetry={onRetryProject} onChange={(value,root)=>{setNativeSelection(value);setSelectedWorkspace(root);setProjectId(root);}}/><button type="button" className="quiet" aria-label={t('app.home.refresh')} disabled={projectsRefreshing} onClick={()=>void onRefreshProjects()}>{projectsRefreshing?t('common.refreshing'):t('common.refresh')}</button></div><p className="muted small">{selection?projects.find(p=>p.id===workspaceId)?.path:t('app.home.noProject')}</p></>:<><div className="form-row"><label>{t('app.home.displayName')}<input required maxLength={120} placeholder="Example Review Tool" value={name} onChange={e=>setName(e.target.value)}/></label><label>{t('app.home.folder')}<input required maxLength={80} placeholder="example-review-tool" value={folder} onChange={e=>setFolder(e.target.value)}/></label></div>{mode==='clone'?<label>{t('app.home.repository')}<input type="text" required maxLength={2048} placeholder="https://github.com/owner/repo.git" value={repo} onChange={e=>setRepo(e.target.value)}/><span className="muted small">{t('app.home.credentials')}</span></label>:<p className="muted small">{t('app.home.initialize')}</p>}</>}
+  return <div className={`session-layout new-task-layout ${panelAvailable&&panes.rightVisible?'with-git':''}`}><main className="home" inert={panes.mobile&&panes.drawer!==null}><div className="page-heading"><h1>{t('app.home.heading')}</h1><p className="muted">{t('app.home.description')}</p></div><form className="home-form" onSubmit={e=>{e.preventDefault();if(canSubmit)requestLeave(()=>void submit());}}><fieldset className="creation-fields" disabled={busy}>
+    <div className="tabs" role="group" aria-label={t('app.home.type')}>{[['existing',t('app.home.existing')],['new',t('app.home.new')],['clone',t('app.home.clone')]].map(([value,label])=><button type="button" key={value} aria-pressed={mode===value} className={mode===value?'active':''} onClick={()=>{if(value!==mode)requestLeave(()=>{setMode(value);setPartial(null);setError('');});}} disabled={busy}>{label}</button>)}</div>
+    {mode==='existing'?<><div className="project-picker"><ProjectPicker projects={projects} catalog={catalog} projectsReady={projectsReady} value={selection} workspaceId={workspaceId} disabled={busy} onRetry={onRetryProject} onChange={(value,root)=>requestLeave(()=>{setNativeSelection(value);setSelectedWorkspace(root);setProjectId(root);})}/><button type="button" className="quiet" aria-label={t(projectsReread?'app.home.reread':'app.home.refresh')} disabled={projectsRefreshing} onClick={()=>void onRefreshProjects()}>{projectsRefreshing?t('common.refreshing'):t(projectsReread?'app.home.reread':'common.refresh')}</button></div><ProjectDirectoryHint description={selection?fileProject?.path:t('app.home.noProject')} reserveHeight={panelAvailable}/>{projectsRefreshError?<p role="status" className="muted small">{text(projectsRefreshError)}</p>:null}</>:<><div className="form-row"><label>{t('app.home.displayName')}<input required maxLength={120} placeholder="Example Review Tool" value={name} onChange={e=>setName(e.target.value)}/></label><label>{t('app.home.folder')}<input required maxLength={80} placeholder="example-review-tool" value={folder} onChange={e=>setFolder(e.target.value)}/></label></div>{mode==='clone'?<label>{t('app.home.repository')}<input type="text" required maxLength={2048} placeholder="https://github.com/owner/repo.git" value={repo} onChange={e=>setRepo(e.target.value)}/><span className="muted small">{t('app.home.credentials')}</span></label>:<p className="muted small">{t('app.home.initialize')}</p>}</>}
     <label>{t('app.home.task')}<textarea aria-label={t('app.home.task')} rows={7} maxLength={12000} enterKeyHint={panes.mobileInput?'enter':'send'} placeholder={t('app.home.placeholder')} value={prompt} onChange={e=>setPrompt(e.target.value)} onKeyDown={e=>{if(shouldSubmit(e.nativeEvent,{mobile:panes.mobileInput,shortcut:readSendShortcut()})){e.preventDefault();if(canSubmit)e.currentTarget.form?.requestSubmit();}}}/></label>
-    <Attachments items={attachments} onChange={next=>{setAttachments(next);const cached=drafts.get(draftKey.current);if(cached)drafts.set(draftKey.current,{...cached,attachments:next});}} disabled={busy}/><TurnOptions value={settings} onChange={next=>{settingsEdited.current=true;setSettings(next);}} onModels={items=>{models.current=items;}} onCatalog={value=>{modelCatalog.current=value;defaultsVersion.current=typeof value.userVersion==='string'?value.userVersion:null;}} projectId={mode==='existing'?workspaceId:undefined} disabled={busy}/>
-    <ErrorBox error={error}/>{partial?.partial?.threadId?<button type="button" onClick={()=>navigate('/sessions/'+partial.partial.threadId)}>{t('app.home.openCreated')}</button>:null}{partial?.project?<div className="notice">{t('app.home.projectCreated')}{partial.project.path}<button type="button" onClick={()=>onRetryProject(partial.project.id)}>{t('app.home.retrySync')}</button><button type="button" onClick={()=>{setMode('existing');setProjectId(partial.project.id);setNativeSelection('workspace:'+partial.project.id);setSelectedWorkspace(partial.project.id);setPartial(null);setError(msg('app.checkCreated'));}}>{t('app.home.useCreated')}</button></div>:partial?.partial?<pre>{pretty(partial.partial)}</pre>:null}
+    <Attachments items={attachments} onChange={next=>{setAttachments(next);const cached=drafts.get(draftKey.current);if(cached)drafts.set(draftKey.current,{...cached,attachments:next});}} disabled={busy}/><TurnOptions value={settings} onChange={next=>{settingsEdited.current=true;setSettings(next);}} onCatalog={value=>{defaultsVersion.current=typeof value.userVersion==='string'?value.userVersion:null;}} projectId={mode==='existing'?workspaceId:undefined} disabled={busy}/>
+    <ErrorBox error={error}/>{partial?.partial?.threadId?<button type="button" onClick={()=>navigate('/sessions/'+partial.partial.threadId)}>{t('app.home.openCreated')}</button>:null}{partial?.project?<div className="notice">{t('app.home.projectCreated')}{partial.project.path}<button type="button" onClick={()=>onRetryProject(partial.project.id)}>{t('app.home.retrySync')}</button><button type="button" onClick={()=>requestLeave(()=>{setMode('existing');setProjectId(partial.project.id);setNativeSelection('workspace:'+partial.project.id);setSelectedWorkspace(partial.project.id);setPartial(null);setError(msg('app.checkCreated'));})}>{t('app.home.useCreated')}</button></div>:partial?.partial?<pre>{pretty(partial.partial)}</pre>:null}
     {uncertain?<div className="notice">{t('app.home.uncertain')}<button type="button" onClick={()=>setUncertain(false)}>{t('app.home.checked')}</button></div>:null}
     <button className="primary" disabled={!canSubmit}>{busy?t('app.home.creating'):t('app.home.start')}</button>
-  </fieldset></form></main>{fileContext?<><PaneSeparator side="right"/><GitPanel key={fileContext.id} id="" projectId={fileContext.id} projectRoot={fileContext.root} fileBase={fileContext.base} filesOnly tick={0} visible={panes.rightVisible}/></>:null}</div>;
+  </fieldset></form></main>
+    {panelAvailable&&<PaneSeparator side="right"/>}
+    {fileContext?<GitPanel key={fileContext.id} id="" projectId={fileContext.id} workspaceId={usesProjectFiles?fileProject?.id:undefined} projectRoot={fileContext.root} fileBase={fileContext.base} filesOnly tick={0} visible={panes.rightVisible}/>
+      :panelAvailable&&panes.rightVisible?<aside id="right-sidebar" className="home-files-placeholder muted" aria-label={t('panels.tab.files')}>{t('panels.tab.files')}</aside>:null}
+  </div>;
 }
 
 const initialLocale=initialLocaleState();

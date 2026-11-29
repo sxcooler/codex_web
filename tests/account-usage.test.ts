@@ -23,6 +23,7 @@ const rawUsage = (): any => ({
 
 function fakeRuntime() {
   const runtime = Object.assign(new EventEmitter(), {
+    setViewerCount:()=>{},touch:()=>{},isRunning:()=>true,background:async(work:()=>Promise<any>)=>work(),
     identity: 'identity-a', resetProtocol: true, raw: rawUsage(), reads: 0,
     calls: [] as {input: {creditId: string; idempotencyKey: string}; accountId: string}[],
     accountIdentity: async () => ({identity: runtime.identity, resetProtocol: runtime.resetProtocol}),
@@ -61,6 +62,203 @@ test('rate-limit notifications emitted by a usage read do not invalidate its acc
   assert.equal(runtime.reads,1);
 });
 
+test('cold startup retries an invalidated identity baseline once before publishing verified usage', async t => {
+  const {runtime, service} = fixture(t);
+  let identities = 0, updates = 0;
+  service.on('updated', () => updates++);
+  runtime.accountIdentity = async () => {
+    if (++identities === 1) runtime.emit('accountChanged', {method: 'account/updated'});
+    return {identity: runtime.identity, resetProtocol: runtime.resetProtocol};
+  };
+  const usage = await service.read();
+  assert.equal(usage.accountId, accountId);
+  assert.equal(identities, 3, 'restart the baseline, then verify again after quota');
+  assert.equal(runtime.reads, 1);
+  assert.equal(updates, 1);
+  assert.deepEqual(await service.read(), usage);
+  assert.equal(identities, 3, 'ordinary reads reuse the recovered verified snapshot');
+});
+
+test('repeated baseline notifications fail after one retry and explicit refresh can recover', async t => {
+  const {runtime, service} = fixture(t);
+  let identities = 0, updates = 0;
+  service.on('updated', () => updates++);
+  runtime.accountIdentity = async () => {
+    identities++;
+    runtime.emit('accountChanged', {method: 'account/updated'});
+    return {identity: runtime.identity, resetProtocol: runtime.resetProtocol};
+  };
+  await assert.rejects(service.read(), {code: 'ACCOUNT_CHANGED'});
+  assert.equal(identities, 2);
+  assert.equal(runtime.reads, 0);
+  assert.equal(updates, 0);
+  assert.equal(service.snapshot(), undefined);
+  runtime.accountIdentity = async () => ({identity: runtime.identity, resetProtocol: runtime.resetProtocol});
+  await assert.rejects(service.read(), {code: 'ACCOUNT_CHANGED'});
+  assert.equal((await service.read(true)).accountId, accountId);
+  assert.equal((await service.read()).accountId, accountId);
+  assert.equal(runtime.reads, 1);
+});
+
+test('account switch during quota invalidates cached usage and never publishes the old account', async t => {
+  const {runtime, service} = fixture(t);
+  await service.read();
+  let updates = 0;
+  service.on('updated', () => updates++);
+  runtime.readAccountUsage = async () => {
+    runtime.reads++;
+    const old = structuredClone(runtime.raw);
+    runtime.identity = 'identity-b';
+    runtime.raw.accountId = 'native-account-b';
+    runtime.emit('accountChanged', {method: 'account/updated'});
+    assert.equal(service.snapshot(), undefined, 'account notification clears the cache immediately');
+    return old;
+  };
+  await assert.rejects(service.read(true), {code: 'ACCOUNT_CHANGED'});
+  assert.equal(runtime.reads, 2, 'quota is never automatically retried');
+  assert.equal(updates, 0);
+  assert.equal(service.snapshot(), undefined);
+  runtime.readAccountUsage = async () => {runtime.reads++; return structuredClone(runtime.raw);};
+  assert.notEqual((await service.read(true)).accountId, accountId);
+  assert.equal(updates, 1);
+});
+
+test('notification during the final identity check rejects even when the account identity is unchanged', async t => {
+  const {runtime, service} = fixture(t);
+  let identities = 0, updates = 0;
+  service.on('updated', () => updates++);
+  runtime.accountIdentity = async () => {
+    if (++identities === 2) runtime.emit('accountChanged', {method: 'account/updated'});
+    return {identity: runtime.identity, resetProtocol: runtime.resetProtocol};
+  };
+  await assert.rejects(service.read(), {code: 'ACCOUNT_CHANGED'});
+  assert.equal(identities, 2);
+  assert.equal(runtime.reads, 1);
+  assert.equal(updates, 0);
+  assert.equal(service.snapshot(), undefined);
+});
+
+test('baseline retry shares the original thirty second deadline and cannot publish after timeout', async t => {
+  t.mock.timers.enable({apis: ['setTimeout']});
+  const {runtime, service} = fixture(t);
+  const baseline = Promise.withResolvers<{identity: string; resetProtocol: boolean}>();
+  let identities = 0, updates = 0;
+  service.on('updated', () => updates++);
+  runtime.accountIdentity = async () => {
+    if (++identities === 1) {
+      t.mock.timers.tick(20_000);
+      runtime.emit('accountChanged', {method: 'account/updated'});
+      return {identity: runtime.identity, resetProtocol: runtime.resetProtocol};
+    }
+    return baseline.promise;
+  };
+  let settled = false;
+  const rejected = assert.rejects(service.read(), {code: 'ACCOUNT_IDENTITY_UNVERIFIED'}).then(() => {settled = true;});
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+  assert.equal(identities, 2);
+  assert.equal(settled, false);
+  t.mock.timers.tick(9_999);
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+  assert.equal(settled, false);
+  t.mock.timers.tick(1);
+  await rejected;
+  baseline.resolve({identity: runtime.identity, resetProtocol: runtime.resetProtocol});
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+  assert.equal(runtime.reads, 0, 'late baseline cannot start quota after the shared deadline');
+  assert.equal(updates, 0);
+  assert.equal(service.snapshot(), undefined);
+});
+
+for(const phase of ['quota','identity','account change'])test(`deadline during ${phase} retains only verified account usage`,async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {runtime,service}=fixture(t);
+  const first=await service.read();
+  const started=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  if(phase==='identity'){
+    const accountIdentity=runtime.accountIdentity;
+    let identityReads=0;
+    runtime.accountIdentity=async()=>{
+      if(++identityReads===2){started.resolve();await release.promise;}
+      return accountIdentity();
+    };
+  }else runtime.readAccountUsage=async()=>{started.resolve();await release.promise;return rawUsage();};
+  const failure=assert.rejects(service.read(true),{code:phase==='quota'?'ACCOUNT_USAGE_TIMEOUT':'ACCOUNT_IDENTITY_UNVERIFIED',statusCode:504});
+  await started.promise;
+  if(phase==='account change')runtime.emit('accountChanged',{method:'account/updated'});
+  t.mock.timers.tick(30_000);
+  await failure;
+  release.resolve();
+  for(let i=0;i<8;i++)await Promise.resolve();
+  assert.deepEqual(service.snapshot(),phase==='quota'?first:undefined);
+});
+
+test('baseline recovery never automatically retries an uncertain reset consume', async t => {
+  const {runtime, service, db} = fixture(t);
+  let identities = 0;
+  runtime.accountIdentity = async () => {
+    if (++identities === 1) runtime.emit('accountChanged', {method: 'account/updated'});
+    return {identity: runtime.identity, resetProtocol: runtime.resetProtocol};
+  };
+  runtime.consumeAccountReset = async (input, expectedAccount) => {
+    runtime.calls.push({input, accountId: expectedAccount});
+    runtime.emit('accountChanged', {method: 'account/updated'});
+    throw Error('transport lost');
+  };
+  const input = operation();
+  await assert.rejects(service.reset(input), {code: 'ACCOUNT_RESET_UNKNOWN'});
+  assert.equal(runtime.calls.length, 1);
+  assert.deepEqual(runtime.calls[0], {input: {creditId: input.creditId, idempotencyKey: input.idempotencyKey}, accountId});
+  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM account_reset_operations WHERE outcome IS NULL').get()!.count, 1);
+  assert.deepEqual({...((await service.read()).pendingReset)}, input);
+  assert.equal(runtime.calls.length, 1);
+});
+
+test('reset preflight read failure distinguishes a new rejection from an earlier uncertain attempt', async t => {
+  const {runtime,service,db}=fixture(t);
+  const input=operation();
+  const accountIdentity=runtime.accountIdentity;
+  runtime.accountIdentity=async()=>{throw Error('identity unavailable');};
+  await assert.rejects(service.reset(input),{code:'ACCOUNT_RESET_NOT_STARTED'});
+  assert.equal(runtime.calls.length,0);
+  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM account_reset_operations').get()!.count,0);
+
+  runtime.accountIdentity=accountIdentity;
+  runtime.consumeAccountReset=async(value,expected)=>{runtime.calls.push({input:value,accountId:expected});throw Error('unknown');};
+  await assert.rejects(service.reset(input),{code:'ACCOUNT_RESET_UNKNOWN'});
+  runtime.accountIdentity=async()=>{throw Error('identity unavailable');};
+  await assert.rejects(service.reset(input),{code:'ACCOUNT_IDENTITY_UNVERIFIED'});
+  assert.equal(runtime.calls.length,1);
+  assert.deepEqual(db.prepare('SELECT idempotency_key AS id FROM account_reset_operations WHERE outcome IS NULL').get()?.id,input.idempotencyKey);
+});
+
+test('quota timeout before reset neither consumes credit nor changes the pending operation',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {runtime,service,db}=fixture(t),input=operation(),readUsage=runtime.readAccountUsage;
+  let refreshes=0;
+  service.on('refreshNeeded',()=>refreshes++);
+  const resetWithTimeout=async(code:string)=>{
+    runtime.readAccountUsage=readUsage;
+    const snapshot=await service.read(true);
+    const started=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+    runtime.readAccountUsage=async()=>{started.resolve();await release.promise;return rawUsage();};
+    const failure=assert.rejects(service.reset(input),{code});
+    await started.promise;
+    t.mock.timers.tick(30_000);
+    await failure;
+    release.resolve();
+    return snapshot;
+  };
+  const previous=await resetWithTimeout('ACCOUNT_RESET_NOT_STARTED');
+  assert.deepEqual(service.snapshot(),previous);
+  assert.equal(refreshes,1);
+  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM account_reset_operations').get()!.count,0);
+  db.prepare('INSERT INTO account_reset_operations VALUES(?,?,?,NULL,?)').run(input.idempotencyKey,input.accountId,input.creditId,Date.now());
+  await resetWithTimeout('ACCOUNT_USAGE_TIMEOUT');
+  assert.equal(service.snapshot(),undefined);
+  assert.equal(db.prepare('SELECT idempotency_key AS id FROM account_reset_operations WHERE outcome IS NULL').get()?.id,input.idempotencyKey);
+  assert.equal(runtime.calls.length,0);
+});
+
 test('usage reads coalesce, cache for one shared minute, and forced refresh waits for a genuinely fresh read', async t => {
   let now = 1_800_000_000_000;
   t.mock.method(Date, 'now', () => now);
@@ -89,6 +287,35 @@ test('usage reads coalesce, cache for one shared minute, and forced refresh wait
   release.resolve();
   await Promise.all([reading, duplicate, forced]);
   assert.equal(runtime.reads, 5);
+});
+
+for (const failingRead of ['identity','quota']) test(`a foreground return shares one recovery read after a transient ${failingRead} failure`, async t => {
+  const {runtime,service}=fixture(t);
+  await service.read();
+  let identityReads=0,offline=true;
+  const unavailable=()=>Object.assign(new Error('native read unavailable'),{statusCode:503,code:'RUNTIME_UNAVAILABLE'});
+  runtime.accountIdentity=async()=>{
+    identityReads++;
+    if(offline&&failingRead==='identity')throw unavailable();
+    return {identity:'identity-a-new-process',resetProtocol:true};
+  };
+  runtime.readAccountUsage=async()=>{
+    runtime.reads++;
+    if(offline&&failingRead==='quota')throw unavailable();
+    return structuredClone(runtime.raw);
+  };
+  await assert.rejects(service.read(true),{code:'ACCOUNT_IDENTITY_UNVERIFIED'});
+  assert.equal(service.snapshot(),undefined);
+  const failedReads=runtime.reads,failedChecks=identityReads;
+  await assert.rejects(service.read());
+  assert.equal(identityReads,failedChecks,'a passive cache read cannot start recovery');
+  await Promise.all(Array.from({length:6},()=>assert.rejects(service.read(false,true),{code:'ACCOUNT_IDENTITY_UNVERIFIED'})));
+  assert.equal(identityReads,failedChecks+1,'only one foreground recovery attempt is sent');
+  assert.equal(runtime.reads,failedReads+Number(failingRead==='quota'));
+  offline=false;
+  await assert.rejects(service.read(false,true));
+  assert.equal(identityReads,failedChecks+1,'repeated returns after a failed recovery respect the cooldown');
+  assert.equal((await service.read(true)).accountId,accountId);
 });
 
 test('identity changes discard cached data and reject a snapshot spanning an account change', async t => {
@@ -323,4 +550,69 @@ test('account usage API enforces authentication, CSRF, strict inputs, and return
     await app?.close();
     await rm(dir, {recursive: true, force: true});
   }
+});
+
+for(const scenario of ['same','native start','other workspace','other user','missing scope','logout','wrong quota'])test('native restart with held usage checks '+scenario,async t=>{
+  const {runtime,service}=fixture(t), firstIdentity='user-and-workspace';
+  let principal=firstIdentity,quotaAccountId:string|undefined=accountId;
+  runtime.accountIdentity=async()=>({identity:principal,quotaAccountId,resetProtocol:true});
+  const first=await service.read();
+  if(scenario==='native start')runtime.emit('nativeAccountContextStarted');
+  else runtime.emit('accountChanged',scenario==='logout'?undefined:{method:'account/updated'});
+  assert.equal(service.snapshot(),undefined);
+  if(scenario==='other workspace')quotaAccountId=createHash('sha256').update('other').digest('hex');
+  if(scenario==='other user')principal='different-user';
+  if(scenario==='missing scope')quotaAccountId=undefined;
+  const entered=Promise.withResolvers<void>(),finish=Promise.withResolvers<void>();
+  runtime.readAccountUsage=async()=>{entered.resolve();await finish.promise;return {...rawUsage(),accountId:scenario==='other workspace'?'other':scenario==='wrong quota'?'unexpected':'native-account-a'};};
+  const published:any[]=[];service.on('updated',v=>published.push(v));const refresh=service.read(true);await entered.promise;
+  if(scenario==='same'||scenario==='native start'||scenario==='wrong quota'){
+    assert.equal(service.snapshot()?.updatedAt,first.updatedAt);assert.equal(service.snapshot()?.stale,true);assert.equal(published.length,1);
+  }else{assert.equal(service.snapshot(),undefined);assert.equal(published.length,0);}
+  finish.resolve();
+  if(scenario==='wrong quota'){await assert.rejects(refresh,{code:'ACCOUNT_CHANGED'});assert.equal(service.snapshot(),undefined);return;}
+  assert.ok(!(await refresh).stale);
+});
+
+for(const boundary of ['restart','logout','native logout','other workspace','other user'])test('web restart restores only verified quota windows after '+boundary,async t=>{
+  const {runtime,service,db}=fixture(t);let principal='verified-user',quotaAccountId=accountId;
+  runtime.accountIdentity=async()=>({identity:principal,quotaAccountId,resetProtocol:true});
+  runtime.raw.rateLimitsByLimitId.codex.credits={hasCredits:true,balance:'private-balance'};
+  const first=await service.read();if(boundary==='logout')runtime.emit('accountChanged');if(boundary==='native logout')runtime.emit('accountChanged',{method:'account/updated',signedOut:true});service.close();
+  if(boundary==='other user')principal='another-user';
+  if(boundary==='other workspace'){runtime.raw.accountId='other';quotaAccountId=createHash('sha256').update('other').digest('hex');}
+  const next=new AccountUsage(runtime as any,db);t.after(()=>next.close());assert.equal(next.snapshot(),undefined);
+  const started=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();runtime.readAccountUsage=async()=>{started.resolve();await release.promise;return runtime.raw;};
+  const read=next.read(true);await started.promise;const snapshot=next.snapshot();release.resolve();await read;
+  if(boundary!=='restart'){assert.equal(snapshot,undefined);return;}
+  assert.equal(snapshot?.updatedAt,first.updatedAt);assert.equal(snapshot?.rateLimits.primary.usedPercent,29);
+  assert.equal(snapshot?.stale,true);assert.equal(snapshot?.resetSupported,false);
+  assert.doesNotMatch(JSON.stringify(snapshot),/private-balance|credit-1|example.test|native-account-a/);
+  const stored=db.prepare('select * from account_usage_display').all();assert.equal(stored.length,1);
+  assert.doesNotMatch(JSON.stringify(stored),/private-balance|credit-1|example.test|native-account-a/);
+});
+
+test('a quota deadline after a verified workspace baseline reports a quota error even on first use',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});const {runtime,service}=fixture(t);
+  runtime.accountIdentity=async()=>({identity:'scoped-user',quotaAccountId:accountId,resetProtocol:true});
+  runtime.emit('accountChanged',{method:'account/updated'});
+  const start=Promise.withResolvers<void>(),finish=Promise.withResolvers<void>();runtime.readAccountUsage=async()=>{start.resolve();await finish.promise;return rawUsage();};
+  const read=assert.rejects(service.read(true),{code:'ACCOUNT_USAGE_TIMEOUT'});await start.promise;t.mock.timers.tick(30000);finish.resolve();await read;assert.equal(service.snapshot(),undefined);
+});
+
+test('logout during a held identity read cannot repopulate the cleared saved display',async t=>{
+  const {runtime,service,db}=fixture(t);const scoped={identity:'scoped-user',quotaAccountId:accountId,resetProtocol:true};
+  runtime.accountIdentity=async()=>scoped;await service.read();
+  const gate=Promise.withResolvers<void>();runtime.accountIdentity=async()=>{await gate.promise;return scoped;};
+  const pending=service.read(true);runtime.emit('accountChanged');gate.resolve();
+  await assert.rejects(pending,{code:'ACCOUNT_CHANGED'});assert.equal(service.snapshot(),undefined);assert.equal(db.prepare('select * from account_usage_display').all().length,0);
+});
+
+test('a transient lack of workspace routing hides the saved value until strong identity returns',async t=>{
+  const {runtime,service}=fixture(t);const strong={identity:'scoped-user',quotaAccountId:accountId,resetProtocol:true};
+  runtime.accountIdentity=async()=>strong;const first=await service.read();
+  runtime.emit('accountChanged',{method:'account/updated'});runtime.accountIdentity=async()=>({identity:'legacy-epoch',resetProtocol:true});
+  runtime.readAccountUsage=async()=>{throw Error('unavailable');};await assert.rejects(service.read(true));assert.equal(service.snapshot(),undefined);
+  runtime.accountIdentity=async()=>strong;await assert.rejects(service.read(true),{code:'ACCOUNT_USAGE_UNAVAILABLE'});
+  assert.equal(service.snapshot()?.updatedAt,first.updatedAt);assert.equal(service.snapshot()?.stale,true);
 });

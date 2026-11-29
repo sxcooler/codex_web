@@ -34,7 +34,7 @@ test('missing project root disables copy instead of inventing an absolute path',
 });
 
 test('working tree diff shares the copy header and view controls stay on the second row',async({page})=>{
- await setup(page);await page.getByRole('button',{name:'变更',exact:true}).click();await page.locator('.file-list button').filter({hasText:'wide-table-results.md'}).click();await expect(page.locator('.diff-line').first()).toBeVisible();
+ await setup(page);await page.getByRole('button',{name:'Git 日志',exact:true}).click();await page.locator('.git-uncommitted').click();await page.locator('.git-change-group .git-file-diff').filter({hasText:'wide-table-results.md'}).click();await expect(page.locator('.diff-line').first()).toBeVisible();
  const shell=page.locator('.preview-shell:visible');await expect(shell.locator('.file-preview-controls .split-toggle')).toBeVisible();await shell.getByRole('button',{name:'复制文件路径',exact:true}).click();await expect(shell.locator('.preview-copy-feedback')).toHaveText('已复制');await expect(shell.locator('.preview-copy')).toHaveAttribute('data-copy-status','success');
  await expect.poll(()=>page.evaluate(()=>(window as any).copied)).toEqual(['C:\\Users\\Developer\\work\\sample-project\\.worktrees\\temporal-pipeline-benchmark\\docs\\handoffs\\2026-10-13-n0-cuda32-trt32-wide-table-results.md']);
  await expect(shell.locator('.preview-copy-feedback')).toBeEmpty();await expect(shell.locator('.preview-copy')).not.toHaveAttribute('data-copy-status','success');

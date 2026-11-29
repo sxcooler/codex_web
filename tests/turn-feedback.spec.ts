@@ -4,27 +4,126 @@ const failed=(id:string,items:any[]=[])=>({id,status:'failed',startedAt:17600000
 const user=(id:string)=>({id,type:'userMessage',content:[{type:'text',text:'Demo request '+id}]});
 const command=(id:string,status='completed',exitCode=0)=>({id,type:'commandExecution',command:'echo demo',status,exitCode,aggregatedOutput:'Demo output'});
 async function fixture(page:Page,turns:any[],initial?:any,initialRead?:Promise<void>){
- const calls:string[]=[],errors:string[]=[],reads={abortDenied:false,fail:false,gate:initialRead as Promise<void>|undefined,count:0};
+ const calls:string[]=[],errors:string[]=[],reads={abortDenied:false,fail:false,gate:initialRead as Promise<void>|undefined,count:0,historyPage:{turns:[failed('historical',[user('history')])],nextCursor:null} as any,historyGate:undefined as Promise<void>|undefined,historyReads:[] as string[],historyFail:false};
  const state:any={thread:{id:'i18n-test',name:'Demo conversation',turns},epoch:'feedback',revision:0,syncCursor:'feedback:0',phase:'IDLE',activeTurnId:null,pending:[]};
  if(initial)await page.addInitScript(value=>(window as any).fixtureInitial=value,initial);
  page.on('pageerror',e=>errors.push(e.message));
- await page.addInitScript(()=>{(window as any).sources=[];(window as any).copies=[];(window as any).copyFails=false;Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async(text:string)=>{if((window as any).copyFails)throw Error('denied');(window as any).copies.push(text);}}});window.EventSource=class extends EventTarget{closed=false;constructor(){super();(window as any).sources.push(this);queueMicrotask(()=>{this.dispatchEvent(new Event('ready'));for(const change of (window as any).replayChanges??[])if(!this.closed)this.dispatchEvent(new MessageEvent('change',{data:JSON.stringify(change)}));});}close(){this.closed=true;}} as any;});
+ await page.addInitScript(()=>{(window as any).sources=[];(window as any).copies=[];(window as any).copyFails=false;Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async(text:string)=>{if((window as any).copyFails)throw Error('denied');(window as any).copies.push(text);}}});window.EventSource=class extends EventTarget{closed=false;readonly url:string;constructor(url:string){super();this.url=url;(window as any).sources.push(this);queueMicrotask(()=>{this.dispatchEvent(new Event('ready'));for(const change of (window as any).replayChanges??[])if(!this.closed)this.dispatchEvent(new MessageEvent('change',{data:JSON.stringify(change)}));});}close(){this.closed=true;}} as any;});
  await page.route('**/api/**',async route=>{const path=new URL(route.request().url()).pathname;calls.push(route.request().method()+' '+path);let data:any={};
   if(path==='/api/sessions/i18n-test'){reads.count++;if(reads.gate)await reads.gate;if(reads.fail){await route.fulfill({status:503,json:{error:'Fixture read failed'}});return;}data=state;}
+  else if(path==='/api/auth/session')data={authenticated:true,csrfToken:'test'};
   else if(path.endsWith('/status'))data={resync:false};
   else if(path==='/api/models')data={data:[]};
   else if(path==='/api/permission-modes')data={modes:[]};
   else if(path==='/api/account/usage')data={accountId:null};
   else if(path.endsWith('/abort')&&reads.abortDenied){await route.fulfill({status:409,json:{error:'Fixture stop was rejected'}});return;}
   else if(path.endsWith('/messages')){await route.abort('failed');return;}
-  else if(path.endsWith('/history'))data={turns:[failed('historical',[user('history')])],nextCursor:null};
-  await route.fulfill({json:data});
+  else if(path.endsWith('/history')){reads.historyReads.push(new URL(route.request().url()).searchParams.get('before')!);data=structuredClone(reads.historyPage);if(reads.historyGate)await reads.historyGate;if(reads.historyFail){await route.fulfill({status:503,json:{error:'Fixture history verification failed'}}).catch(()=>{});return;}}
+  await route.fulfill({json:data}).catch(()=>{});
  });
- const update=async(patch:any)=>{Object.assign(state,patch);state.revision++;state.syncCursor='feedback:'+state.revision;const response=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/sessions/i18n-test');await page.evaluate(()=>(window as any).sources.findLast((s:any)=>!s.closed).dispatchEvent(new MessageEvent('resync',{data:'{}'})));await response;await expect(page.locator('.session-actions-trigger')).toHaveAttribute('aria-busy','false');};
+ const update=async(patch:any)=>{Object.assign(state,patch);state.revision++;state.syncCursor=state.epoch+':'+state.revision;const response=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/sessions/i18n-test');await page.evaluate(()=>(window as any).sources.findLast((s:any)=>!s.closed).dispatchEvent(new MessageEvent('resync',{data:'{}'})));await response;await expect(page.locator('.session-actions-trigger')).toHaveAttribute('aria-busy','false');};
  await page.goto('/tests/turn-feedback.html');await expect(page.locator('#message')).toBeVisible();
- const change=async(patch:any)=>{await expect.poll(()=>page.evaluate(()=>(window as any).sources.some((s:any)=>!s.closed))).toBe(true);state.revision++;state.syncCursor='feedback:'+state.revision;await page.evaluate(value=>(window as any).sources.findLast((s:any)=>!s.closed).dispatchEvent(new MessageEvent('change',{data:JSON.stringify(value)})),{id:state.syncCursor,threadId:'i18n-test',revision:state.revision,patch});};
+ const change=async(patch:any)=>{await expect.poll(()=>page.evaluate(()=>(window as any).sources.some((s:any)=>!s.closed))).toBe(true);state.revision++;state.syncCursor=state.epoch+':'+state.revision;await page.evaluate(value=>(window as any).sources.findLast((s:any)=>!s.closed).dispatchEvent(new MessageEvent('change',{data:JSON.stringify(value),lastEventId:value.id})),{id:state.syncCursor,threadId:'i18n-test',revision:state.revision,patch});};
  return {state,calls,errors,update,reads,change};
 }
+
+const streamCursors=(page:Page)=>page.evaluate(()=>(window as any).sources.flatMap((source:EventSource)=>{
+ const url=new URL(source.url,location.href);
+ return url.pathname==='/api/sessions/i18n-test/events'?[url.searchParams.get('cursor')]:[];
+}));
+
+async function retainedFixture(page:Page){
+ const gate=Promise.withResolvers<void>();
+ const old={id:'old-compact',status:'inProgress',startedAt:1760000000,items:[user('old-compact'),{id:'compact-old',type:'contextCompaction',status:'inProgress',startedAtMs:1760000000000},{id:'old-answer',type:'agentMessage',phase:'final_answer',text:'Retained old answer'}]};
+ const current={id:'current',status:'inProgress',items:[user('current'),{id:'live-answer',type:'agentMessage',phase:'final_answer',text:'Current live answer'}]};
+ // While the client was disconnected, the old active turn finished and a new one began.
+ const initial={thread:{id:'i18n-test',name:'Demo conversation',turns:[old]},epoch:'feedback',revision:0,syncCursor:'feedback:0',phase:'RUNNING',activeTurnId:old.id,pending:[],history:{nextCursor:null}};
+ const f=await fixture(page,[current],initial,gate.promise);
+ Object.assign(f.state,{revision:2,syncCursor:'feedback:2',phase:'RUNNING',activeTurnId:current.id,history:{nextCursor:current.id}});
+ const completed={...old,status:'completed',items:old.items.map(item=>item.type==='contextCompaction'?{...item,status:'completed'}:item).concat({id:'verified-answer',type:'agentMessage',phase:'final_answer',text:'Authoritative old completion'} as any)};
+ f.reads.historyPage={turns:[completed],nextCursor:null};
+ return {...f,completed,release:()=>{f.reads.gate=undefined;gate.resolve();}};
+}
+
+for(const width of [1440,390])for(const english of [false,true])test(`retained running compaction is verified once without disturbing current streaming ${width} ${english?'en':'zh'}`,async({page},info)=>{
+ await page.setViewportSize({width,height:900});const consoleErrors:string[]=[];page.on('console',message=>{if(message.type()==='error')consoleErrors.push(message.text());});
+ const f=await retainedFixture(page);if(english)await page.locator('#english').click();
+ await expect(page).toHaveURL(/\/tests\/turn-feedback.html$/);await expect(page).toHaveTitle('Demo conversation - Codex Web');
+ const old=page.locator('[data-turn-id="old-compact"]'),draft=page.locator('#message');
+ try{
+  await expect(old.locator('.execution-duration')).toBeVisible();await expect(old).toContainText('Retained old answer');
+  await draft.fill('Preserve expanded history draft');await draft.focus();f.release();
+  await expect(page.getByText('Authoritative old completion',{exact:true})).toBeVisible();await expect(old.locator('.execution-duration')).toHaveCount(0);
+  await expect(old).toContainText('Demo request old-compact');await expect(old).toContainText('Retained old answer');
+  await expect(page.getByRole('button',{name:english?'Steer':'插话',exact:true})).toBeEnabled();await expect(draft).toBeFocused();
+  f.state.thread.turns[0].items[1].text+=' + first delta';await f.change({delta:{turnId:'current',itemId:'live-answer',field:'text',offset:'Current live answer'.length,text:' + first delta'}});
+  await expect(page.getByText('Current live answer + first delta',{exact:true})).toBeVisible();
+  for(let i=0;i<3;i++)await f.update({});
+  expect(f.reads.historyReads).toEqual(['current']);expect(f.reads.count).toBe(4);
+  f.state.thread.turns[0].items[1].text+=' + second delta';await f.change({delta:{turnId:'current',itemId:'live-answer',field:'text',offset:'Current live answer + first delta'.length,text:' + second delta'}});
+  await expect(page.getByText('Current live answer + first delta + second delta',{exact:true})).toBeVisible();
+  await expect(draft).toHaveValue('Preserve expanded history draft');await expect(draft).toBeFocused();await expect(page.getByRole('alert')).toHaveCount(0);
+  await page.locator('.session-actions-trigger').focus();await page.keyboard.press('Enter');await expect(page.locator('.session-actions-trigger')).toHaveAttribute('aria-expanded','true');await page.keyboard.press('Escape');await expect(page.locator('.session-actions-trigger')).toBeFocused();
+  expect(f.calls.filter(call=>call.startsWith('POST '))).toEqual([]);expect(f.errors).toEqual([]);expect(consoleErrors).toEqual([]);expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
+  await expect(page.locator('vite-error-overlay')).toHaveCount(0);await page.screenshot({path:info.outputPath('retained-compaction-recovered.png'),fullPage:true});
+ }finally{f.release();}
+});
+
+test('failed retained history verification preserves old messages and offers a read-only retry',async({page},info)=>{
+ const f=await retainedFixture(page);await page.locator('#english').click();
+ try{
+  await page.locator('#message').fill('Preserve failed verification draft');f.reads.historyFail=true;f.release();
+  await expect(page.getByRole('alert')).toContainText('Fixture history verification failed');
+  await expect(page.locator('[data-turn-id="old-compact"] .execution-duration')).toBeVisible();await expect(page.getByText('Retained old answer',{exact:true})).toBeVisible();
+  await expect(page.getByText('Authoritative old completion',{exact:true})).toHaveCount(0);await expect(page.locator('#turn-outcome-old-compact')).toHaveCount(0);
+  const retry=page.getByRole('button',{name:'Resync',exact:true});await expect(retry).toBeVisible();
+  await page.screenshot({path:info.outputPath('retained-history-failed.png'),fullPage:true});
+  f.reads.historyFail=false;
+  const request=page.waitForRequest(r=>new URL(r.url()).searchParams.get('restartHistory')==='true');
+  await retry.focus();await page.keyboard.press('Enter');expect((await request).method()).toBe('GET');
+  await expect(page.getByText('Authoritative old completion',{exact:true})).toBeVisible();await expect(page.getByRole('alert')).toHaveCount(0);
+  await expect(page.locator('#message')).toHaveValue('Preserve failed verification draft');expect(f.reads.historyReads).toEqual(['current','current']);expect(f.calls.filter(call=>call.startsWith('POST '))).toEqual([]);expect(f.errors).toEqual([]);
+  await page.screenshot({path:info.outputPath('retained-history-retried.png'),fullPage:true});
+ }finally{f.release();}
+});
+
+test('cancelled retained history verification keeps old content and resumes safely on return',async({page},info)=>{
+ const f=await retainedFixture(page),historyGate=Promise.withResolvers<void>();f.reads.historyGate=historyGate.promise;await page.locator('#english').click();
+ try{
+  await page.locator('#message').fill('Preserve cancelled draft');f.release();await expect.poll(()=>f.reads.historyReads.length).toBe(1);
+  await page.evaluate(()=>window.dispatchEvent(new Event('pagehide')));
+  await expect(page.locator('.session-actions-trigger')).toHaveAttribute('aria-busy','false');
+  await expect(page.getByText('Retained old answer',{exact:true})).toBeVisible();await expect(page.getByText('Authoritative old completion',{exact:true})).toHaveCount(0);await expect(page.getByRole('alert')).toHaveCount(0);
+  f.reads.historyGate=undefined;historyGate.resolve();await page.evaluate(()=>window.dispatchEvent(new Event('pageshow')));
+  await expect(page.getByText('Authoritative old completion',{exact:true})).toBeVisible();await expect(page.locator('#message')).toHaveValue('Preserve cancelled draft');
+  await expect.poll(async()=>(await streamCursors(page)).slice(-2)).toEqual(['feedback:0','feedback:2']);
+  expect(f.reads.historyReads).toEqual(['current','current']);expect(f.calls.filter(call=>call.startsWith('POST '))).toEqual([]);expect(f.errors).toEqual([]);
+  await page.screenshot({path:info.outputPath('retained-history-cancel-recovered.png'),fullPage:true});
+ }finally{f.release();historyGate.resolve();}
+});
+
+test('a new epoch discards cancelled old history verification and keeps authoritative messages',async({page},info)=>{
+ const f=await retainedFixture(page),historyGate=Promise.withResolvers<void>();f.reads.historyGate=historyGate.promise;await page.locator('#english').click();
+ try{
+  await page.locator('#message').fill('Preserve epoch draft');f.release();await expect.poll(()=>f.reads.historyReads.length).toBe(1);
+  await page.evaluate(()=>window.dispatchEvent(new Event('pagehide')));await expect(page.locator('.session-actions-trigger')).toHaveAttribute('aria-busy','false');
+  await expect(page.getByText('Retained old answer',{exact:true})).toBeVisible();await expect(page.getByText('Authoritative old completion',{exact:true})).toHaveCount(0);
+  const authoritative={...f.completed,items:f.completed.items.map(item=>item.id==='verified-answer'?{...item,text:'New epoch authoritative answer'}:item)};
+  Object.assign(f.state,{epoch:'new-epoch',revision:0,syncCursor:'new-epoch:0',history:{nextCursor:null}});f.state.thread.turns=[authoritative,...f.state.thread.turns];
+  await page.evaluate(()=>window.dispatchEvent(new Event('pageshow')));await expect.poll(()=>f.reads.count).toBe(2);
+  await expect(page.getByText('New epoch authoritative answer',{exact:true})).toBeVisible();
+  await expect.poll(async()=>(await streamCursors(page)).slice(-2)).toEqual(['feedback:0','new-epoch:0']);
+  await expect(page.locator('.session-actions-trigger')).toHaveAttribute('aria-busy','false');
+  f.reads.historyGate=undefined;historyGate.resolve();
+  await f.change({delta:{turnId:'current',itemId:'live-answer',field:'text',offset:'Current live answer'.length,text:' after epoch'}});
+  await expect(page.getByText('Current live answer after epoch',{exact:true})).toBeVisible();await expect(page.getByText('Retained old answer',{exact:true})).toBeVisible();
+  await expect(page.getByText('New epoch authoritative answer',{exact:true})).toBeVisible();await expect(page.getByText('Authoritative old completion',{exact:true})).toHaveCount(0);await expect(page.locator('[data-turn-id="old-compact"] .execution-duration')).toHaveCount(0);await expect(page.getByRole('alert')).toHaveCount(0);
+  await expect(page.locator('#message')).toHaveValue('Preserve epoch draft');expect(f.reads.historyReads).toEqual(['current']);expect(f.calls.filter(call=>call.startsWith('POST '))).toEqual([]);expect(f.errors).toEqual([]);
+  await page.locator('.session-actions-trigger').focus();await page.keyboard.press('Enter');await expect(page.getByRole('button',{name:'Refresh conversation',exact:true})).toBeEnabled();await page.keyboard.press('Escape');await expect(page.locator('.session-actions-trigger')).toBeFocused();
+  await page.screenshot({path:info.outputPath('retained-history-epoch-safe.png'),fullPage:true});
+ }finally{f.release();historyGate.resolve();}
+});
+
 for(const width of [1440,390])for(const english of [false,true])test('authoritative completion corrects a cached stopped turn '+width+' '+(english?'en':'zh'),async({page},info)=>{
  await page.setViewportSize({width,height:900});
  const answer={id:'answer',type:'agentMessage',phase:'final_answer',text:'Authoritative completed answer'};
@@ -74,10 +173,17 @@ for(const width of [1440,390])for(const english of [false,true])test('manual res
 
 for(const width of [1440,1280,390,360])for(const english of [false,true])test('turn failures stay beside their requests and outside collapsed activity '+width+' '+(english?'en':'zh'),async({page},info)=>{
  await page.setViewportSize({width,height:900});
- const {calls,errors}=await fixture(page,[failed('work',[user('work'),command('first'),{id:'partial',type:'agentMessage',phase:'commentary',text:'Demo partial update'},command('last')]),failed('question',[user('question')]),failed('empty')]);
+ const rejected=failed('question',[user('question')]);
+ const missingModel=width===1440||width===360;
+ rejected.error=missingModel?{message:'The requested fixture model does not exist',codexErrorInfo:'modelNotFound'}:
+   {message:JSON.stringify({error:{type:'invalid_request_error',param:'reasoning.effort',code:'unsupported_value',message:'Fixture effort was rejected'}}),codexErrorInfo:'other'};
+ const {calls,errors}=await fixture(page,[failed('work',[user('work'),command('first'),{id:'partial',type:'agentMessage',phase:'commentary',text:'Demo partial update'},command('last')]),rejected,failed('empty')]);
  if(english)await page.locator('#english').click();
  const cards=page.locator('.turn-outcome');await expect(cards).toHaveCount(3);
  for(const id of ['work','question','empty'])await expect(page.locator('[data-turn-id="'+id+'"] > .turn-outcome')).toBeVisible();
+ const reason=missingModel?(english?'selected model is unavailable':'所选模型不可用'):(english?'does not support this reasoning effort':'不支持此推理强度');
+ await expect(page.locator('#turn-outcome-question .turn-outcome-reason')).toContainText(reason);
+ await expect(page.getByText('Demo request question',{exact:true})).toBeVisible();
  await expect(page.locator('.execution-process')).toHaveCount(2);await expect(page.locator('.execution-process[open]')).toHaveCount(0);
  await expect(page.locator('.execution-process')).not.toContainText(['本轮失败','本轮失败']);
  await expect(page.locator('.turn-outcome-recovery')).toHaveCount(1);

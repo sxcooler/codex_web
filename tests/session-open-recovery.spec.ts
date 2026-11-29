@@ -1,8 +1,8 @@
 import {test,expect,type Page} from '@playwright/test';
 
 async function setup(page:Page){
-  const state={opens:0,writes:[] as string[],failOpen:false,denied:false,external:false,holdRead:false,reading:false,finishRead:()=>{},holdStatus:false,statusReading:false,finishStatus:()=>{},holdOpen:false,finishOpen:()=>{},posted:[] as any[],holdSend:false,finishSend:()=>{},snapshot:{thread:{id:'recovery',name:'刷新恢复测试',turns:[] as any[]},phase:'IDLE',activeTurnId:null as string|null,pending:[],epoch:'test',syncCursor:'test:0'}};
-  await page.addInitScript(()=>{(window as any).recoveryStreams=[];window.EventSource=class extends EventTarget{closed=false;constructor(){super();(window as any).recoveryStreams.push(this);queueMicrotask(()=>this.dispatchEvent(new Event('ready')));}close(){this.closed=true;}} as any;});
+  const state={opens:0,writes:[] as string[],failOpen:false,denied:false,external:false,holdRead:false,reading:false,finishRead:()=>{},snapshotReads:0,statusReads:0,holdOpen:false,finishOpen:()=>{},posted:[] as any[],holdSend:false,finishSend:()=>{},snapshot:{thread:{id:'recovery',name:'刷新恢复测试',turns:[] as any[]},phase:'IDLE',activeTurnId:null as string|null,pending:[],epoch:'test',syncCursor:'test:0'}};
+  await page.addInitScript(()=>{(window as any).recoveryStreams=[];window.EventSource=class extends EventTarget{closed=false;url:string;constructor(url:string){super();this.url=url;(window as any).recoveryStreams.push(this);queueMicrotask(()=>this.dispatchEvent(new Event('ready')));}close(){this.closed=true;}} as any;});
   await page.route('**/api/**',async route=>{
     const path=new URL(route.request().url()).pathname;let data:any={},status=200;
     if(route.request().method()==='POST'&&path.startsWith('/api/sessions/'))state.writes.push(path);
@@ -12,8 +12,8 @@ async function setup(page:Page){
     else if(path==='/api/models')data={data:[]};
     else if(path==='/api/permission-modes')data={modes:[]};
     else if(path.endsWith('/open')){state.opens++;if(state.holdOpen)await new Promise<void>(resolve=>{state.finishOpen=resolve;});if(state.failOpen){status=state.denied?403:503;data={error:'测试：运行时暂不可用',code:state.denied?'FORBIDDEN':'RUNTIME_UNAVAILABLE'};}else{if(state.snapshot.phase==='UNKNOWN')state.snapshot.phase='IDLE';data={phase:state.external?'EXTERNAL':state.snapshot.phase};}}
-    else if(path==='/api/sessions/recovery'){if(state.holdRead){state.reading=true;await new Promise<void>(resolve=>{state.finishRead=resolve;});}data={...state.snapshot,...(state.external?{phase:'EXTERNAL',activeTurnId:null}:{})};}
-    else if(path.endsWith('/status')){if(state.holdStatus){state.statusReading=true;await new Promise<void>(resolve=>{state.finishStatus=resolve;});}data={resync:false};}
+    else if(path==='/api/sessions/recovery'){state.snapshotReads++;if(state.holdRead){state.reading=true;await new Promise<void>(resolve=>{state.finishRead=resolve;});}data={...state.snapshot,...(state.external?{phase:'EXTERNAL',activeTurnId:null}:{})};}
+    else if(path.endsWith('/status')){state.statusReads++;data={resync:false};}
     else if(path.endsWith('/messages')){
       const message=route.request().postDataJSON();state.posted.push(message);
       state.snapshot.phase='RUNNING';state.snapshot.activeTurnId='turn';
@@ -61,14 +61,22 @@ for(const width of [1280,390])for(const collapsed of [false,true])test(`ownershi
   expect(await geometry()).toEqual(before);expect(state.writes).toEqual([]);
   state.holdRead=false;state.finishRead();
   await expect(ownershipNotice.filter({visible:true})).toHaveCount(1);
-  state.holdStatus=true;await page.evaluate(()=>window.dispatchEvent(new Event('focus')));
-  await expect.poll(()=>state.statusReading).toBe(true);
-  await expect(page.locator('.connection')).toHaveText('核对中');
-  await expect(ownershipNotice).toHaveCount(0);
-  expect(await geometry()).toEqual(before);expect(state.writes).toEqual([]);
-  await page.screenshot({path:testInfo.outputPath('foreground-check.png')});
-  state.holdStatus=false;state.finishStatus();
+  const readsBeforeReturn=[state.snapshotReads,state.statusReads];
+  const sessionStreams=()=>page.evaluate(()=>((window as any).recoveryStreams as {url:string;closed:boolean}[])
+    .filter(stream=>stream.url.startsWith('/api/sessions/recovery/events')).map(({url,closed})=>({url,closed})));
+  const streamsBeforeReturn=await sessionStreams();
+  await page.evaluate(()=>window.dispatchEvent(new PageTransitionEvent('pagehide')));
+  await expect.poll(async()=>(await sessionStreams()).every(stream=>stream.closed)).toBe(true);
+  await page.evaluate(()=>window.dispatchEvent(new PageTransitionEvent('pageshow')));
+  await expect.poll(sessionStreams).toEqual([
+    ...streamsBeforeReturn.map(stream=>({...stream,closed:true})),
+    {url:'/api/sessions/recovery/events?cursor=test%3A0',closed:false}
+  ]);
+  await expect(page.locator('.connection')).toHaveText('待核实');
   await expect(ownershipNotice.filter({visible:true})).toHaveCount(1);
+  expect([state.snapshotReads,state.statusReads]).toEqual(readsBeforeReturn);
+  expect(await geometry()).toEqual(before);expect(state.writes).toEqual([]);
+  await page.screenshot({path:testInfo.outputPath('foreground-reconnected.png')});
   if(collapsed)await ownershipNotice.getByRole('button',{name:'查看详情',exact:true}).click();
   await page.getByRole('button',{name:'接续会话',exact:true}).click();
   await expect(page.getByRole('button',{name:'发送',exact:true})).toBeEnabled();
@@ -84,7 +92,7 @@ for(const width of [1280,390])for(const collapsed of [false,true])test(`ownershi
   expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
   expect(errors).toEqual([]);
   await page.screenshot({path:testInfo.outputPath('external-ownership.png')});
-  } finally {state.holdRead=false;state.finishRead();state.holdStatus=false;state.finishStatus();}
+  } finally {state.holdRead=false;state.finishRead();}
 });
 
 for(const width of [1440,390])test(`refresh during an unacknowledged send recovers without resending at ${width}px`,async({page})=>{

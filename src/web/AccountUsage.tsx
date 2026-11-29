@@ -3,33 +3,42 @@ import {msg,type UiText} from './i18n/text.ts';
 import type {Locale} from './i18n/types.ts';
 import {createTranslator} from './i18n/messages.ts';
 import {createContext,useCallback,useContext,useEffect,useRef,useState,type CSSProperties,type ReactNode} from 'react';
-import {api} from './api.ts';
+import {api,type ReadMode} from './api.ts';
+import {whenViewerAvailable,viewerAvailable} from './viewer.ts';
 import {absoluteTime,balanceText,codexCredits,countdown,creditCount,credits,finite,headlineRemaining,isCodex,pendingKey,readPending,remaining,timestamp,usableCredit,usageGroups,windowLabel,type AccountUsage,type ResetCredit,type ResetOperation,type UsageGroup} from './accountUsage.ts';
 import {sharedStateEvent,type SharedStateChange} from './sharedState.ts';
 
-const Context=createContext<{open:(source:HTMLElement)=>void;label:string;remaining:number|null;stale:boolean;content:ReactNode;watch:()=>()=>void}|null>(null);
+const Context=createContext<{open:(source:HTMLElement)=>void;remaining:number|null;content:ReactNode;watch:()=>()=>void}|null>(null);
 const nativeText=(value:unknown,fallback:string)=>typeof value==='string'&&value.trim()?value:fallback;
 const expiry=(credit:ResetCredit,locale:Locale)=>credit.expiresAt===null?createTranslator(locale)('account.expiry.none'):absoluteTime(credit.expiresAt,locale);
 const results:Record<string,UiText>={reset:msg('account.result.reset'),nothingToReset:msg('account.result.nothing'),noCredit:msg('account.result.noCredit'),alreadyRedeemed:msg('account.result.redeemed')};
-const rejectedCodes=new Set(['ACCOUNT_CREDIT_UNAVAILABLE','ACCOUNT_RESET_UNSUPPORTED','ACCOUNT_CHANGED','ACCOUNT_INVALID_INPUT','ACCOUNT_RESET_CONFLICT','ACCOUNT_RESET_BUSY']);
+const rejectedCodes=new Set(['ACCOUNT_CREDIT_UNAVAILABLE','ACCOUNT_RESET_UNSUPPORTED','ACCOUNT_CHANGED','ACCOUNT_INVALID_INPUT','ACCOUNT_RESET_CONFLICT','ACCOUNT_RESET_BUSY','ACCOUNT_RESET_NOT_STARTED']);
+const unverifiedAccount=(code:unknown)=>code==='ACCOUNT_CHANGED'||code==='ACCOUNT_IDENTITY_UNVERIFIED';
 const restoreUsageFocus=(content:Element|null|undefined)=>(content?.querySelector<HTMLElement>('.usage-heading button:enabled')??content?.querySelector<HTMLElement>('.usage-heading p'))?.focus({preventScroll:true});
 function Group({name,group,now}:{name:string;group:UsageGroup;now:number}){
   const {locale,t}=useLocale();
   const windows=[group.primary,group.secondary].filter(value=>value!=null);
   return <section className="usage-group"><h3>{name}</h3>{windows.length?windows.map((window,index)=>{const value=remaining(window),label=windowLabel(window?.windowDurationMins,locale);return <div className="usage-window" key={index} data-status={value===null?'unknown':'current'} style={value!==null?{'--usage-hue':value*1.5} as CSSProperties:undefined}><div><strong>{label}</strong><span className="usage-remaining">{value===null?t('account.unavailable'):t('account.remaining',Math.round(value))}</span></div>{value!==null?<progress max={100} value={value} aria-label={t('account.remaining.aria',name,label)}/>:null}<p className="small muted">{t('account.resetAt',absoluteTime(window?.resetsAt,locale))}<br/>{countdown(window?.resetsAt,now,locale)}</p></div>;}):<p className="muted">{t('account.unavailable')}</p>}</section>;
 }
-export function AccountUsageButton(){const {t}=useLocale();const state=useContext(Context);return state?<button type="button" className="account-usage-button" data-status={state.stale?'stale':state.remaining!==null?'current':'unknown'} style={state.remaining!==null?{'--usage-hue':state.remaining*1.5} as CSSProperties:undefined} onClick={event=>state.open(event.currentTarget)} aria-label={t('account.button.aria',state.stale,state.label)}><span className="usage-badge"><span>{t('account.badge')}</span><span className="usage-headline">{state.label}</span>{state.stale?<span className="usage-stale" aria-hidden="true">{t('account.stale.badge')}</span>:null}</span></button>:null;}
+export function AccountUsageButton(){
+  const {t}=useLocale(),state=useContext(Context);
+  if(!state)return null;
+  const remaining=state.remaining,percent=remaining===null?null:Math.round(remaining);
+  return <button type="button" className="account-usage-button" data-status={remaining===null?'unknown':'current'} style={remaining===null?undefined:{'--usage-hue':remaining*1.5} as CSSProperties} onClick={event=>state.open(event.currentTarget)} aria-label={t('account.button.aria',percent)}>
+    <span className="usage-badge"><span className="usage-badge-name">{t('account.badge')}</span><span className="usage-headline">{percent===null?null:<><span className="usage-separator"> · </span>{percent}%</>}</span></span>
+  </button>;
+}
 export function AccountUsagePanel({active=true}:{active?:boolean}){
   const state=useContext(Context),watch=state?.watch;
   useEffect(()=>active?watch?.():undefined,[active,watch]);
   return state?.content??null;
 }
-export function AccountUsageProvider({children}:{children:ReactNode}){
+export function AccountUsageProvider({children,viewKey}:{children:ReactNode;viewKey?:string}){
   const {locale,t,text}=useLocale();
   const [data,setData]=useState<AccountUsage|null>(null),[loading,setLoading]=useState(false),[error,setError]=useState<UiText>(''),[notice,setNotice]=useState<UiText>(''),[open,setOpen]=useState(false),[now,setNow]=useState(Date.now()),[visiblePanels,setVisiblePanels]=useState(0);
   const [selected,setSelected]=useState<{accountId:string;credit:ResetCredit}|null>(null),[pending,setPending]=useState<ResetOperation|null>(null),[busy,setBusy]=useState(false),[storageError,setStorageError]=useState<UiText>('');
   useEffect(()=>{if(pending||storageError||!notice||typeof notice!=='object'||!('key'in notice)||!notice.key.startsWith('account.result.'))return;const result=notice,timer=setTimeout(()=>{restoreUsageFocus(document.activeElement?.closest('.usage-content .operation-notice')?.closest('.usage-content'));setNotice(current=>current===result?'':current);},5000);return()=>clearTimeout(timer);},[notice,pending,storageError]);
-  const current=useRef(data),alive=useRef(true),usageGeneration=useRef(0),usageRevision=useRef(0),locked=useRef(false),inflight=useRef<{fresh:boolean;promise:Promise<AccountUsage|null>}|null>(null),panel=useRef<HTMLDialogElement>(null),confirmation=useRef<HTMLDialogElement>(null),cancel=useRef<HTMLButtonElement>(null),opener=useRef<HTMLElement|null>(null);
+  const current=useRef(data),alive=useRef(true),usageGeneration=useRef(0),usageRevision=useRef(0),locked=useRef(false),inflight=useRef<{fresh:boolean;readMode:ReadMode;promise:Promise<AccountUsage|null>}|null>(null),panel=useRef<HTMLDialogElement>(null),confirmation=useRef<HTMLDialogElement>(null),cancel=useRef<HTMLButtonElement>(null),opener=useRef<HTMLElement|null>(null);
   const watch=useCallback(()=>{setVisiblePanels(count=>count+1);return()=>setVisiblePanels(count=>count-1);},[]);
   const restorePending=(accountId:string|null)=>{try{setPending(accountId?readPending(accountId):null);setStorageError('');}catch(e:any){setPending(null);setStorageError(e?.message?e:msg('account.storage.unavailable'));}};
   const invalidate=useCallback(()=>{usageGeneration.current++;usageRevision.current++;current.current=null;setData(null);setPending(null);setSelected(null);setNotice('');setError('');setNow(Date.now());},[]);
@@ -42,33 +51,39 @@ export function AccountUsageProvider({children}:{children:ReactNode}){
     else restorePending(value.accountId);
     setError(value.error||'');setNow(Date.now());return value;
   },[]);
-  const read=useCallback(async(fresh=false):Promise<AccountUsage|null>=>{
+  const read=useCallback(async(fresh=false,readMode:ReadMode='foreground'):Promise<AccountUsage|null>=>{
     if(!alive.current)return null;
-    if(inflight.current){if(!fresh||inflight.current.fresh)return inflight.current.promise;await inflight.current.promise;return read(true);}
+    if(inflight.current){if((!fresh||inflight.current.fresh)&&(readMode==='passive'||inflight.current.readMode==='foreground'))return inflight.current.promise;await inflight.current.promise;return read(fresh,readMode);}
     const generation=usageGeneration.current,revision=usageRevision.current;setLoading(true);
     const promise=(async()=>{try{
-      const value:AccountUsage=await api('/account/usage'+(fresh?'?refresh=true':''));
+      const value=await api('/account/usage'+(fresh?'?refresh=true':''),undefined,undefined,readMode);
       if(!alive.current||generation!==usageGeneration.current)return null;
+      if(value.deferred)return current.current;
       // The same fresh read may be pushed before its HTTP response; use the newer valid snapshot.
       if(revision!==usageRevision.current&&current.current?.accountId===value.accountId&&finite(current.current?.updatedAt)&&finite(value.updatedAt)&&current.current!.updatedAt>=value.updatedAt)return current.current;
       return accept(value);
-    }catch(e:any){if(alive.current&&generation===usageGeneration.current&&revision===usageRevision.current){if(e.data?.code==='ACCOUNT_CHANGED')invalidate();setError(e?.message?e:msg('account.update.failed'));setNow(Date.now());}return null;}finally{inflight.current=null;if(alive.current)setLoading(false);}})();
-    inflight.current={fresh,promise};return promise;
+    }catch(e:any){if(alive.current&&generation===usageGeneration.current&&revision===usageRevision.current){if(unverifiedAccount(e.data?.code))invalidate();setError(e?.message?e:msg('account.update.failed'));setNow(Date.now());}return null;}finally{inflight.current=null;if(alive.current)setLoading(false);}})();
+    inflight.current={fresh,readMode,promise};return promise;
   },[accept,invalidate]);
   useEffect(()=>{
-    alive.current=true;void read();
+    alive.current=true;const unwatch=whenViewerAvailable(()=>void read());
     const lost=()=>{alive.current=false;invalidate();setOpen(false);};
     const shared=(event:Event)=>{
       if(!alive.current)return;const {kind,value}=(event as CustomEvent<SharedStateChange>).detail;
-      if(kind==='ready'){void read();return;}
       if(kind==='usage-invalidated'){invalidate();return;}
-      if(kind==='usage-error'){usageGeneration.current++;usageRevision.current++;if(value?.code==='ACCOUNT_CHANGED')invalidate();setError(typeof value?.message==='string'&&value.message.trim()?value.message:msg('account.update.failed'));setNow(Date.now());return;}
+      if(kind==='usage-error'){usageGeneration.current++;usageRevision.current++;if(unverifiedAccount(value?.code))invalidate();setError(typeof value?.message==='string'&&value.message.trim()?Object.assign(new Error(value.message),{code:value.code}):msg('account.update.failed'));setNow(Date.now());return;}
       if(kind==='usage')try{if(accept(value))usageRevision.current++;}catch(e:any){setError(e);}
     };
     const storage=()=>{restorePending(current.current?.accountId??null);};
     window.addEventListener(sharedStateEvent,shared);window.addEventListener('auth-lost',lost);window.addEventListener('storage',storage);
-    return()=>{alive.current=false;usageRevision.current++;window.removeEventListener(sharedStateEvent,shared);window.removeEventListener('auth-lost',lost);window.removeEventListener('storage',storage);};
+    return()=>{unwatch();alive.current=false;usageRevision.current++;window.removeEventListener(sharedStateEvent,shared);window.removeEventListener('auth-lost',lost);window.removeEventListener('storage',storage);};
   },[read,accept,invalidate]);
+  const previousView=useRef(viewKey);
+  useEffect(()=>{
+    if(previousView.current===viewKey)return;
+    previousView.current=viewKey;
+    if(viewerAvailable())void read();
+  },[viewKey,read]);
   useEffect(()=>{if(!visiblePanels)return;const timer=setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(timer);},[visiblePanels]);
   useEffect(()=>{const dialog=panel.current;if(open&&!dialog?.open)dialog?.showModal();else if(!open&&dialog?.open){dialog.close();opener.current?.focus();}},[open]);
   useEffect(()=>{const dialog=confirmation.current;if(selected&&!dialog?.open){dialog?.showModal();cancel.current?.focus();}else if(!selected&&dialog?.open)dialog.close();},[selected]);
@@ -98,7 +113,7 @@ export function AccountUsageProvider({children}:{children:ReactNode}){
   const confirm=()=>{
     if(locked.current||!selected)return;
     const latest=credits(current.current).find(credit=>credit.id===selected.credit.id),count=creditCount(current.current?.rateLimitResetCredits?.availableCount);
-    if(current.current?.accountId!==selected.accountId||!current.current.resetSupported||!freshEnough(current.current)||!latest||!usableCredit(latest)||count===null||BigInt(count)===0n){setSelected(null);setNotice(msg('account.reset.changed'));return;}
+    if(error||current.current?.accountId!==selected.accountId||!current.current.resetSupported||!freshEnough(current.current)||!latest||!usableCredit(latest)||count===null||BigInt(count)===0n){setSelected(null);setNotice(msg('account.reset.changed'));return;}
     try{
       if(readPending(selected.accountId)){restorePending(selected.accountId);setSelected(null);return;}
       const operation={accountId:selected.accountId,creditId:selected.credit.id as string,idempotencyKey:crypto.randomUUID()};
@@ -122,13 +137,13 @@ export function AccountUsageProvider({children}:{children:ReactNode}){
       {others.length?<details className="usage-others"><summary>{t('account.otherQuotas',others.length)}</summary>{others.map(([id,group])=><Group key={id} name={nativeText(group.limitName,id)} group={group} now={now}/>)}</details>:null}
       <section className="usage-group usage-balance"><div className="usage-balance-row"><div><h3>{t('account.balance.title')}</h3><p className="muted small">{t('account.balance.description')}</p></div><strong className="balance-value">{balanceText(codexCredits(data),locale)}</strong></div></section>
       <section className="usage-group"><h3>{t('account.credits.title')} <span className="muted">{t('account.credits.available',count??t('account.unavailable'),count!==null)}</span></h3>
-        {!data?.resetSupported?<p className="muted">{data?.resetUnavailableReason||t('account.reset.unsupported')}</p>:null}{storageError?<p role="alert" className="notice error">{text(storageError)}</p>:null}
+        {!data?.resetSupported&&!data?.stale?<p className="muted">{data?.resetUnavailableReason||t('account.reset.unsupported')}</p>:null}{storageError?<p role="alert" className="notice error">{text(storageError)}</p>:null}
         {pending?<div className="notice"><p>{t('account.reset.pending')}</p><button type="button" disabled={busy||!data?.resetSupported||loading} onClick={()=>void retry()}>{t('account.reset.retry')}</button></div>:null}
         {incomplete||(!items.length&&count!=='0')?<p className="muted">{t('account.credits.detailsUnavailable',!!items.length)}</p>:null}
         {items.map((credit,index)=><article className="usage-credit" key={typeof credit.id==='string'?credit.id:index}><h4>{nativeText(credit.title,t('account.credits.title'))}</h4><p>{t('account.credits.scope',credit.resetType==='codexRateLimits'?t('account.credits.scopeCodex'):t('account.credits.scopeUnknown'))}</p>{typeof credit.description==='string'?<p className="muted">{credit.description}</p>:null}<p className="small muted">{t('account.credits.expires',expiry(credit,locale))}</p>{usableCredit(credit,now)?<button type="button" disabled={!canReset||count===null||BigInt(count)===0n||loading} onClick={event=>void choose(credit,event.currentTarget)}>{t('account.credits.use')}</button>:<span className="muted small">{credit.status==='redeeming'?t('account.credits.redeeming'):credit.status==='redeemed'?t('account.credits.redeemed'):timestamp(credit.expiresAt)!==null&&timestamp(credit.expiresAt)!<=now?t('account.credits.expired'):t('account.unavailable')}</span>}</article>)}
       </section>
   </div>;
-  return <Context.Provider value={{open:source=>{opener.current=source;setOpen(true);setNow(Date.now());void read();},label:value===null||stale?'':` · ${Math.round(value)}%`,remaining:value,stale:stale||!!error,content,watch}}>{children}
+  return <Context.Provider value={{open:source=>{opener.current=source;setOpen(true);setNow(Date.now());void read();},remaining:value,content,watch}}>{children}
     <dialog ref={panel} className="account-usage-dialog" aria-labelledby="account-usage-title" onCancel={event=>{event.preventDefault();setOpen(false);}} onClick={event=>{if(event.target===event.currentTarget)setOpen(false);}}><div className="usage-content usage-dialog-heading">
       <div className="usage-heading"><h2 id="account-usage-title">{t('account.title')}</h2><button type="button" className="quiet" aria-label={t('account.close.title')} onClick={()=>setOpen(false)}>{t('account.close')}</button></div>
     </div><AccountUsagePanel active={open}/></dialog>

@@ -45,8 +45,43 @@ test('Web language preference and open restart precheck are display only',async(
 test('native speed description and its unsaved selection remain original',async({page})=>{
  await page.goto('/tests/i18n-settings.html?section=general');await expect(page.locator('#setting-service_tier')).toHaveValue('default');await page.locator('#setting-service_tier').selectOption('priority');await expect(page.getByText('Native tier description',{exact:true})).toBeVisible();const before=await requests(page);await switchLanguage(page,'en');await expect(page.locator('#setting-service_tier')).toHaveValue('priority');await expect(page.getByText('Native tier description',{exact:true})).toBeVisible();await expect(page.getByRole('button',{name:'Save configuration',exact:true})).toBeEnabled();expect(await requests(page)).toEqual(before);
 });
-test('plugins local search, original text and partial state survive language changes',async({page})=>{
- await page.goto('/tests/i18n-settings.html?section=plugins');await expect(page.getByText('Native plugin name',{exact:true})).toBeVisible();await page.locator('input[type=search]').fill('Native');await page.locator('.extensions-issues summary').click();await expect(page.locator('.extensions-issues')).toContainText('部分插件目录加载失败，其内容未知。');await expect(page.getByTestId('plugins-updated')).toContainText('当前分组更新时间');const before=await requests(page);await switchLanguage(page,'en');await expect(page.getByRole('searchbox',{name:'Search extensions',exact:true})).toHaveValue('Native');await expect(page.getByText('原始 plugin description',{exact:true}).first()).toBeVisible();await expect(page.locator('.extension-state')).toContainText('Enabled');await expect(page.locator('.extensions-issues')).toContainText('Some plugin directories failed to load. Their contents are unknown.');await expect(page.getByTestId('plugins-updated')).toContainText('Section update time');expect(await requests(page)).toEqual(before);
+test('plugins local search, original text and partial state survive language changes',async({page},info)=>{
+ await page.goto('/tests/i18n-settings.html?section=plugins');
+ const row=page.locator('.extension-list > li'),issues=page.locator('.extensions-issues'),diagnostics=page.locator('.extensions-diagnostics');
+ const reads=async()=>((await requests(page)) as [string,string][]).filter(([,path])=>path.startsWith('/api/codex/extensions?')).length;
+ await expect(row.getByText('Native plugin name',{exact:true})).toBeVisible();await expect.poll(reads).toBe(4);
+ await issues.locator('summary').click();await diagnostics.locator('summary').click();
+
+ async function verifyLocalization(stale:boolean){
+  const search=page.getByRole('searchbox',{name:'搜索插件',exact:true}),before=await requests(page);
+  await search.fill('不存在的扩展');await expect(row).toHaveCount(0);
+  await search.fill('原始');await expect(row.getByText('原始 plugin description',{exact:true})).toBeVisible();
+  await expect(issues.getByText('plugin-directories: 部分插件目录加载失败，其内容未知。',{exact:true})).toBeVisible();
+  await expect(page.getByTestId('plugins-updated')).toContainText('当前分组更新时间');
+  if(stale)await expect(row.getByRole('switch',{name:'停用 Native plugin name',exact:true})).toBeDisabled();
+  else await expect(row.locator('.extension-state')).toHaveText('已启用');
+  await page.screenshot({path:info.outputPath(stale?'plugins-retained-zh.png':'plugins-partial-zh.png')});
+
+  await switchLanguage(page,'en');
+  await expect(page.getByRole('searchbox',{name:'Search extensions',exact:true})).toHaveValue('原始');
+  await expect(row.getByText('Native plugin name',{exact:true})).toBeVisible();await expect(row.getByText('原始 plugin description',{exact:true})).toBeVisible();
+  await expect(issues.getByText('plugin-directories: Some plugin directories failed to load. Their contents are unknown.',{exact:true})).toBeVisible();
+  await expect(page.getByTestId('plugins-updated')).toContainText('Section update time');
+  if(stale){
+   await expect(row.getByText('Stale · refresh to verify',{exact:true})).toBeVisible();
+   const toggle=row.getByRole('switch',{name:'Disable Native plugin name',exact:true});
+   await expect(toggle).toBeChecked();await expect(toggle).toBeDisabled();
+  }else await expect(row.locator('.extension-state')).toHaveText('Enabled');
+  expect(await requests(page)).toEqual(before);
+  await page.screenshot({path:info.outputPath(stale?'plugins-retained-en.png':'plugins-partial-en.png')});
+ }
+
+ await verifyLocalization(false);
+ await page.evaluate(()=>(window as any).failPluginsSource());
+ await page.getByRole('button',{name:'Refresh',exact:true}).click();await expect.poll(reads).toBe(8);
+ await expect(issues.getByText('plugins: The native catalog could not be read. Refresh before changing it.',{exact:true})).toBeVisible();
+ await expect(row.getByRole('switch',{name:'Disable Native plugin name',exact:true})).toBeDisabled();
+ await switchLanguage(page,'zh-CN');await verifyLocalization(true);
 });
 test('notification results change language without repeating permission or subscription work',async({page})=>{
  await page.addInitScript(()=>{(window as any).notificationCalls=[];Object.defineProperty(window,'Notification',{configurable:true,value:class{static permission='default';static async requestPermission(){(window as any).notificationCalls.push('permission');return 'denied';}}});Object.defineProperty(window,'PushManager',{configurable:true,value:class{}});Object.defineProperty(navigator.serviceWorker,'getRegistration',{configurable:true,value:async()=>{(window as any).notificationCalls.push('registration');return {pushManager:{getSubscription:async()=>{(window as any).notificationCalls.push('subscription');return null;}}};}});});

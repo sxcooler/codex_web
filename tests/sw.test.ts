@@ -8,7 +8,7 @@ function routeClient(creationThread:string,currentThread:string,options:any={}){
  return {id:options.id??creationThread,frameType:'top-level',url:'https://codex.example/sessions/'+creationThread,
  focus:options.focus??(async()=>{}),
  postMessage:(message:any,ports:any[])=>{
-  if(message.type==='codex-notification-route')ports[0].postMessage({type:'codex-notification-route',threadId:currentThread});
+  if(['codex-notification-route','codex-notification-view'].includes(message.type))ports[0].postMessage({type:message.type,threadId:currentThread});
   else if(message.target?.threadId===currentThread){options.delivered?.(message.target);ports[0].postMessage({type:'codex-notification-accepted',target:message.target});}
  }};
 }
@@ -139,7 +139,7 @@ test('a newer click activates last after an older openWindow resolves late',asyn
 test('push renders generic notification and clicks only a validated local thread URL',async()=>{
  const listeners:any={},notifications:any[]=[],opened:string[]=[];let pending:Promise<any>|undefined;
  const self={location:{origin:'https://codex.example'},addEventListener:(name:string,handler:any)=>listeners[name]=handler,registration:{showNotification:async(title:string,options:any)=>notifications.push({title,...options})},clients:{matchAll:async()=>[],openWindow:async(url:string)=>opened.push(url)}};
- runInNewContext(await readFile(new URL('../public/sw.js',import.meta.url),'utf8'),{self,URL,performance});
+ runInNewContext(await readFile(new URL('../public/sw.js',import.meta.url),'utf8'),{self,URL,performance,setTimeout,clearTimeout});
  listeners.push({data:{json:()=>({threadId:'../../evil',title:'bad'})},waitUntil:(p:any)=>pending=p});assert.equal(notifications.length,0);
  listeners.push({data:{json:()=>({threadId:'thread-1',title:'private prompt',url:'https://evil.example'})},waitUntil:(p:any)=>pending=p});await pending;
  assert.equal(notifications[0].title,'Codex 通知');assert.equal(notifications[0].body,'点击打开会话');
@@ -176,7 +176,7 @@ test('an unready same-thread page uses the remaining click budget before opening
 test('new notification window encodes only validated local target fields and legacy notifications still work',async()=>{
  const listeners:any={},opened:string[]=[];let pending:Promise<any>|undefined;
  const self={location:{origin:'https://codex.example'},addEventListener:(name:string,handler:any)=>listeners[name]=handler,clients:{matchAll:async()=>[{url:'https://evil.example/sessions/thread-1',focus:()=>{throw Error('foreign');}}],openWindow:async(url:string)=>opened.push(url)}};
- runInNewContext(await readFile(new URL('../public/sw.js',import.meta.url),'utf8'),{self,URL,performance});
+ runInNewContext(await readFile(new URL('../public/sw.js',import.meta.url),'utf8'),{self,URL,performance,setTimeout,clearTimeout});
  const click=async(data:any)=>{listeners.notificationclick({notification:{data,close:()=>{}},waitUntil:(p:any)=>pending=p});await pending;};
  await click({threadId:'thread-1',turnId:'turn:1',requestId:'request:1',kind:'approval',url:'https://evil.example'});
  const url=new URL(opened[0]);assert.equal(url.origin,self.location.origin);assert.equal(url.pathname,'/sessions/thread-1');assert.equal(url.searchParams.get('turnId'),'turn:1');assert.equal(url.searchParams.get('requestId'),'request:1');
@@ -192,4 +192,66 @@ test('a delayed older click cannot overwrite the newer notification target',asyn
  listeners.notificationclick({notification:{data:{threadId:'thread-1',turnId:'turn:1',itemId:'old'},close:()=>{}},waitUntil:(p:any)=>first=p});await focusStarted;
  listeners.notificationclick({notification:{data:{threadId:'thread-1',turnId:'turn:1',itemId:'new'},close:()=>{}},waitUntil:(p:any)=>second=p});release();await Promise.all([first!,second!]);
  assert.deepEqual(delivered,['old','new']);
+});
+
+for(const kind of ['complete','failed','approval','input'])test('push suppresses '+kind+' while the current real thread is foreground',async()=>{
+ const listeners:any={},notifications:any[]=[];let pending:Promise<any>;
+ const client={...routeClient('old-creation','target'),focused:true,visibilityState:'visible'};
+ const self={location:{origin:'https://codex.example'},addEventListener:(name:string,handler:any)=>listeners[name]=handler,registration:{showNotification:async(...args:any[])=>notifications.push(args)},clients:{matchAll:async()=>[client],get:async()=>client}};
+ runInNewContext(await readFile(new URL('../public/sw.js',import.meta.url),'utf8'),{self,URL,performance,MessageChannel,setTimeout,clearTimeout});
+ listeners.push({data:{json:()=>({threadId:'target',kind})},waitUntil:(p:any)=>pending=p});await pending!;
+ assert.equal(notifications.length,0,'a foreground current-thread event must not create a system notification');
+});
+for(const scenario of [
+ {name:'current route differs from its old matching URL',current:'other',visible:'visible',focused:true,latestVisible:'visible',latestFocused:true},
+ {name:'same thread is hidden',current:'target',visible:'hidden',focused:false,latestVisible:'hidden',latestFocused:false},
+ {name:'same thread is visible but unfocused',current:'target',visible:'visible',focused:false,latestVisible:'visible',latestFocused:false},
+ {name:'focus is lost during the route probe',current:'target',visible:'visible',focused:true,latestVisible:'hidden',latestFocused:false},
+])test('push still notifies when '+scenario.name,async()=>{
+ const listeners:any={},notifications:any[]=[];let pending:Promise<any>;
+ const client={...routeClient('target',scenario.current),focused:scenario.focused,visibilityState:scenario.visible};
+ const self={location:{origin:'https://codex.example'},addEventListener:(name:string,handler:any)=>listeners[name]=handler,registration:{showNotification:async(...args:any[])=>notifications.push(args)},clients:{matchAll:async()=>[client],get:async()=>({...client,focused:scenario.latestFocused,visibilityState:scenario.latestVisible})}};
+ runInNewContext(await readFile(new URL('../public/sw.js',import.meta.url),'utf8'),{self,URL,performance,MessageChannel,setTimeout,clearTimeout});
+ listeners.push({data:{json:()=>({threadId:'target',kind:'complete'})},waitUntil:(p:any)=>pending=p});await pending!;
+ assert.equal(notifications.length,1,'uncertain or non-current views must keep their notification');
+});
+for(const phase of ['enumeration','route','refresh'])test('push notifies within its total budget when '+phase+' cannot respond',async()=>{
+ const clock=notificationClock(),listeners:any={},notifications:any[]=[];let pending:Promise<any>,finished=false;
+ const client={...routeClient('target','target'),focused:true,visibilityState:'visible'};
+ if(phase==='route')client.postMessage=()=>{};
+ const self={location:{origin:'https://codex.example'},addEventListener:(name:string,handler:any)=>listeners[name]=handler,registration:{showNotification:async(...args:any[])=>notifications.push(args)},clients:{matchAll:async()=>phase==='enumeration'?await new Promise(()=>{}):[client],get:async()=>phase==='refresh'?await new Promise(()=>{}):client}};
+ runInNewContext(await readFile(new URL('../public/sw.js',import.meta.url),'utf8'),{self,URL,MessageChannel,...clock});
+ listeners.push({data:{json:()=>({threadId:'target',kind:'complete'})},waitUntil:(p:any)=>pending=p});void pending!.then(()=>finished=true);
+ await clock.advance(1001);assert.equal(finished,true,'foreground detection must never hold a notification indefinitely');assert.equal(notifications.length,1);
+});
+for(const phase of ['enumeration','post','refresh'])test('push preserves a notification after '+phase+' fails',async()=>{
+ const listeners:any={},notifications:any[]=[];let pending:Promise<any>;
+ const client={...routeClient('target','target'),focused:true,visibilityState:'visible'};
+ if(phase==='post')client.postMessage=()=>{throw Error('page closed');};
+ const self={location:{origin:'https://codex.example'},addEventListener:(name:string,handler:any)=>listeners[name]=handler,registration:{showNotification:async(...args:any[])=>notifications.push(args)},clients:{matchAll:async()=>{if(phase==='enumeration')throw Error('unavailable');return[client];},get:async()=>{if(phase==='refresh')throw Error('page closed');return client;}}};
+ runInNewContext(await readFile(new URL('../public/sw.js',import.meta.url),'utf8'),{self,URL,performance,MessageChannel,setTimeout,clearTimeout});
+ listeners.push({data:{json:()=>({threadId:'target',kind:'complete'})},waitUntil:(p:any)=>pending=p});await pending!;assert.equal(notifications.length,1);
+});
+test('push foreground probing cannot overwrite a pending click route ready signal',async()=>{
+ const clock=notificationClock(),listeners:any={},notifications:any[]=[],focused:string[]=[];let clicking:Promise<any>,pushing:Promise<any>,queries=0;
+ const target=routeClient('creation','target',{id:'clicking',focus:async()=>focused.push('target')}),post=target.postMessage;
+ target.postMessage=(message:any,ports:any[])=>{if(message.type==='codex-notification-route'&&++queries===1)return;post(message,ports);};
+ const foreground={...routeClient('foreground','other'),focused:true,visibilityState:'visible',postMessage:()=>{}};
+ const self={location:{origin:'https://codex.example'},addEventListener:(name:string,handler:any)=>listeners[name]=handler,registration:{showNotification:async(...args:any[])=>notifications.push(args)},clients:{matchAll:async()=>[target,foreground],get:async()=>foreground,openWindow:async()=>{throw Error('existing click must be reused');}}};
+ runInNewContext(await readFile(new URL('../public/sw.js',import.meta.url),'utf8'),{self,URL,MessageChannel,...clock});
+ listeners.notificationclick({notification:{data:{threadId:'target'},close:()=>{}},waitUntil:(p:any)=>clicking=p});await clock.advance(0);
+ listeners.push({data:{json:()=>({threadId:'other',kind:'complete'})},waitUntil:(p:any)=>pushing=p});await clock.advance(0);
+ listeners.message({data:{type:'codex-notification-ready'},source:{id:target.id,url:target.url}});await clock.advance(1001);await Promise.all([clicking!,pushing!]);
+ assert.deepEqual(focused,['target']);assert.equal(queries,2);assert.equal(notifications.length,1);
+});
+
+for(const legacy of [false,true])test('push notifies when the foreground page '+(legacy?'only supports the legacy click route':'cannot confirm authenticated viewing'),async()=>{
+ const clock=notificationClock(),listeners:any={},notifications:any[]=[];let pending:Promise<any>;
+ const client={...routeClient('target','target'),focused:true,visibilityState:'visible',postMessage:(message:any,ports:any[])=>{
+  if(legacy&&message.type!=='codex-notification-route')return;
+  ports[0].postMessage({type:message.type,threadId:message.type==='codex-notification-view'?null:'target'});
+ }};
+ const self={location:{origin:'https://codex.example'},addEventListener:(name:string,handler:any)=>listeners[name]=handler,registration:{showNotification:async(...args:any[])=>notifications.push(args)},clients:{matchAll:async()=>[client],get:async()=>client}};
+ runInNewContext(await readFile(new URL('../public/sw.js',import.meta.url),'utf8'),{self,URL,MessageChannel,...clock});
+ listeners.push({data:{json:()=>({threadId:'target',kind:'complete'})},waitUntil:(p:any)=>pending=p});await clock.advance(1001);await pending!;assert.equal(notifications.length,1,'route identity alone must never silence an unreadable conversation');
 });

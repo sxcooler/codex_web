@@ -5,6 +5,7 @@ import {ProjectCatalog,rootKey} from '../src/server/project-catalog.ts';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {createServer,get} from 'node:http';
 
 const workspace=(id:string,path='/work/'+id,name=id)=>({id,path,name});
 const native=(id:string,path:string,name=id)=>({id,name,roots:[{path}]});
@@ -65,12 +66,41 @@ test('a workspace discovered during registration is synchronized by the same sha
   f.runtime.createProject=async(input:any)=>{started.resolve();await gate.promise;return create(input);};
   try{const first=f.catalog.sync();await started.promise;f.workspaces.push(workspace('two'));const second=f.catalog.sync();gate.resolve();await Promise.all([first,second]);assert.equal(f.calls.length,2);assert.equal(f.catalog.snapshot().workspaces.length,2);}finally{f.metadata.close();}
 });
-test('native change notification during a catalog read refreshes after that shared read finishes',async()=>{
-  const f=fixture([workspace('one')],[native('official','/work/one','Old')]),gate=Promise.withResolvers<void>(),started=Promise.withResolvers<void>();let first=true;
-  f.runtime.listProjects=async()=>{if(first){first=false;started.resolve();await gate.promise;return [native('official','/work/one','Old')];}return [native('official','/work/one','New')];};
-  try{const initial=f.catalog.sync();await started.promise;const notified=f.catalog.refreshNative();gate.resolve();await Promise.all([initial,notified]);assert.equal(f.catalog.snapshot().projects[0].name,'New');assert.equal(f.calls.length,0);}finally{f.metadata.close();}
+test('native change notification during a catalog read is picked up by the next read without viewers',async()=>{
+  const f=fixture(),gate=Promise.withResolvers<void>(),started=Promise.withResolvers<void>();let lists=0;
+  f.runtime.listProjects=async()=>{if(++lists===1){started.resolve();await gate.promise;return [native('official','/work/one','Old')];}return [native('official','/work/one','New')];};
+  try{
+    const initial=f.catalog.read();await started.promise;f.catalog.invalidate();gate.resolve();
+    const stale=await initial;assert.equal(stale.projects[0].name,'Old');assert.equal(stale.stale,true);assert.equal(lists,1);
+    const verified=await f.catalog.read();assert.equal(verified.projects[0].name,'New');assert.equal(verified.stale,false);assert.equal(lists,2);assert.equal(f.calls.length,0);
+  }finally{gate.resolve();await f.catalog.close();f.metadata.close();}
 });
 test('metadata mapping, suppression and idempotency persist across reopen without changing historical sessions',async()=>{
   const dir=await mkdtemp(join(tmpdir(),'project-sync-store-')),path=join(dir,'metadata.sqlite');let store=new MetadataStore(path);
   try{const history=store.save('historical','/historical','Old'),record=store.projectSync('/home','workspace');record.native_project_id='native';record.suppressed=true;store.saveProjectSync('/home','workspace',record);store.close();store=new MetadataStore(path);assert.deepEqual(store.projectSync('/home','workspace'),record);assert.deepEqual(store.get('historical'),history);assert.notEqual(store.projectSync('/other-home','workspace').idempotency_key,record.idempotency_key);}finally{store.close();await rm(dir,{recursive:true,force:true});}
+});
+
+test('disconnecting one HTTP reader leaves the shared native job available to another reader',async()=>{
+  const f=fixture(),gate=Promise.withResolvers<void>(),started=Promise.withResolvers<void>(),both=Promise.withResolvers<void>();let readers=0,lists=0;
+  f.runtime.listProjects=async()=>{lists++;started.resolve();await gate.promise;return [];};
+  const server=createServer(async(_request,response)=>{if(++readers===2)both.resolve();const value=await f.catalog.read();if(!response.destroyed){response.writeHead(200,{'content-type':'application/json'});response.end(JSON.stringify(value));}});
+  await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',()=>{server.off('error',reject);resolve();});});const origin='http://127.0.0.1:'+(server.address() as any).port,controller=new AbortController();
+  try{
+    const read=(signal?:AbortSignal)=>new Promise<any>((resolve,reject)=>{get(origin,{signal},response=>{let body='';response.setEncoding('utf8');response.on('data',chunk=>body+=chunk);response.on('end',()=>resolve(JSON.parse(body)));response.on('error',reject);}).on('error',reject);});
+    const first=read(controller.signal);await Promise.race([started.promise,first.then(()=>{throw Error('first reader ended before native job started');})]);
+    const second=read();await Promise.race([both.promise,second.then(()=>{throw Error('second reader ended before both readers arrived');})]);controller.abort();await assert.rejects(first,error=>(error as Error).name==='AbortError');
+    assert.equal(lists,1);assert.equal(f.calls.length,0,'one detached reader cannot restart or advance the native job');gate.resolve();
+    const result=await second;assert.equal(result.state,'ready');assert.equal(result.workspaces[0].status,'synced');assert.equal(lists,1);assert.equal(f.calls.length,1);assert.ok(f.calls[0].idempotencyKey);
+  }finally{gate.resolve();server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));await f.catalog.close();f.metadata.close();}
+});
+
+test('read recovery after a lost native creation receipt reuses persisted key and adds only one actual project',async()=>{
+  const f=fixture(),accepted=new Map<string,any>();let lost=true,actual=0;
+  f.runtime.createProject=async(input:any)=>{f.calls.push(input);if(!accepted.has(input.idempotencyKey)){actual++;accepted.set(input.idempotencyKey,native('accepted','/work/one'));}if(lost){lost=false;throw Error('native receipt lost');}return accepted.get(input.idempotencyKey);};
+  try{
+    await f.catalog.read();assert.equal(f.catalog.snapshot().workspaces[0].status,'failed');assert.equal(actual,1);
+    const reopened=new ProjectCatalog(f.runtime,{list:async()=>f.workspaces,resolve:async()=>f.workspaces[0]} as any,f.metadata,()=>{});
+    const result=await reopened.read();assert.equal(result.workspaces[0].status,'synced');assert.equal(f.calls.length,2);assert.equal(f.calls[0].idempotencyKey,f.calls[1].idempotencyKey);assert.equal(actual,1);
+    await reopened.read();assert.equal(f.calls.length,2,'an already synchronized catalog performs no native creation');await reopened.close();
+  }finally{await f.catalog.close();f.metadata.close();}
 });

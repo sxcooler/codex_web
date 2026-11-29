@@ -2,6 +2,17 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { api } from '../src/web/api.ts';
 
+test('passive GET opts into existing-instance reads and preserves deferred responses',async t=>{
+  const requests:RequestInit[]=[];
+  t.mock.method(globalThis,'fetch',async(_url:any,init:any)=>{requests.push(init);return new Response(JSON.stringify({deferred:true}));});
+  assert.deepEqual(await api('/sessions',undefined,undefined,'passive'),{deferred:true});
+  await api('/sessions');await api('/sessions/thread/messages',{},undefined,'passive');
+  assert.equal(new Headers(requests[0].headers).get('X-Codex-Read-Mode'),'passive');
+  assert.equal(new Headers(requests[1].headers).get('X-Codex-Read-Mode'),null);
+  assert.equal(new Headers(requests[2].headers).get('X-Codex-Read-Mode'),null,'Writes never inherit passive read semantics');
+  assert.equal(requests[2].body,'{}');
+});
+
 test('read timeout is distinguished from disconnection before headers and during body loading', async t => {
   for (const body of [false, true]) {
     const controller = new AbortController();

@@ -16,6 +16,7 @@ test('Web restart requires authentication, CSRF, confirmation and an idle runtim
   try {
     await initializeAuth(dir, 'restart-test-password');
     app = await buildServer({ dataDir: dir, origin: 'http://localhost:3000', runtime: {
+      touch(){},
       async assertNativeIdle() { if (busy) throw Object.assign(Error('仍有活动会话'), { statusCode: 409, code: 'RUNTIME_THREAD_BUSY' }); },
       async inspectRestart(){return inspection();},
       async authorizeRestart(selection:any){selections.push(selection);if(busy&&selection.mode!=='force')throw Object.assign(Error('仍有活动会话'),{statusCode:409,code:'RUNTIME_THREAD_BUSY'});if(selection.mode==='force'&&!selection.version)throw Object.assign(Error('Missing version'),{statusCode:400,code:'RUNTIME_INVALID_INPUT'});return selection.mode==='force'?{epoch:'fixture-epoch',sessions:[{threadId:'fixture-active',turnId:'fixture-turn'}]}:undefined;},

@@ -19,9 +19,9 @@ try{
   page.setDefaultTimeout(8000);
   await page.clock.install({time:new Date('2026-10-09T00:00:00Z')});await page.clock.pauseAt(new Date('2026-10-09T00:00:01Z'));
   await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/tests/git-fetch-notice.html`);
-  const refresh=page.locator('.panel-refresh'),notice=page.locator('.fetch-result');
+  const refresh=page.locator('.tabs > .panel-refresh + button'),notice=page.locator('.fetch-result');
   await page.getByRole('button',{name:'Git 日志',exact:true}).click();
-  const waitReady=async()=>{await page.waitForFunction(()=>document.querySelector('.panel-refresh')&&!document.querySelector('.panel-refresh').disabled);};
+  const waitReady=async()=>{await page.waitForFunction(()=>{const button=document.querySelector('.tabs > .panel-refresh + button')??document.querySelector('.panel-refresh');return button&&!button.disabled;});};
   const fetchResult=async value=>{result=value;await waitReady();await refresh.click();await notice.waitFor();};
   for(const automatic of [false,true]){
    await waitReady();await fetchResult({remotes:[{name:'origin',status:'updated'}]});
@@ -53,7 +53,7 @@ try{
   await fetchResult({remotes:[{name:'origin',status:'updated'}]});await page.clock.fastForward(4000);
   await page.evaluate(()=>window.renderNoticeSession('new-session'));await waitReady();await notice.waitFor({state:'detached'});
   await fetchResult({error:'new session failure'});await page.clock.fastForward(6000);assert.match(await notice.textContent(),/new session failure/);
-  hold=true;await waitReady();await refresh.click();await page.waitForFunction(()=>document.querySelector('[role=status]')?.textContent.includes('正在获取'));
+  hold=true;await waitReady();await refresh.click();await page.waitForFunction(()=>[...document.querySelectorAll('[role=status]')].some(node=>node.textContent.includes('正在获取')));
   await page.evaluate(()=>window.renderNoticeSession('third-session'));await waitReady();await held.fulfill({json:{error:'old session late failure'}});hold=false;
   await page.clock.fastForward(6000);assert.equal(await notice.count(),0,'late previous-session result must stay discarded');assert.deepEqual(errors,[]);
   console.log(JSON.stringify({width,result:'PASS',calls,successExpiry:true,skippedExpiry:true,failuresRetained:true,newResultProtected:true,contextCleanup:true,errors}));await page.close();

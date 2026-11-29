@@ -9,8 +9,9 @@ window.fetch=async(input,options)=>{
  if(url.endsWith('/git/fetch'))return Response.json({skipped:'no-remotes'});
  if(url.includes('/files/entry?'))return Response.json({path:new URL(url,location.origin).searchParams.get('path'),type:'file'});
  if(window.mode==='hang')return new Promise((resolve,reject)=>{const signal=options.signal;if(signal.aborted)reject(signal.reason);else signal.addEventListener('abort',()=>reject(signal.reason),{once:true})});
+ if(url.includes('/git/files?'))return Response.json({files:url.includes('staged=true')?[]:[{path:'notes.txt',status:'M'}]});
  if(url.includes('/files?'))return Response.json({files:[{path:'notes.txt',type:'file'}]});
- if(url.includes('/git/files?'))return Response.json({files:[{path:'notes.txt',status:'M'}]});
+ if(url.includes('/git/log'))return Response.json({commits:[],branches:[]});
  if(url.includes('/git/diff?'))return Response.json({hunks:[{oldStart:1,oldLines:1,newStart:1,newLines:1,lines:[{kind:'add',newLine:1,text:'diff retry succeeded'}]}]});
  return Response.json({text:'retry succeeded'});
 };

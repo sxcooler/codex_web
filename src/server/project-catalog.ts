@@ -1,12 +1,13 @@
 import {randomUUID} from 'node:crypto';
 import {posix,win32} from 'node:path';
+import {isDeepStrictEqual} from 'node:util';
 import type {Runtime,NativeProject,NativeProjectContext} from '../codex/runtime.ts';
 import type {Projects,Project} from '../projects.ts';
 import type {MetadataStore} from './metadata.ts';
 
 export type CatalogProject={id:string;name:string;roots:Array<{path:string;workspaceId:string|null;available:boolean}>};
 export type CatalogWorkspace={workspaceId:string;nativeProjectId:string|null;status:'syncing'|'synced'|'failed'|'removed'|'ambiguous';error?:string;matches?:string[]};
-export type CatalogSnapshot={state:'ready'|'loading'|'unavailable';updatedAt:number|null;projects:CatalogProject[];workspaces:CatalogWorkspace[];error?:string;sessionSync?:{pending:number;failed:number}};
+export type CatalogSnapshot={state:'ready'|'loading'|'unavailable';updatedAt:number|null;projects:CatalogProject[];workspaces:CatalogWorkspace[];stale?:boolean;error?:string;sessionSync?:{pending:number;failed:number}};
 export function rootKey(path:string,platform=process.platform):string{
   if(platform==='win32'){
     const normal=path.replaceAll('/','\\').replace(/^\\\\\?\\UNC\\/i,'\\\\').replace(/^\\\\\?\\/,'');
@@ -19,12 +20,19 @@ const failure=(statusCode:number,message:string)=>Object.assign(new Error(messag
 // Native names and roots stay authoritative; SQLite stores only synchronization identity.
 export class ProjectCatalog {
   private value:CatalogSnapshot={state:'loading',updatedAt:null,projects:[],workspaces:[]};
+  private published?:CatalogSnapshot;
   private native:NativeProject[]=[];
   private home?:string;
   private context?:NativeProjectContext;
   private job?:Promise<void>;
   private maintenance?:Promise<void>;
   private timer?:ReturnType<typeof setInterval>;
+  private refreshTimer?:ReturnType<typeof setTimeout>;
+  private started=false;
+  private viewers=0;
+  private dirty=true;
+  private passiveDeferred=false;
+  private invalidation=0;
   private rescanRequested=false;
   private closed=false;
   private runtime:Runtime;
@@ -33,11 +41,32 @@ export class ProjectCatalog {
   private changed:()=>void;
   constructor(runtime:Runtime,projects:Projects,metadata:MetadataStore,changed:()=>void){this.runtime=runtime;this.projects=projects;this.metadata=metadata;this.changed=changed;}
   snapshot():CatalogSnapshot{return structuredClone(this.value);}
-  start(){if(this.closed||this.timer)return;this.timer=setInterval(()=>void this.maintain(),60_000);this.timer.unref();void this.maintain();}
+  start(){this.started=true;this.setViewers(this.viewers);}
+  setViewers(count:number){
+    this.viewers=count;
+    if(!count||this.closed){clearInterval(this.timer);clearTimeout(this.refreshTimer);this.timer=undefined;this.refreshTimer=undefined;return;}
+    if(this.started&&!this.timer){this.timer=setInterval(()=>void this.backgroundMaintenance(),60_000);this.timer.unref();}
+  }
+  invalidate(){if(this.closed)return;this.dirty=true;this.invalidation++;this.changed();if(!this.viewers||!this.runtime.isRunning()||this.refreshTimer)return;this.refreshTimer=setTimeout(()=>{this.refreshTimer=undefined;void this.backgroundMaintenance();},100);this.refreshTimer.unref();}
+  private async backgroundMaintenance(){
+    if(this.closed||!this.viewers||!this.runtime.isRunning())return;
+    try{await this.runtime.background(()=>this.maintain());}catch(error){if((error as any)?.code==='RUNTIME_BACKGROUND_DEFERRED')this.dirty=true;}
+  }
+  async read(passive=false){
+    if(passive&&!this.runtime.isRunning()){this.passiveDeferred=true;return {...this.snapshot(),stale:true};}
+    if(this.dirty||this.value.state!=='ready'||this.passiveDeferred){
+      try{await this.sync();}catch(error){
+        if((error as any)?.code!=='RUNTIME_BACKGROUND_DEFERRED')throw error;
+        if(passive){this.passiveDeferred=true;throw error;}
+        await this.sync();
+      }
+    }
+    return this.snapshot();
+  }
   maintain():Promise<void>{
     if(this.closed)return Promise.resolve();
     if(this.maintenance)return this.maintenance;
-    this.maintenance=this.synchronizeSessions().catch(()=>{if(!this.closed){this.value.sessionSync={pending:0,failed:1};this.publish();}}).finally(()=>{this.maintenance=undefined;});
+    this.maintenance=this.synchronizeSessions().catch(error=>{if((error as any)?.code==='RUNTIME_BACKGROUND_DEFERRED'){this.dirty=true;return;}if(!this.closed){this.value.sessionSync={pending:0,failed:1};this.publish();}}).finally(()=>{this.maintenance=undefined;});
     return this.maintenance;
   }
   private async synchronizeSessions(){
@@ -70,7 +99,7 @@ export class ProjectCatalog {
           const assertCurrent=()=>{const status=this.value.workspaces.find(item=>item.workspaceId===row.workspaceId);if(this.closed||rootKey(this.metadata.get(row.id)?.project_path||row.cwd)!==row.root||status?.status!=='synced'||status.nativeProjectId!==row.projectId)throw failure(409,'项目目录归属在同步前变化。');};
           assertCurrent();
           await this.runtime.setThreadProject(row.id,row.projectId,{cwd:row.cwd,context,assertCurrent});
-        }catch(error){pending++;if((error as any)?.statusCode!==409)failed++;}
+        }catch(error){if((error as any)?.code==='RUNTIME_BACKGROUND_DEFERRED')throw error;pending++;if((error as any)?.statusCode!==409)failed++;}
       }
     }));
     if(!this.closed){this.value.sessionSync={pending,failed};this.publish();}
@@ -92,17 +121,25 @@ export class ProjectCatalog {
         const workspaces=await this.projects.list(),known=new Set(this.value.workspaces.map(row=>row.workspaceId));
         if(workspaces.length===known.size&&workspaces.every(row=>known.has(row.id)))break;
       }while(!this.closed);
-    })().catch(error=>{if(!this.closed){this.value.state='unavailable';this.value.error=error instanceof Error?error.message:'原生项目目录不可用。';this.publish();}}).finally(()=>{this.job=undefined;});
+    })().catch(error=>{if((error as any)?.code==='RUNTIME_BACKGROUND_DEFERRED'){this.dirty=true;this.value.stale=true;throw error;}if(!this.closed){this.value.state='unavailable';this.value.error=error instanceof Error?error.message:'原生项目目录不可用。';this.publish();}}).finally(()=>{this.job=undefined;});
     return this.job;
   }
-  async refreshNative(){if(this.job)await this.job;await this.sync();}
-  private publish(){if(!this.closed)this.changed();}
+  private publish(){
+    if(this.closed)return;
+    const snapshot={...this.snapshot(),updatedAt:null};
+    const verified=this.passiveDeferred&&snapshot.state==='ready'&&!snapshot.stale;
+    if(verified)this.passiveDeferred=false;
+    if(!verified&&isDeepStrictEqual(this.published,snapshot))return;
+    this.published=snapshot;
+    this.changed();
+  }
   private render(workspaces:Project[]){
     const byRoot=new Map(workspaces.map(workspace=>[rootKey(workspace.path),workspace.id]));
     this.value.projects=this.native.map(project=>({id:project.id,name:project.name,roots:project.roots.map(root=>{const workspaceId=byRoot.get(rootKey(root.path))??null;return {path:root.path,workspaceId,available:workspaceId!==null};})}));
   }
   private async synchronize(){
-    this.value.state='loading';this.publish();
+    const revision=this.invalidation;
+    this.value.state='loading';
     try{
       const context=await this.runtime.projectContext(),home=context.home,homeKey=rootKey(home);
       this.runtime.assertProjectContext(context);
@@ -126,7 +163,7 @@ export class ProjectCatalog {
         else{status.nativeProjectId=null;pending.push({workspace,status});}
         updates.push({workspaceId:workspace.id,record});return status;
       });
-      this.value.updatedAt=Date.now();this.value.error=undefined;this.publish();
+      this.value.updatedAt=Date.now();this.value.error=undefined;
       let next=0,contextChanged=false;
       await Promise.all(Array.from({length:Math.min(2,pending.length)},async()=>{
         while(next<pending.length&&!this.closed&&!contextChanged){
@@ -141,15 +178,14 @@ export class ProjectCatalog {
             record.native_project_id=project.id;
             if(!this.native.some(row=>row.id===project.id))this.native.push(project);
             status.nativeProjectId=project.id;status.status='synced';this.render(workspaces);
-          }catch(error){if((error as any)?.code==='RUNTIME_SYNC_RESTARTED'){contextChanged=true;return;}status.status='failed';status.error=error instanceof Error?error.message:'原生项目添加失败。';}
-          this.publish();
+          }catch(error){if((error as any)?.code==='RUNTIME_BACKGROUND_DEFERRED')throw error;if((error as any)?.code==='RUNTIME_SYNC_RESTARTED'){contextChanged=true;return;}status.status='failed';status.error=error instanceof Error?error.message:'原生项目添加失败。';}
         }
       }));
       this.runtime.assertProjectContext(context);
       if(contextChanged)throw Object.assign(new Error('Native project process changed during synchronization'),{code:'RUNTIME_SYNC_RESTARTED'});
       for(const update of updates)this.metadata.saveProjectSync(homeKey,update.workspaceId,update.record);
-      this.context=context;this.value.state='ready';this.publish();
-    }catch(error){if((error as any)?.code==='RUNTIME_SYNC_RESTARTED')throw error;if(!this.closed){this.value.state='unavailable';this.value.error=error instanceof Error?error.message:'原生项目目录不可用。';this.publish();}}
+      this.context=context;this.value.state='ready';this.dirty=revision!==this.invalidation;this.value.stale=this.dirty;this.publish();
+    }catch(error){if(['RUNTIME_SYNC_RESTARTED','RUNTIME_BACKGROUND_DEFERRED'].includes((error as any)?.code))throw error;if(!this.closed){this.value.state='unavailable';this.value.error=error instanceof Error?error.message:'原生项目目录不可用。';this.publish();}}
   }
   async retry(workspaceId:string){
     await this.projects.resolve(workspaceId);await this.sync();
@@ -178,5 +214,5 @@ export class ProjectCatalog {
     if(status?.status!=='synced')throw failure(503,status?.error??'原生项目尚未同步，尚未创建会话。');
     return status.nativeProjectId;
   }
-  async close(){this.closed=true;clearInterval(this.timer);await Promise.allSettled([this.job,this.maintenance]);}
+  async close(){this.closed=true;clearInterval(this.timer);clearTimeout(this.refreshTimer);await Promise.allSettled([this.job,this.maintenance]);}
 }

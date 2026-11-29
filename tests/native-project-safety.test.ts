@@ -36,7 +36,7 @@ for(const failure of ['project-lost','project-different','read-failed','cwd-mism
 });
 test('native project pages cannot mix native epochs or homes',async t=>{
   const runtime=new Runtime({executable:'unused',cwd}),internal=runtime as any;t.after(()=>runtime.close());
-  internal.server={close:async()=>{}};internal.initializeInfo={codexHome:cwd};internal.epoch='A';t.mock.method(runtime,'configurationHome',async()=>internal.initializeInfo.codexHome);
+  const exited=Promise.withResolvers<void>();internal.server={whenExited:()=>exited.promise,close:async()=>{exited.resolve();}};internal.initializeInfo={codexHome:cwd};internal.epoch='A';t.mock.method(runtime,'configurationHome',async()=>internal.initializeInfo.codexHome);
   let pages=0;t.mock.method(internal,'call',async()=>{pages++;if(pages===2){internal.epoch='B';internal.initializeInfo.codexHome=other;}return {data:[{id:'p'+pages,name:'p',roots:[{path:cwd}]}],nextCursor:pages===1?'second':null};});
   await assert.rejects(runtime.listProjects(),(error:any)=>error.code==='RUNTIME_SYNC_RESTARTED');assert.equal(pages,2);
 });
@@ -56,7 +56,8 @@ for(const boundary of ['home-list','queue'])test(`catalog fences ${boundary} swi
 for(const boundary of ['before-dispatch','after-response','failed-response'])test(`native registration fences ${boundary} process changes at the RPC boundary`,async t=>{
   const runtime=new Runtime({executable:'unused',cwd}),internal=runtime as any;t.after(()=>runtime.close());let requests=0;
   const switchHome=()=>{internal.epoch='B';internal.initializeInfo.codexHome=other;};
-  const server={close:async()=>{},request:async()=>{requests++;switchHome();if(boundary==='failed-response')throw Error('old native request failed');return {project:{id:'p',name:'p',roots:[{path:cwd}]}};}};
+  const exited=Promise.withResolvers<void>();
+  const server={whenExited:()=>exited.promise,close:async()=>{exited.resolve();},request:async()=>{requests++;switchHome();if(boundary==='failed-response')throw Error('old native request failed');return {project:{id:'p',name:'p',roots:[{path:cwd}]}};}};
   internal.server=server;internal.initializeInfo={codexHome:cwd};internal.epoch='A';
   t.mock.method(internal,'getServer',async()=>{if(boundary==='before-dispatch')switchHome();return server;});
   await assert.rejects(runtime.createProject({idempotencyKey:'A-key',name:'p',roots:[{path:cwd}]},{home:cwd,epoch:'A'}),(error:any)=>error.code==='RUNTIME_SYNC_RESTARTED');

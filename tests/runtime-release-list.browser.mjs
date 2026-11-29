@@ -14,22 +14,9 @@ import {MetadataStore} from '../src/server/metadata.ts';
 const local=resolve('.local');await mkdir(local,{recursive:true});
 const dir=await mkdtemp(join(local,'release-list-browser-')),evidence=join(local,'runtime-release-list-browser',String(Date.now()));await mkdir(evidence,{recursive:true});console.log('Evidence: '+evidence);
 const home=join(dir,'native'),dataDir=join(dir,'web'),work=join(dir,'work');for(const path of [home,dataDir,work,join(home,'sessions')])await mkdir(path,{recursive:true});
-const trace=join(home,'rpc.jsonl'),stateFile=join(home,'threads.json'),nativeFixture=join(home,'native.mjs');
-let source=await readFile(fileURLToPath(new URL('./fixtures/runtime-server.mjs',import.meta.url)),'utf8');
-const replace=(before,after)=>{assert.ok(source.includes(before),'native fixture contract changed');source=source.replace(before,after);};
-source="import {appendFileSync,readFileSync,writeFileSync,existsSync} from 'node:fs';\n"+source;
-replace("createInterface({ input: process.stdin }).on('line', (line) => {",`if(existsSync(${JSON.stringify(stateFile)}))for(const [id,value] of JSON.parse(readFileSync(${JSON.stringify(stateFile)},'utf8')))threads.set(id,value);
-const fixtureInput=createInterface({input:process.stdin});
-fixtureInput.on('close',()=>writeFileSync(${JSON.stringify(stateFile)},JSON.stringify([...threads])));
-fixtureInput.on('line',(line)=>{`);
-replace('  const { id, method, params } = message;',`  const { id, method, params } = message;
-  appendFileSync(${JSON.stringify(trace)},JSON.stringify({method,pid:process.pid,threadId:params?.threadId})+'\\n');
-  if(method==='fixture/complete'){const value=threads.get(params.threadId),active=value.turns.find(turn=>turn.status==='inProgress');finish(params.threadId,active);return send({id,result:{}});}
-  if(method==='account/rateLimits/read')return send({id,result:{rateLimits:{limitId:'codex',primary:{usedPercent:10,windowDurationMins:300,resetsAt:null}},rateLimitsByLimitId:null}});`);
-replace('archivedThreads.has(value.id)===!!params.archived','archivedThreads.has(value.id)===!!params.archived && value.id!==\'known-fork\'');
-await writeFile(nativeFixture,source);
+const trace=join(home,'rpc.jsonl'),nativeFixture=fileURLToPath(new URL('./fixtures/runtime-server.mjs',import.meta.url));
 const nativeEvents=[],http=[],errors=[];let backendOrigin;
-const runtime=new Runtime({executable:process.execPath,cwd:home,args:[nativeFixture],idleMs:60_000,diagnostic:event=>nativeEvents.push(event)});
+const runtime=new Runtime({executable:process.execPath,cwd:home,args:[nativeFixture,'recovery-browser'],idleMs:60_000,diagnostic:event=>nativeEvents.push(event)});
 const vite=await createServer({cacheDir:join(dir,'vite-cache'),server:{host:'127.0.0.1',port:0,strictPort:true},plugins:[{name:'real-api-proxy',configureServer(server){server.middlewares.use((request,response,next)=>{
   if(!request.url?.startsWith('/api/'))return next();
   const proxy=httpRequest(backendOrigin+request.url,{method:request.method,headers:request.headers},upstream=>{response.writeHead(upstream.statusCode,upstream.headers);upstream.pipe(response);response.on('close',()=>upstream.destroy());});
@@ -41,7 +28,9 @@ const listCount=async()=> (await nativeTrace()).filter(event=>event.method==='th
 const capture=async(page,name)=>{await page.screenshot({path:join(evidence,name+'.png')});await writeFile(join(evidence,name+'.txt'),await page.locator('body').innerText());};
 try{
   await vite.listen();await vite.transformRequest('/src/web/style.css');await vite.transformRequest('/src/web/main.tsx');const origin=`http://127.0.0.1:${vite.httpServer.address().port}`;
-  const projects=new Projects(work),project=await projects.create({name:'Release fixture',folderName:'release-fixture'});
+  const projects=new Projects(work);
+  assert.equal(await runtime.configurationHome(),home);assert.equal(projects.root,work);
+  const project=await projects.create({name:'Release fixture',folderName:'release-fixture'});
   await initializeAuth(dataDir,'fixture-password-long-enough');
   app=await buildServer({dataDir,origin,runtime,projects});
   app.addHook('onResponse',async(request,reply)=>http.push({route:request.routeOptions.url,method:request.method,status:reply.statusCode}));
@@ -59,6 +48,7 @@ try{
   const pages=await Promise.all([context.newPage(),context.newPage(),context.newPage()]);for(const page of pages){page.on('pageerror',error=>errors.push(error.message));page.on('console',message=>{if(message.type()==='error')errors.push(message.text());});}
   const [homePage,idlePage,busyPage]=pages;
   await homePage.goto(origin);await homePage.getByLabel('管理员密码').fill('fixture-password-long-enough');await homePage.getByRole('button',{name:'登录',exact:true}).click();
+  await homePage.getByRole('button',{name:'展开左侧栏',exact:true}).click();
   await homePage.locator('.sidebar .session-link').first().waitFor();
   await until(async()=> (await homePage.locator('.sidebar .session-link').allTextContents()).includes('补充可见的分支'),'actual known-fork supplement must be visible');
   assert.ok((await nativeTrace()).some(event=>event.method==='thread/read'&&event.threadId===fork.id));
@@ -73,11 +63,16 @@ try{
   const quiet=await listCount();await new Promise(resolve=>setTimeout(resolve,3000));assert.equal(await listCount(),quiet,'real multi-tab SSE callbacks must stop native list feedback');
   assert.equal(http.filter(event=>event.status>=500).length,0);assert.deepEqual(errors,[]);
   await runtime.call('fixture/complete',{threadId:busy.threadId});
+  // A whole-process handoff waits for visible readers when there is no per-thread lock evidence.
+  assert.equal(runtime.diagnosticState().native.nativePid,originalPid);
+  await Promise.all(pages.map(page=>page.evaluate(()=>window.dispatchEvent(new PageTransitionEvent('pagehide')))));
   await until(()=>nativeEvents.some(event=>event.event==='native_exit'&&event.nativePid===originalPid&&event.expected),'handoff must close the original owned native child');
+  await idlePage.evaluate(()=>window.dispatchEvent(new PageTransitionEvent('pageshow')));
   await until(async()=>['已释放','历史浏览'].includes(await idlePage.locator('.connection').textContent()),'actual handoff event must update the rendered status');
   await capture(idlePage,'ready');assert.equal(await idlePage.locator('.notice').filter({hasText:'正在释放占用'}).count(),0,'confirmed handoff must clear the Chinese pending-release notice');assert.equal(await idlePage.locator('.notice').filter({hasText:'Subscription cancelled; waiting for other runtime work before ownership can be released'}).count(),0,'confirmed handoff must not retain a successful release warning in the error notice');
   await idlePage.getByRole('button',{name:'操作',exact:true}).click();await idlePage.getByRole('button',{name:'释放会话占用',exact:true}).click();
   await until(()=>new URL(idlePage.url()).pathname==='/','confirmed release must close the real session page');
+  const openSidebar=idlePage.getByRole('button',{name:'展开左侧栏',exact:true});if(await openSidebar.isVisible())await openSidebar.click();
   await idlePage.locator(`.sidebar a[href="/sessions/${idle.threadId}"]`).click();
   await until(async()=>['已释放','历史浏览'].includes(await idlePage.locator('.connection').textContent()),'Recent entry only reads the persisted thread');
   await idlePage.getByLabel('继续这个会话',{exact:true}).fill('hold');await idlePage.getByRole('button',{name:'发送',exact:true}).click();await until(()=>runtime.diagnosticState().threads.some(thread=>thread.phase==='RUNNING'),'Explicit sending resumes the stored thread');

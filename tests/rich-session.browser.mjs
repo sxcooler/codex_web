@@ -75,6 +75,9 @@ try{
   await preview.getByRole('button',{name:closeLabel,exact:true}).click();assert.equal(await preview.locator('.rich-preview-content').count(),0);
   await page.locator('.execution-process>summary').click();
   await page.locator('.execution-records>summary').click();
+  const toolSummary=page.locator('[data-item-id="tool-1"] .mcp-summary');
+  assert.equal(await toolSummary.getAttribute('aria-expanded'),'false');assert.equal(await page.locator('.tool-content,audio,.native-images').count(),0,'Collapsed MCP must not mount output or media');
+  await toolSummary.focus();await page.keyboard.press('Enter');assert.equal(await toolSummary.getAttribute('aria-expanded'),'true');
   const tools=page.locator('.tool-content');await tools.locator('audio').waitFor();
   assert.equal(await tools.locator('audio').getAttribute('preload'),'none');assert.equal(await tools.locator('audio').getAttribute('aria-label'),en?'Tool audio':'工具音频');
   await tools.getByText(en?'A resource host or authorized reading contract is unavailable. This URI was not opened.':'资源宿主或授权读取合同未接入；未打开此 URI。',{exact:true}).first().waitFor();

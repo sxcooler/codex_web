@@ -148,19 +148,14 @@ test('steering adds an idempotent user message to exactly the expected local tur
   await assert.rejects(runtime.send('external', { ...input, clientRequestId: 'external' }), (e: any) => e.code === 'RUNTIME_STEER_CONFLICT');
 });
 
-test('steering rechecks approval and release state after asynchronous attachment validation', async (t) => {
+test('steering refuses pending approval or release even with controlled attachments', async (t) => {
   for (const change of ['approval', 'release']) {
     const runtime = start(t, 60_000, 'steering');
     const { threadId, turnId } = await runtime.create({ cwd, clientRequestId: 'create', prompt: 'hold' });
-    const gate = Promise.withResolvers<void>(), entered = Promise.withResolvers<void>();
     const state = (runtime as any).state(threadId);
-    t.mock.method(runtime as any, 'validateTurnOptions', async () => { entered.resolve(); await gate.promise; });
-    const sending = runtime.send(threadId, { text: 'wait', clientRequestId: 'steer', expectedTurnId: turnId });
-    await entered.promise;
     if (change === 'approval') state.pending.set('approval', {});
     else state.releasePromise = Promise.resolve({});
-    gate.resolve();
-    await assert.rejects(sending, (e: any) => e.code === 'RUNTIME_STEER_CONFLICT');
+    await assert.rejects(runtime.send(threadId, { text: 'wait', clientRequestId: 'steer', expectedTurnId: turnId, nativeInput:[{type:'localImage',path:cwd+'/private.png'}] }), {code:'RUNTIME_STEER_CONFLICT'});
     state.pending.clear();state.releasePromise = undefined;
     await runtime.abort(threadId);
   }
@@ -517,6 +512,7 @@ test('process failure marks an accepted mutation unknown without retry', async (
   const { threadId } = await runtime.create({ cwd, clientRequestId: 'create' });
   await assert.rejects(runtime.send(threadId, { text: 'exit-unknown', clientRequestId: 'unknown' }), (error: any) => error.statusCode === 504 && error.code === 'RUNTIME_RESULT_UNKNOWN');
   await assert.rejects(runtime.send(threadId, { text: 'exit-unknown', clientRequestId: 'unknown' }), (error: any) => error.statusCode === 504 && error.code === 'RUNTIME_RESULT_UNKNOWN');
+  await assert.rejects(runtime.send(threadId, { text: 'early-complete', clientRequestId: 'fresh' }), {code:'RUNTIME_THREAD_BUSY'});
   assert.equal((await runtime.diagnostics()).failures, 1);
 });
 
@@ -532,11 +528,26 @@ test('create preserves a started thread id when its initial prompt result is unk
 test('bounded replay requires reset after old event ids are evicted', { timeout: 10_000 }, async (t) => {
   const runtime = start(t);
   const { threadId } = await runtime.create({ cwd, clientRequestId: 'create' });
+  const quiet = await runtime.create({ cwd, clientRequestId: 'quiet' });
+  const cursor = (await runtime.snapshot(quiet.threadId)).syncCursor;
   const firstChange = once(runtime, 'change');
   await runtime.send(threadId, { text: 'flood', clientRequestId: 'flood' });
   const [first] = await firstChange;
   await runtime.snapshot(threadId);
   assert.equal(runtime.replay(threadId, first.id).reset, true);
+  assert.deepEqual(runtime.replay(quiet.threadId, cursor), {reset:false,events:[]}, 'Unrelated traffic cannot create a gap in the quiet thread');
+  await runtime.send(quiet.threadId,{text:'hold',clientRequestId:'quiet-start'});
+  const replay = runtime.replay(quiet.threadId,cursor);
+  assert.equal(replay.reset,false);
+  assert.ok(replay.events.some(event=>event.patch?.state?.activeTurnId));
+  assert.ok(replay.events.every(event=>event.threadId===quiet.threadId));
+  await runtime.abort(quiet.threadId);
+  assert.equal((await runtime.reclaim('manual')).outcome,'stopped');
+  await runtime.list();
+  const {epoch}=await runtime.diagnostics();
+  assert.equal(runtime.replay(threadId,first.id).reset,true);
+  assert.equal(runtime.replay(threadId,`${epoch}:0`).reset,false,'Evictions from the old native process cannot invalidate a fresh cursor');
+  assert.equal(runtime.replay(threadId,`${epoch}:`).reset,true);
 });
 
 test('release requires idle history, unsubscribes, and reports released snapshot', async (t) => {
@@ -616,6 +627,18 @@ test('turn error notifications retain the active turn and its Abort control', as
   await runtime.abort(threadId);
 });
 
+test('a stale Abort targets only the displayed turn, even after another device starts a new one',async t=>{
+  const runtime=start(t);
+  const {threadId,turnId:first}=await runtime.create({cwd,clientRequestId:'old-turn',prompt:'hold'});
+  await runtime.abort(threadId,first);
+  const {turnId:second}=await runtime.send(threadId,{clientRequestId:'new-turn',text:'hold'});
+  await assert.rejects(runtime.abort(threadId,first),{code:'RUNTIME_ABORT_CONFLICT',statusCode:409});
+  assert.equal((await runtime.snapshot(threadId)).activeTurnId,second);
+  assert.equal((await (runtime as any).call('fixture/stats',{})).interrupts,1);
+  await runtime.abort(threadId,second);
+  assert.equal((await (runtime as any).call('fixture/stats',{})).interrupts,2);
+});
+
 test('idle shutdown restarts with a new replay epoch', async (t) => {
   const runtime = start(t, 20);
   await runtime.list();
@@ -668,19 +691,23 @@ test('return during release waits for completion and cannot race a new send', as
   await runtime.abort(threadId);
 });
 
-test('model catalog validates effort and forwards controlled native input', async (t) => {
+test('new tasks forward a model, effort and controlled image absent from the directory', async (t) => {
   const runtime = start(t);
   const catalog = await runtime.models();
-  assert.equal(catalog.data[0].model, 'fixture');
-  await assert.rejects(runtime.create({ cwd, clientRequestId: 'invalid', model: 'missing' }), (e: any) => e.code === 'RUNTIME_INVALID_MODEL');
-  await assert.rejects(runtime.create({ cwd, clientRequestId: 'effort', model: 'fixture', effort: 'ultra' }), (e: any) => e.code === 'RUNTIME_INVALID_EFFORT');
-  const { threadId } = await runtime.create({ cwd, clientRequestId: 'create', model: 'fixture' });
-  await runtime.send(threadId, { text: 'hold', clientRequestId: 'image', model: 'fixture', effort: 'high', nativeInput: [{ type: 'localImage', path: cwd + '/private.png' }] });
+  assert.ok(!catalog.data.some(entry=>entry.model==='new-native-model'));
+  const image={type:'localImage' as const,path:cwd+'/private.png'};
+  const input={cwd,prompt:'hold',clientRequestId:'create',model:'new-native-model',effort:'xhigh',nativeInput:[image]};
+  const result=await runtime.create(input);
+  assert.deepEqual(await runtime.create(input),result);
   const stats = await (runtime as any).call('fixture/stats', {});
-  assert.equal(stats.lastTurn.effort, 'high');
-  assert.equal(stats.lastTurn.input[1].type, 'localImage');
-  await assert.rejects(runtime.send(threadId, { text: 'hold', clientRequestId: 'image', model: 'fixture', effort: 'low' }), (e: any) => e.code === 'RUNTIME_IDEMPOTENCY_CONFLICT');
-  await runtime.abort(threadId);
+  assert.equal(stats.lastThread.model,'new-native-model');
+  assert.equal(stats.lastTurn.model,'new-native-model');
+  assert.equal(stats.lastTurn.effort,'xhigh');
+  assert.deepEqual(stats.lastTurn.input.at(-1),image);
+  assert.equal(stats.turnStarts,1);
+  assert.equal(stats.modelLists,1);
+  await assert.rejects(runtime.create({...input,effort:'low'}),{code:'RUNTIME_IDEMPOTENCY_CONFLICT'});
+  await runtime.abort(result.threadId);
 });
 
 test('permission presets and custom explicitly replace previous effective policies', async (t) => {
@@ -915,16 +942,101 @@ test('shared shutdown refuses native active or unknown work without a local turn
   }
 });
 
-test('send validates effort and images against the authoritative resumed model', async (t) => {
-  for (const options of [{ effort: 'high' }, { nativeInput: [{ type: 'localImage' as const, path: cwd + '/private.png' }] }]) {
-    const runtime = start(t, 60_000, 'resume-text-model');
-    await assert.rejects(runtime.send('existing', { text: 'hold', clientRequestId: 'send', ...options }), (e: any) => ['RUNTIME_INVALID_EFFORT', 'RUNTIME_MODEL_INPUT_UNSUPPORTED'].includes(e.code));
-    assert.equal((await (runtime as any).call('fixture/stats', {})).turnStarts, 0);
-  }
-  const runtime = start(t, 60_000, 'config-text-model');
-  await runtime.send('existing', { text: 'hold', clientRequestId: 'valid', effort: 'high' });
-  assert.equal((await runtime.snapshot('existing')).phase, 'RUNNING');
+test('send forwards an explicit effort and image when the listed inherited model advertises neither', async (t) => {
+  const runtime = start(t, 60_000, 'resume-text-model');
+  const image={type:'localImage' as const,path:cwd+'/private.png'};
+  await runtime.send('existing', { text: 'hold', clientRequestId: 'send', effort:'high', nativeInput:[image] });
+  const stats=await (runtime as any).call('fixture/stats', {});
+  assert.equal(stats.resumes,1);
+  assert.equal(stats.turnStarts,1);
+  assert.equal(stats.modelLists,0);
+  assert.equal(stats.lastTurn.model,undefined);
+  assert.equal(stats.lastTurn.effort,'high');
+  assert.deepEqual(stats.lastTurn.input.at(-1),image);
+  const snapshot=await runtime.snapshot('existing');
+  assert.equal(snapshot.model,'actual-text');
+  assert.equal(snapshot.phase,'RUNNING');
   await runtime.abort('existing');
+});
+
+test('send and steer preserve native inheritance and images when the directory fails', async t => {
+  const runtime=start(t,60_000,'steering');
+  const server=await (runtime as any).getServer(),request=server.request.bind(server);
+  let reads=0;
+  t.mock.method(server,'request',(method:string,...args:any[])=>{
+    if(method!=='model/list')return request(method,...args);
+    reads++;
+    throw Error('model list unavailable');
+  });
+  await assert.rejects(runtime.models(true),{code:'RUNTIME_UNAVAILABLE'});
+  const image={type:'localImage' as const,path:cwd+'/private.png'};
+  const task=await runtime.send('existing',{text:'hold',nativeInput:[image],clientRequestId:'image'});
+  const stats=await (runtime as any).call('fixture/stats',{});
+  assert.equal(stats.turnStarts,1);
+  assert.equal(stats.lastTurn.model,undefined);
+  assert.equal(stats.lastTurn.effort,undefined);
+  assert.deepEqual(stats.lastTurn.input.at(-1),image);
+  const input={text:'also consider this',nativeInput:[image],clientRequestId:'steer',expectedTurnId:task.turnId};
+  const steered=await runtime.send('existing',input);
+  assert.deepEqual(await runtime.send('existing',input),steered);
+  const items=(await runtime.snapshot('existing')).thread.turns.at(-1).items;
+  assert.equal(items.filter((item:any)=>item.clientId==='steer').length,1);
+  assert.deepEqual(items.at(-1).content.at(-1),image);
+  assert.equal(reads,1);
+  await runtime.abort('existing');
+});
+
+test('malformed effort and uncontrolled attachment types never submit a native task',async t=>{
+  const runtime=start(t);
+  const badInput=[{type:'image',url:'https://untrusted.invalid'}] as any;
+  await assert.rejects(async()=>runtime.create({cwd,clientRequestId:'bad-create',prompt:'hold',nativeInput:badInput}),{code:'RUNTIME_INVALID_INPUT'});
+  await assert.rejects(async()=>runtime.send('existing',{text:'hold',clientRequestId:'bad-effort',effort:''}),{code:'RUNTIME_INVALID_EFFORT'});
+  await assert.rejects(async()=>runtime.send('existing',{text:'hold',clientRequestId:'bad-image',nativeInput:badInput}),{code:'RUNTIME_INVALID_INPUT'});
+  const stats=await (runtime as any).call('fixture/stats',{});
+  assert.equal(stats.lastThread,undefined);
+  assert.equal(stats.turnStarts,0);
+  assert.equal(stats.modelLists,0);
+});
+
+test('a malformed second model page cannot replace the last complete directory', async t => {
+  const runtime = start(t), original = await runtime.models(), before = runtime.modelInfo().readAt;
+  const server = (runtime as any).server, request = server.request.bind(server);
+  t.mock.method(server, 'request', async (method:string, args:any, ...rest:any[]) => {
+    if (method !== 'model/list') return request(method, args, ...rest);
+    return args.cursor === null
+      ? {data:[{model:'new'}], nextCursor:'second'}
+      : {data:[{id:'broken',displayName:'Missing model ID'}], nextCursor:null};
+  });
+  await assert.rejects(runtime.models(true), {code:'RUNTIME_UNAVAILABLE'});
+  const snapshot = runtime.modelSnapshot();
+  assert.deepEqual(snapshot.data, original.data);
+  assert.equal(snapshot.stale, true);
+  assert.equal(snapshot.source.readAt, before);
+});
+
+test('an automatic thread release during a route handoff leaves the native server running', async t => {
+  const runtime=start(t);
+  runtime.setViewerCount(1);
+  const {threadId}=await runtime.create({cwd,clientRequestId:'handoff-release'});
+  const pid=runtime.diagnosticState().native?.nativePid;
+  runtime.setViewerCount(0);
+  await runtime.requestRelease(threadId);
+  assert.equal(runtime.diagnosticState().native?.nativePid,pid);
+  assert.equal(runtime.isRunning(),true);
+  runtime.setViewerCount(1);
+  assert.equal((await runtime.release(threadId)).handoffReady,true,'an explicit release still verifies the handoff');
+});
+
+test('an automatic release retry cannot close the native server just after a viewer returns', async t => {
+  const runtime=start(t);
+  runtime.setViewerCount(1);
+  const {threadId}=await runtime.create({cwd,clientRequestId:'handoff-retry'});
+  const pid=runtime.diagnosticState().native?.nativePid;
+  runtime.setViewerCount(0);
+  await runtime.requestRelease(threadId);
+  runtime.setViewerCount(1);
+  await new Promise(resolve=>setTimeout(resolve,100));
+  assert.equal(runtime.diagnosticState().native?.nativePid,pid);
 });
 
 test('model catalog is cached for five minutes per native process epoch', async (t) => {
@@ -961,15 +1073,101 @@ test('native async question metadata survives live items and safe reload rejects
   assert.ok((await runtime.reloadModels()).data.length);
 });
 
-test('failed native reload preserves a marked display catalog without weakening turn validation',async t=>{
+test('same-epoch model failure preserves a marked display catalog',async t=>{
   const runtime=start(t),catalog=await runtime.models(),readAt=runtime.modelInfo().readAt;
   t.mock.method(runtime as any,'loadModels',async()=>{throw Error('model list unavailable');});
-  await assert.rejects(runtime.reloadModels(),/unavailable/);
+  await assert.rejects(runtime.models(true),/unavailable/);
   const stale=await runtime.models(false,true);
   assert.deepEqual(stale.data,catalog.data);assert.equal(stale.stale,true);
   assert.equal(runtime.modelInfo().readAt,readAt);
+  assert.equal(runtime.modelSnapshot().stale,true);
+  assert.equal(runtime.modelSnapshot().source.remote,'unknown');
   await assert.rejects(runtime.models(),/unavailable/);
   await assert.rejects(runtime.models(true,true),/unavailable/);
+  await assert.rejects(runtime.reloadModels(),/unavailable/);
+  assert.deepEqual(runtime.modelSnapshot().data,[]);
+});
+
+test('account, configuration and process changes fence held model catalog results',async t=>{
+  const runtime=start(t);await runtime.models();await runtime.permissionModes(cwd);
+  const server=(runtime as any).server,request=server.request.bind(server),pid=server.diagnosticState().nativePid;
+  let provider:string|undefined,model='A',gate:ReturnType<typeof Promise.withResolvers<void>>|undefined,entered:ReturnType<typeof Promise.withResolvers<void>>|undefined;
+  t.mock.method(server,'request',async(method:string,params:any,...rest:any[])=>{
+    if(method==='config/read'){const read=await request(method,params,...rest);return {...read,config:{...read.config,model_provider:provider}};}
+    if(method!=='model/list')return request(method,params,...rest);
+    assert.deepEqual(params,{cursor:null,includeHidden:true});
+    const captured=model;if(gate){const held=gate;gate=undefined;entered?.resolve();await held.promise;}
+    return {data:[{model:captured}],nextCursor:null};
+  });
+  await runtime.models(true);
+  const events:any[]=[];runtime.on('modelsChanged',result=>events.push(result));
+  for(const change of ['rateLimits','account','configuration','epoch']){
+    const release=Promise.withResolvers<void>();entered=Promise.withResolvers<void>();gate=release;
+    const pending=runtime.models(true,true);await entered.promise;
+    if(change==='rateLimits'){
+      (runtime as any).onNotification({method:'account/rateLimits/updated',params:{}});release.resolve();
+      assert.equal((await pending).data[0].model,'A');continue;
+    }
+    if(change==='account')(runtime as any).onNotification({method:'account/updated',params:{}});
+    if(change==='configuration'){provider='new-provider';await runtime.permissionModes(cwd);}
+    if(change==='epoch')(runtime as any).epoch='next-epoch';
+    const blocked=assert.rejects(pending,{code:'RUNTIME_MODEL_CONTEXT_CHANGED'});release.resolve();await blocked;
+    const before=events.length;model+='B';
+    assert.equal((await runtime.models()).data[0].model,model);
+    assert.equal(events.length,before+1);
+    assert.equal(events.at(-1).data[0].model,model);
+    assert.equal(server.diagnosticState().nativePid,pid);
+  }
+  assert.deepEqual(events.map(event=>event.data[0]?.model),['A',undefined,'AB',undefined,'ABB','ABBB']);
+});
+
+test('model refresh waits for one new native read after a held ordinary read, including failure',async t=>{
+  const runtime=start(t);await runtime.models();
+  const server=(runtime as any).server,request=server.request.bind(server);
+  let now=Date.now(),reads=0,fail=false;
+  t.mock.method(Date,'now',()=>now);
+  let ordinaryEntered=Promise.withResolvers<void>(),ordinaryGate=Promise.withResolvers<void>(),refreshEntered=Promise.withResolvers<void>(),refreshGate=Promise.withResolvers<void>();
+  t.mock.method(server,'request',async(method:string,params:any,...rest:any[])=>{
+    if(method!=='model/list')return request(method,params,...rest);
+    assert.deepEqual(params,{cursor:null,includeHidden:true});
+    const ordinary=++reads%2===1;
+    (ordinary?ordinaryEntered:refreshEntered).resolve();await (ordinary?ordinaryGate:refreshGate).promise;
+    if(ordinary&&fail)throw Object.assign(Error('Private provider details'),{code:-32000});
+    return {data:[{model:ordinary?'ordinary':'refreshed',inputModalities:['text']}]};
+  });
+  for(fail of [false,true]){
+    now+=5*60_000+1;
+    ordinaryEntered=Promise.withResolvers();ordinaryGate=Promise.withResolvers();refreshEntered=Promise.withResolvers();refreshGate=Promise.withResolvers();
+    const ordinary=runtime.models(),done=fail?assert.rejects(ordinary,{code:'RUNTIME_UNAVAILABLE'}):ordinary;
+    await ordinaryEntered.promise;
+    const first=runtime.models(true),second=runtime.models(true);
+    await new Promise(resolve=>setImmediate(resolve));assert.equal(reads,fail?3:1);
+    ordinaryGate.resolve();await done;await refreshEntered.promise;
+    if(fail){assert.equal(runtime.modelSnapshot().stale,true);assert.ok(!JSON.stringify(runtime.modelSnapshot()).includes('Private provider details'));}
+    refreshGate.resolve();
+    for(const result of await Promise.all([first,second])){
+      assert.equal(result.data[0].model,'refreshed');assert.deepEqual(result.data[0].serviceTiers,[]);assert.equal(result.data[0].defaultServiceTier,null);
+    }
+    assert.equal(runtime.modelSnapshot().error,undefined);
+    assert.equal(reads,fail?4:2);
+  }
+});
+
+test('model diagnostics redact native refresh failures and expose the provider limit',async t=>{
+  const runtime=start(t);await runtime.models();
+  const server=(runtime as any).server,request=server.request.bind(server),diagnostics:any[]=[];
+  (runtime as any).options.diagnostic=(event:any)=>diagnostics.push(event);
+  server.emit('diagnostic','ERROR codex_models_manager::manager: failed to refresh available models: timed out, provider-token=fixture-secret');
+  const event=diagnostics.find(value=>value.event==='native_model_refresh_error');
+  assert.deepEqual(Object.keys(event).sort(),['epoch','errorClass','event','time']);
+  assert.equal(event.errorClass,'timeout');assert.equal(event.epoch,runtime.diagnosticState().epoch);
+  t.mock.method(server,'request',async(method:string,...args:any[])=>{
+    if(method==='model/list')throw Object.assign(Error('Model provider settings changed. Restart Codex to apply them, then retry fetching the model list'),{code:-32600});
+    return request(method,...args);
+  });
+  await assert.rejects(runtime.models(true),{code:'RUNTIME_MODEL_PROVIDER_RESTART'});
+  assert.equal(runtime.modelSnapshot().error?.code,'RUNTIME_MODEL_PROVIDER_RESTART');
+  assert.equal(runtime.modelSnapshot().stale,true);assert.equal((runtime as any).server,server);
 });
 
 test('restart checks native loaded threads beyond Web state and refuses active or unverifiable work',async t=>{

@@ -49,7 +49,7 @@ test('unconfirmed native shutdown retains ownership, blocks new work and permits
  await assert.rejects(runtime.reloadModels(),/close not confirmed/);
  assert.ok((runtime as any).server===server,'Native ownership must survive a failed reload');
  assert.ok((await server.request('fixture/stats',{})).modelLists,'failed close must retain a process that can still answer');
- await assert.rejects(runtime.models(),{code:'RUNTIME_UPDATING'});
+ await assert.rejects(runtime.models(),{code:'RUNTIME_EXIT_UNCONFIRMED'});
  await assert.rejects(runtime.close(),/close not confirmed/);
  assert.ok((runtime as any).server===server,'Native ownership must survive a failed final close');
  await runtime.close();assert.equal((runtime as any).server,undefined);
@@ -71,7 +71,7 @@ test('failed initialization retains ownership when startup cleanup cannot confir
  t.after(()=>shutdown.call(server,true));
  await assert.rejects(runtime.models(),{code:'RUNTIME_UNAVAILABLE'});
  assert.ok((runtime as any).server===server,'Failed startup cleanup must retain its owned process');
- await assert.rejects(runtime.models(),{code:'RUNTIME_UPDATING'});
+ await assert.rejects(runtime.models(),{code:'RUNTIME_EXIT_UNCONFIRMED'});
  await runtime.close();assert.equal((runtime as any).server,undefined);
 });
 
@@ -89,12 +89,15 @@ test('restart protects an account reset submission through confirmation',async t
 });
 
 for(const operation of ['create','saveModelDefaults'])test(`restart protects ${operation} before its validation reads complete`,async t=>{
- const runtime=runtimeFixture(t),models=await runtime.models(),original=runtime.models.bind(runtime),started=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();let held=false;
- t.mock.method(runtime,'models',async(...args:any[])=>{if(!held){held=true;started.resolve();await release.promise;}return (original as any)(...args);});
- const model=models.data[0].model,write=(operation==='create'?runtime.create({cwd:fileURLToPath(new URL('..',import.meta.url)),clientRequestId:'fixture-create',model}):runtime.saveModelDefaults(fileURLToPath(new URL('..',import.meta.url)),model,undefined,'fixture-version')).catch(error=>error);
- await started.promise;
+ const runtime=runtimeFixture(t),cwd=fileURLToPath(new URL('..',import.meta.url));
+ await runtime.threadHeaderRead('existing');
+ const method=operation==='create'?'config/read':'model/list',gate=holdRequest(t,runtime,method);
+ const write=(operation==='create'
+   ?runtime.create({cwd,clientRequestId:'fixture-create',model:'fixture',permissionMode:'ask'})
+   :runtime.saveModelDefaults(cwd,'fixture',undefined,'fixture-version')).catch(error=>error);
+ await Promise.race([gate.started,write.then(()=>assert.fail(`${operation} ended before ${method}`))]);
  try{await assert.rejects(runtime.prepareRestart(),{code:'RUNTIME_THREAD_BUSY'});await assert.rejects(runtime.reloadModels(),{code:'RUNTIME_THREAD_BUSY'});}
- finally{release.resolve();await write;}
+ finally{gate.release();await write;}
  await runtime.assertNativeIdle();
 });
 

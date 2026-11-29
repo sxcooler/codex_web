@@ -1,0 +1,177 @@
+import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
+import {randomUUID} from 'node:crypto';
+import {mkdir,mkdtemp,readFile,writeFile} from 'node:fs/promises';
+import {createServer} from 'node:net';
+import {join,resolve} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {chromium,expect} from '@playwright/test';
+import {Runtime} from '../src/codex/runtime.ts';
+import {Projects} from '../src/projects.ts';
+import {buildServer} from '../src/server/app.ts';
+import {initializeAuth} from '../src/server/auth.ts';
+
+// Serve the actual production bundle and mutate only the synthetic project.
+await mkdir('.local',{recursive:true});
+const out=await mkdtemp(resolve('.local/workspace-editor-'));
+const dist=resolve(process.argv[2]||'dist');
+const browser=await chromium.launch({headless:true,...(process.platform==='win32'?{channel:'msedge'}:{})});
+try{
+ for(const [lang,width] of [['zh-CN',1440],['en',390],['en',1440],['zh-CN',390],['en',2560]]){
+  const en=lang==='en',label=(zh,english)=>en?english:zh;
+  const emulateMac=width===2560;
+  const run=join(out,lang+'-'+width),work=join(run,'work'),project=join(work,'example'),native=join(run,'native'),data=join(run,'web');
+  for(const dir of [project,native,data])await mkdir(dir,{recursive:true});
+  const git=(...args)=>execFileSync('git',['-C',project,...args],{stdio:'pipe'});
+  git('init','-q');await writeFile(join(project,'sample.ts'),'const answer = 41;\r\n');
+  await writeFile(join(project,'binary.bin'),Buffer.from([0,0xff,1,0]));
+  const longCode='message(STATUS "'+'x'.repeat(600)+'")';await writeFile(join(project,'CMakeLists.txt'),longCode);
+  git('add','sample.ts','binary.bin');git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','base');
+  await writeFile(join(project,'sample.ts'),'const answer = 42;\r\n');
+  const projects=new Projects(work),runtime=new Runtime({executable:process.execPath,cwd:native,args:[fileURLToPath(new URL('./fixtures/runtime-server.mjs',import.meta.url)),'recovery-browser']});
+  const password=randomUUID();await initializeAuth(data,password);
+  const sock=createServer();await new Promise(ok=>sock.listen(0,'127.0.0.1',ok));
+  const port=sock.address().port;await new Promise(ok=>sock.close(ok));const origin='http://127.0.0.1:'+port;
+  const app=await buildServer({projects,runtime,dataDir:data,distDir:dist,origin});const context=await browser.newContext({locale:lang,viewport:{width,height:900}});
+  const errors=[],editorChunks=[];const page=await context.newPage();page.on('pageerror',e=>errors.push(e.message));
+  page.on('response',response=>{if(/\/assets\/CodeEditor-[\w-]+\.js$/.test(response.url()))editorChunks.push(response.status());});page.setDefaultTimeout(7000);
+  try{
+   await app.listen({host:'127.0.0.1',port});const thread=await runtime.create({cwd:project,clientRequestId:randomUUID()});
+   await page.addInitScript(locale=>localStorage.setItem('codex-web:locale:v1',locale),lang);
+   if(emulateMac)await page.addInitScript(()=>Object.defineProperty(navigator,'platform',{get:()=>'MacIntel'}));
+   await page.goto(origin+'/sessions/'+thread.threadId);await page.locator('.login input').fill(password);await page.locator('.login button.primary').click();
+   const toggle=page.locator('[data-panel-toggle="right"]');await expect(toggle).toBeEnabled();
+   if(await toggle.getAttribute('aria-expanded')!=='true')await toggle.click();
+   const panel=page.locator('#right-sidebar'),button=(name)=>panel.getByRole('button',{name,exact:true});
+   const files=button(label('文件','Files')),history=button(label('Git 日志','Git history'));
+   await files.click();await button(label('编辑 binary.bin','Edit binary.bin')).click();
+   await expect(panel.getByRole('alert').filter({hasText:label('预览','preview')})).toBeVisible();
+   const edit=button(label('编辑 sample.ts','Edit sample.ts'));
+   await expect(edit).toBeVisible();assert.deepEqual(editorChunks,[]);
+   const controls=await edit.evaluate(button=>{const a=button.getBoundingClientRect(),b=button.nextElementSibling.getBoundingClientRect();return {gap:b.left-a.right,width:a.width,height:a.height,alignment:b.top-a.top};});
+   assert.ok(controls.gap>=4&&controls.width>=(width===390?44:32)&&controls.height>=(width===390?44:32));assert.equal(controls.alignment,0);
+   await edit.click();
+   const input=panel.locator('.cm-content');await expect(input).toContainText('const answer = 42;');
+   const expand=panel.locator('.preview-expand');await expect(expand).toHaveAttribute('aria-expanded','true');
+   const done=button(label('结束','Done')),save=button(label('保存','Save')),undo=button(label('撤销','Undo')),redo=button(label('重做','Redo')),find=button(label('查找和替换','Find and replace'));
+   const mac=await page.evaluate(()=>/Mac|iPhone|iPad|iPod/.test(navigator.platform)),mod=mac?'Meta':'Control';
+   const toolbar=panel.locator('.editor-tools'),status=toolbar.getByRole('status');
+   await expect(input).toBeFocused();await expect(status).toHaveText(label('已保存','Saved'));
+   for(const [control,chord] of [[undo,'Z'],[redo,'Shift+Z'],[find,'F'],[save,'S'],[done,'Shift+E']]){
+    await expect(control).toHaveAttribute('aria-keyshortcuts',mod+'+'+chord);
+    const target=await control.isDisabled()?control.locator('..'):control;
+    await target.hover();const hint=await target.evaluate(el=>{const rect=el.getBoundingClientRect();return document.elementFromPoint(rect.x+rect.width/2,rect.y+rect.height/2)?.closest('[title]')?.getAttribute('title');});
+    assert.ok(hint?.includes((mac?'Cmd':'Ctrl')+'+'+chord));
+   }
+   for(const icon of [undo,redo,find]){await expect(icon.locator('svg')).toBeVisible();assert.equal((await icon.innerText()).trim(),'');}
+   const boxes=await Promise.all([undo,redo,find,status,save,done].map(item=>item.boundingBox()));
+   for(let i=1;i<boxes.length;i++){assert.ok(boxes[i].x>=boxes[i-1].x+boxes[i-1].width+3,'separate adjacent controls');assert.ok(Math.abs(boxes[i].y+boxes[i].height/2-boxes[0].y-boxes[0].height/2)<2,'one toolbar row');}
+   if(width===390)assert.ok(boxes[0].width>=44&&boxes[0].height>=44);
+   const body=await panel.locator('.code-editor-host').boundingBox();assert.ok(body.width<=1280);if(width===2560)assert.equal(body.width,1280);if(width===1440)assert.equal(body.width,880);
+   assert.ok(Math.abs(body.x+body.width/2-width/2)<1,'centered on the fullscreen window');
+   assert.equal(await input.evaluate(node=>node.classList.contains('cm-lineWrapping')),false);
+   await expect(panel.locator('.cm-gutters')).toBeVisible();assert.deepEqual(editorChunks,[200]);
+   await expect.poll(()=>input.locator('.cm-line span').count()).toBeGreaterThan(0);
+   await input.focus();await page.keyboard.press('Control+End');await page.keyboard.type('// unsaved');
+   if(width===1440){
+    const originalEditor=await input.elementHandle();const answer='Completed while editing the file.';
+    await runtime.send(thread.threadId,{text:'hold',clientRequestId:randomUUID()});
+    await runtime.call('fixture/complete',{threadId:thread.threadId,answer});
+    await expect(page.locator('main').getByText(answer,{exact:true}).first()).toBeVisible();
+    assert.equal(await input.evaluate((element,original)=>element===original,originalEditor),true);
+    await expect(input).toContainText('// unsaved');await originalEditor.dispose();
+   }
+   const unsaved=page.getByRole('dialog',{name:label('有未保存的更改','Unsaved changes')});
+   await input.press(mod+'+Shift+KeyE');await expect(unsaved).toBeVisible();await expect(panel.locator('.preview-shell')).toHaveJSProperty('open',true);await unsaved.getByRole('button',{name:label('继续编辑','Keep editing')}).click();
+   await expect(input).toContainText('// unsaved');
+   await input.press(mod+'+z');await expect(input).not.toContainText('// unsaved');
+   if(!mac){await input.press('Control+y');await expect(input).not.toContainText('// unsaved');}
+   await input.press(mod+'+Shift+KeyZ');await expect(input).toContainText('// unsaved');
+   await undo.click();await expect(input).not.toContainText('// unsaved');await redo.click();await expect(input).toContainText('// unsaved');
+   await find.click();await expect(panel.locator('.cm-search')).toBeVisible();
+   await page.keyboard.press('Escape');await expect(panel.locator('.cm-search')).toHaveCount(0);await expect(expand).toHaveAttribute('aria-expanded','true');
+   await find.focus();await page.keyboard.press(mod+'+f');
+   const search=panel.locator('.cm-search');await expect(search).toBeVisible();
+   await search.locator('[name=search]').fill('42');await search.locator('input[name=replace]').fill('43');
+   await search.locator('[name=replaceAll]').click();await expect(input).toContainText('answer = 43');
+   await search.locator('[name=search]').focus();await page.keyboard.press(mod+'+s');await expect(search).toBeVisible();
+   await search.locator('[name=close]').click();
+   await expect.poll(()=>readFile(join(project,'sample.ts'),'utf8')).toBe('const answer = 43;\r\n// unsaved');
+   await expect(panel.locator('.workspace-editor')).toBeVisible();
+   await expect(status).toHaveText(label('已保存','Saved'));
+   await undo.focus();await page.keyboard.press('Tab');await expect(redo).toBeFocused();await page.screenshot({path:join(run,'editor-full-toolbar.png')});
+   await done.focus();await page.keyboard.press('Tab');await expect(input).toBeFocused();
+   await page.keyboard.press('Tab');await expect(input).toBeFocused();
+   await button(label('撤销','Undo')).click();await expect(input).toContainText('// unsaved');
+   await page.screenshot({path:join(run,'editor-full.png')});
+   await page.keyboard.press('Escape');await expect(expand).toHaveAttribute('aria-expanded','false');
+   await page.screenshot({path:join(run,'editor.png')});
+   await history.click();const changeRow=panel.getByRole('button',{name:/未提交变更|Uncommitted Changes/i}).first();
+   await changeRow.click();const diff=panel.locator('.git-file-diff').filter({hasText:'sample.ts'}).first();await diff.click();
+   await expect(panel.locator('.diff-view').filter({visible:true}).last()).toContainText('answer = 43');
+   const commit=panel.locator('.git-commit').filter({hasText:'base'}),worktreeText=await readFile(join(project,'sample.ts'),'utf8');
+   const head=git('rev-parse','HEAD'),indexText=git('show',':sample.ts');
+   await commit.click();
+   const gitEdit=panel.locator('.history-panel').getByRole('button',{name:label('编辑工作区文件 sample.ts','Edit working copy of sample.ts'),exact:true});
+   await gitEdit.focus();await page.screenshot({path:join(run,'git-edit-row.png')});await gitEdit.press('Enter');
+   await expect(panel.locator('.preview-shell:modal .cm-content')).toBeFocused();
+   await expect(input).toContainText('answer = 43');await expect(input).toContainText('// unsaved');
+   await input.press('Control+End');await page.keyboard.insertText(' from Git');
+   await done.click();await unsaved.getByRole('button',{name:label('保存并离开','Save and leave')}).click();
+   await expect(history).toHaveAttribute('aria-pressed','true');await expect(commit).toHaveAttribute('aria-pressed','true');
+   await expect(gitEdit).toBeFocused();
+   assert.equal(await readFile(join(project,'sample.ts'),'utf8'),worktreeText+' from Git');
+   assert.deepEqual(git('show',':sample.ts'),indexText);assert.deepEqual(git('rev-parse','HEAD'),head);
+   await changeRow.click();await diff.click();
+   await expect(panel.locator('.diff-view:visible')).toContainText('// unsaved from Git');
+   // The separate Open in Files action still opens the preview.
+   await panel.getByRole('button',{name:/在文件栏打开 sample\.ts|Open in Files: sample\.ts/}).first().click();
+   await edit.click();await expect(input).toContainText('// unsaved');
+   await input.focus();await page.keyboard.press('Control+End');await page.keyboard.type(' draft');
+   await page.keyboard.press('Escape');await expect(expand).toHaveAttribute('aria-expanded','false');
+   await toggle.click();await expect(panel).toBeHidden();await toggle.click();await expect(input).toContainText('draft');
+   await expect(expand).toHaveAttribute('aria-expanded','false');
+   await writeFile(join(project,'sample.ts'),'// external edit\r\n');
+   await input.focus();await page.keyboard.press(mod+'+s');await expect(panel.getByRole('alert').filter({hasText:label('磁盘','disk')})).toBeVisible();
+   await expect(input).toContainText('draft');assert.equal(await readFile(join(project,'sample.ts'),'utf8'),'// external edit\r\n');
+   await history.click();await unsaved.getByRole('button',{name:label('放弃更改','Discard changes')}).click();
+   const dirty=panel.getByRole('button',{name:/未提交变更|Uncommitted Changes/i}).first();await expect(dirty).toBeVisible();if(!await panel.locator('.git-file-open:visible').count())await dirty.click();
+   const open=panel.getByRole('button',{name:/在文件栏打开 sample\.ts|Open in Files: sample\.ts/}).first();await open.click();
+   await expect(files).toHaveAttribute('aria-pressed','true');await expect(panel.locator('.preview-content')).toContainText('external edit');
+   const create=button(label('新建','New'));await create.click();
+   let form=page.getByRole('dialog',{name:label('新建文件或文件夹','New file or folder')});
+   await form.getByRole('textbox').fill('note.md');await form.getByRole('button',{name:label('创建','Create'),exact:true}).click();
+   await expect(input).toBeVisible();await expect(expand).toHaveAttribute('aria-expanded','true');
+   const paragraph='这是用于验证编辑器阅读宽度的长段落。'.repeat(24);
+   await input.focus();await page.keyboard.insertText(paragraph);
+   const line=input.locator('.cm-line').first();assert.ok(await line.evaluate(el=>el.clientHeight>parseFloat(getComputedStyle(el).lineHeight)*1.8),'text wraps visually');
+   await expect(input.locator('.cm-line')).toHaveCount(1);
+   await save.focus();await page.keyboard.press(mod+'+s');await expect.poll(()=>readFile(join(project,'note.md'),'utf8')).toBe(paragraph);
+   await input.focus();await page.keyboard.press(mod+'+a');await page.keyboard.insertText('# Note');await done.click();
+   await unsaved.getByRole('button',{name:label('保存并离开','Save and leave')}).click();
+   await expect.poll(()=>readFile(join(project,'note.md'),'utf8')).toBe('# Note');await expect(input).toHaveCount(0);
+   const actions=(p)=>button(label('文件操作 '+p,'File actions for '+p));
+   await actions('note.md').click();await button(label('重命名','Rename')).click();
+   form=page.getByRole('dialog',{name:label('重命名','Rename'),exact:true});await form.getByRole('textbox').fill('renamed.md');
+   await form.getByRole('button',{name:label('重命名','Rename'),exact:true}).click();await expect(actions('renamed.md')).toBeVisible();
+   await actions('renamed.md').click();await button(label('删除','Delete')).click();
+   form=page.getByRole('dialog',{name:label('删除条目','Delete item')});await expect(form).toContainText('renamed.md');
+   await form.getByRole('button',{name:label('取消','Cancel')}).click();assert.equal(await readFile(join(project,'renamed.md'),'utf8'),'# Note');
+   await actions('renamed.md').click();await button(label('删除','Delete')).click();await form.getByRole('button',{name:label('删除','Delete'),exact:true}).click();
+   await expect(actions('renamed.md')).toHaveCount(0);await assert.rejects(readFile(join(project,'renamed.md')),{code:'ENOENT'});
+   await create.click();form=page.getByRole('dialog',{name:label('新建文件或文件夹','New file or folder')});
+   await form.getByRole('combobox').selectOption('directory');await form.getByRole('textbox').fill('empty-folder');
+   await form.getByRole('button',{name:label('创建','Create'),exact:true}).click();await expect(actions('empty-folder')).toBeVisible();
+   await actions('empty-folder').click();await button(label('删除','Delete')).click();
+   await page.getByRole('dialog',{name:label('删除条目','Delete item')}).getByRole('button',{name:label('删除','Delete'),exact:true}).click();
+   await expect(actions('empty-folder')).toHaveCount(0);
+   await button(label('编辑 CMakeLists.txt','Edit CMakeLists.txt')).click();await expect(input).toHaveText(longCode);
+   const codeScroll=panel.locator('.cm-scroller');
+   assert.ok(await codeScroll.evaluate(el=>el.scrollWidth>el.clientWidth+100),'long source lines scroll within the editor');
+   await done.click();await expect(input).toHaveCount(0);
+   await create.focus();await page.screenshot({path:join(run,'files.png')});
+   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+   assert.deepEqual(errors,[]);console.log('PASS',lang,width,run);
+  }finally{await context.close();const closing=app.close();app.server.closeAllConnections();await closing;await runtime.close();}
+ }
+}finally{await browser.close();}

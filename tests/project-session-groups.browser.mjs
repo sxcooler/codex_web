@@ -15,7 +15,7 @@ codexNames[8]='很长的会话名称'.repeat(12);const longProject='很长的项
 const rows=()=>[
  ...codexNames.map((name,index)=>({id:'code-'+(index+1),name:index===0?updatedName:name,cwd:index%2?'C:\\WORK\\codex_web\\':'C:/work/codex_web',updatedAt:100-index,metadata:{favorite:index===0}})),
  ...['检查 sdk 与 vcpkg 远程变更','调查 vcpkg 子仓库显示差异'].map((name,index)=>({id:'vdx-'+index,name,cwd:vdxPath,updatedAt:70-index})),
- ...['浮层地图','dualview','poemap-overlay-mapping 分支','架构设计','导航验证','工作区联调'].map((name,index)=>({id:'ai-'+index,name,cwd:'C:/work/sample-project',updatedAt:60-index})),
+ ...['浮层地图','sample-view','sample-task-overlay-mapping 分支','架构设计','导航验证','工作区联调'].map((name,index)=>({id:'ai-'+index,name,cwd:'C:/work/sample-project',updatedAt:60-index})),
  ...Array.from({length:4},(_,index)=>({id:'none-'+index,name:'无项目任务 '+index,cwd:index%2?'C:/work':undefined,updatedAt:50-index})),
  ...Array.from({length:4},(_,index)=>({id:'external-'+index,name:'未注册任务 '+index,cwd:'C:/external/codex_web',updatedAt:40-index})),
 ].map(row=>({...row,createdAt:row.updatedAt}));

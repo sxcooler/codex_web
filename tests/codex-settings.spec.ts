@@ -297,9 +297,11 @@ test('review native custom permission classification and local network differenc
  const state=await forms(page),snapshot=configFixture();for(const key of ['approval_policy','approvals_reviewer','sandbox_mode','workspaceNetworkAccess'] as const)snapshot.fields[key]={...snapshot.fields[key],writable:true,reason:null,origin:{type:'user'}};snapshot.fields.workspaceNetworkAccess.userValue=true;snapshot.fields.workspaceNetworkAccess.effectiveValue=true;state.snapshot(snapshot);await page.route('**/api/permission-modes*',route=>route.fulfill({json:{current:'custom',modes:[{id:'custom',available:true},{id:'ask',available:true},{id:'auto-review',available:true},{id:'full-access',available:true}]}}));await page.goto('/settings?section=configuration');await expect(page.getByLabel('权限预设',{exact:true})).toHaveValue('custom');await page.getByLabel('权限预设',{exact:true}).selectOption('ask');await expect(page.getByLabel('工作区网络访问',{exact:true})).toHaveValue('false');await expect(page.getByLabel('权限预设',{exact:true})).toHaveValue('ask');await page.getByLabel('工作区网络访问',{exact:true}).selectOption('true');await expect(page.getByLabel('权限预设',{exact:true})).toHaveValue('custom');expect(state.posts).toHaveLength(0);
 });
 
-async function shortcutComposer(page:Page,shortcut:'enter'|'mod-enter'){
+async function shortcutComposer(page:Page,shortcut:'enter'|'mod-enter',workRootStale=false){
  const state=await setup(page),posts:any[]=[];
  await page.addInitScript(value=>{localStorage.setItem('codex-web:send-shortcut:v1',value);window.EventSource=class extends EventTarget{constructor(){super();queueMicrotask(()=>this.dispatchEvent(new Event('ready')));}close(){}} as any;},shortcut);
+ await page.route('**/api/projects',route=>route.fulfill({json:{projects:[],workRoot:'C:/test/work',stale:workRootStale}}));
+ await page.route('**/api/project-catalog',route=>route.fulfill({json:{state:'ready',projects:[],workspaces:[]}}));
  await page.route('**/api/models*',route=>route.fulfill({json:{data:[]}}));await page.route('**/api/permission-modes*',route=>route.fulfill({json:{modes:[]}}));
  await page.route('**/api/sessions',async route=>{if(route.request().method()==='POST'){posts.push(route.request().postDataJSON());return route.abort('failed');}return route.fulfill({json:{data:[],nextCursor:null}});});
  await page.route('**/api/sessions/shortcut',route=>route.fulfill({json:{thread:{id:'shortcut',turns:[]},phase:'IDLE',pending:[]}}));
@@ -316,6 +318,14 @@ for(const entry of ['/', '/sessions/shortcut'])for(const shortcut of ['enter','m
 });
 for(const entry of ['/', '/sessions/shortcut'])test(`mobile soft Enter and modifiers never send on ${entry}`,async({page})=>{
  const state=await shortcutComposer(page,'mod-enter');await page.setViewportSize({width:390,height:844});await page.goto(entry);const input=page.getByRole('textbox',{name:entry==='/'?'任务':'继续这个会话',exact:true});await input.fill('mobile');await expect(page.getByRole('button',{name:entry==='/'?'开始任务 →':'发送',exact:true})).toBeEnabled();await input.press('Enter');await expect(input).toHaveValue('mobile\n');await input.press('Control+Enter');await input.press('Meta+Enter');expect(state.posts).toHaveLength(0);expect(state.errors).toEqual([]);
+});
+
+test('an unverified work root disables projectless creation',async({page})=>{
+ const state=await shortcutComposer(page,'enter',true);await page.goto('/');
+ await expect(page.getByText('目录尚未完整核实，请重新读取目录。',{exact:true})).toBeVisible();
+ const input=page.getByRole('textbox',{name:'任务',exact:true});await input.fill('待核实的工作根');
+ await expect(page.getByRole('button',{name:'开始任务 →',exact:true})).toBeDisabled();
+ await input.press('Enter');expect(state.posts).toEqual([]);expect(state.errors).toEqual([]);
 });
 
 test('general shortcut saves immediately and reports persistence failure without a native write',async({page})=>{

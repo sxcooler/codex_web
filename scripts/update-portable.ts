@@ -7,11 +7,15 @@ import {spawnSync} from 'node:child_process';
 import {request} from 'node:http';
 import {createServer} from 'node:net';
 import {digest,environmentFile,appFile,safePath,checkedPath,verifyFiles,validateManifest,runtimeFingerprint,type Manifest} from './portable-manifest.ts';
+import {claimUpdateLaunch,instanceFingerprint,readManagedInstance,sameManagedInstance,managedProcessExited,waitForManagedExit,type ManagedInstance} from './managed-instance.ts';
 
-type Lifecycle={prepare:()=>Promise<boolean>;stop:()=>Promise<void>;start:()=>Promise<void>};
+type Ownership={originalFingerprint?:string;originalPid?:number;launchId?:string;launchPid?:number};
+type Launch={id:string;legacy:boolean;leaveRunning:boolean;recordPid:(pid:number)=>Promise<void>};
+type Lifecycle={prepare:(ownership?:Ownership)=>Promise<boolean|ManagedInstance>;stop:()=>Promise<void>;start:(launch:Launch)=>Promise<void>;assertStopped?:()=>Promise<void>};
+type Journal=Ownership&{old:Manifest;next:Manifest;backup:string;wasRunning:boolean;phase:'backup'|'applying'|'complete'};
+const runnerFiles=['update-portable.ts','portable-manifest.ts','managed-instance.ts'];
 const exists=async(path:string)=>lstat(path).then(()=>true,(e:any)=>{if(e.code==='ENOENT')return false;throw e;});
 const json=async(path:string)=>JSON.parse(await readFile(path,'utf8'));
-const alive=(pid:number)=>{try{process.kill(pid,0);return true;}catch(e:any){return e.code!=='ESRCH';}};
 async function save(path:string,value:any){const temporary=path+'.tmp';await writeFile(temporary,JSON.stringify(value),{mode:0o600});await rename(temporary,path);}
 async function localDirectory(root:string,path:string){
   let current=root;if((await lstat(root)).isSymbolicLink())throw Error('Installation root must not be a link');
@@ -20,7 +24,7 @@ async function localDirectory(root:string,path:string){
 }
 async function locked<T>(root:string,recover:boolean,job:(directory:string,token:string)=>Promise<T>){
   root=resolve(root);const directory=await localDirectory(root,'.local/updates'),lock=join(root,'.local/update-lock.json');
-  if(recover&&await exists(lock)){const old=await json(lock);if(!Number.isInteger(old.pid)||alive(old.pid))throw Error('An updater is still running');await unlink(lock);}
+  if(recover&&await exists(lock)){const old=await json(lock);if(!Number.isInteger(old.pid)||old.pid<1||old.pid>0x7fffffff||!managedProcessExited(old.pid))throw Error('An updater is still running');await unlink(lock);}
   const token=randomUUID(),owner=join(directory,'owner-'+token+'.json');
   try{
     await writeFile(owner,JSON.stringify({pid:process.pid,token}),{flag:'wx',mode:0o600});
@@ -58,12 +62,22 @@ export async function extractUpdate(archive:Buffer,destination:string){
 async function payloadFiles(root:string,prefix=''):Promise<string[]>{let paths:string[]=[];for(const e of await readdir(join(root,prefix),{withFileTypes:true})){const path=prefix?prefix+'/'+e.name:e.name;safePath(path);if(e.isSymbolicLink())throw Error('Update payload contains links');if(e.isDirectory())paths.push(...await payloadFiles(root,path));else if(e.isFile())paths.push(path);else throw Error('Unsupported update file');}return paths;}
 async function prepareRecovery(directory:string){
   const runner=await mkdtemp(join(directory,'recovery-'));
-  for(const file of ['update-portable.ts','portable-manifest.ts'])await copyFile(new URL(file,import.meta.url),join(runner,file));
+  for(const file of runnerFiles)await copyFile(new URL(file,import.meta.url),join(runner,file));
   const entry=join(directory,'recover.mjs');
   await writeFile(entry+'.tmp',`import {fileURLToPath} from 'node:url';\nimport {recoverUpdate} from './${basename(runner)}/update-portable.ts';\nrecoverUpdate(fileURLToPath(new URL('../..',import.meta.url))).catch(error=>{console.error(error.message);process.exitCode=1;});\n`,{mode:0o600});
   await rename(entry+'.tmp',entry);
 }
-async function restore(root:string,directory:string,journal:any){
+async function startForUpdate(control:Lifecycle,pending:string,journal:Journal,manifest:Manifest){
+  journal.launchId=randomUUID();
+  delete journal.launchPid;
+  await save(pending,journal);
+  const legacy=!manifest.files.some(file=>file.path==='scripts/managed-instance.ts');
+  await control.start({id:journal.launchId,legacy,leaveRunning:journal.wasRunning,recordPid:async pid=>{
+    journal.launchPid=pid;
+    await save(pending,journal);
+  }});
+}
+async function restore(root:string,directory:string,journal:Journal){
   if(!/^backup-[a-f0-9-]+$/.test(journal.backup))throw Error('Invalid recovery backup');
   const old=validateManifest(journal.old),next=validateManifest(journal.next),backup=join(directory,journal.backup);
   const previous=old.files.filter(e=>!environmentFile(e.path));await verifyFiles(backup,previous);
@@ -84,21 +98,37 @@ export async function applyUpdate(root:string,payload:string,lifecycle?:Lifecycl
     next.files=[...old.files.filter(e=>environmentFile(e.path)),...application];
     for(const e of application)if(!old.files.some(old=>old.path===e.path)&&await exists(await checkedPath(root,e.path)))throw Error('Update would overwrite an unmanaged file: '+e.path);
     await prepareRecovery(directory);
-    const control=lifecycle??nativeLifecycle(root,token),wasRunning=await control.prepare();
-    const backup='backup-'+randomUUID(),journal={old,next,backup,wasRunning,phase:'backup'};
+    const control=lifecycle??nativeLifecycle(root,token),original=await control.prepare();
+    const backup='backup-'+randomUUID(),journal:Journal={old,next,backup,wasRunning:!!original,phase:'backup'};
+    if(typeof original==='object'){
+      journal.originalFingerprint=instanceFingerprint(original);
+      journal.originalPid=original.pid;
+    }
+    await save(pending,journal);
+    // A failed first stop may already have been accepted. Preserve the recovery record without retrying it.
+    await control.stop();
+    let starting=false;
     try{
-      await mkdir(join(directory,backup));await save(pending,journal);
-      await control.stop();
+      await mkdir(join(directory,backup));
       for(const e of old.files.filter(e=>!environmentFile(e.path))){const to=join(directory,backup,e.path);await mkdir(dirname(to),{recursive:true});await copyFile(await checkedPath(root,e.path),to);}
       journal.phase='applying';await save(pending,journal);
+      await control.assertStopped?.();
       for(const e of application){const to=await checkedPath(root,e.path);await mkdir(dirname(to),{recursive:true});await copyFile(await checkedPath(payload,e.path),to);}
       for(const e of old.files.filter(e=>!environmentFile(e.path)&&!application.some(next=>next.path===e.path)))await unlink(await checkedPath(root,e.path));
       await save(join(root,'manifest.json'),next);await verifyFiles(root,application);
-      await control.start();if(!wasRunning)await control.stop();
+      starting=true;
+      await startForUpdate(control,pending,journal,next);
     }catch(error){
-      await control.stop();if(journal.phase==='applying')await restore(root,directory,journal);
-      if(wasRunning)await control.start();await unlink(pending);throw error;
+      try{
+        if(starting)await control.stop();
+        await control.assertStopped?.();
+        if(journal.phase==='applying')await restore(root,directory,journal);
+        if(journal.wasRunning)await startForUpdate(control,pending,journal,old);
+        await unlink(pending);
+      }catch(rollbackError){throw Error(`${error instanceof Error?error.message:error}. Rollback incomplete: ${rollbackError instanceof Error?rollbackError.message:rollbackError}. Run Update --recover after verifying the installation is idle.`);}
+      throw error;
     }
+    if(!journal.wasRunning)await control.stop();
     // Keep the journal if final bookkeeping fails; recovery decides from its durable phase.
     journal.phase='complete';await save(pending,journal);await rename(pending,join(directory,'last-update.json'));
     process.stdout.write('Application update verified. Previous application files retained in '+backup+'\n');
@@ -107,26 +137,130 @@ export async function applyUpdate(root:string,payload:string,lifecycle?:Lifecycl
 export async function recoverUpdate(root:string,lifecycle?:Lifecycle){
   root=resolve(root);return locked(root,true,async(directory,token)=>{
     const pending=join(directory,'pending.json');if(!await exists(pending))return;
-    const journal=await json(pending),control=lifecycle??nativeLifecycle(root,token);
-    await control.prepare();await control.stop();if(journal.phase==='applying')await restore(root,directory,journal);else if(!['backup','complete'].includes(journal.phase))throw Error('Unknown recovery phase');
-    if(journal.wasRunning)await control.start();await unlink(pending);
+    const journal:Journal=await json(pending),control=lifecycle??nativeLifecycle(root,token);
+    if(!['backup','applying','complete'].includes(journal.phase))throw Error('Unknown recovery phase');
+    await control.prepare(journal);await control.stop();
+    if(journal.phase==='applying'){await control.assertStopped?.();await restore(root,directory,journal);}
+    if(journal.wasRunning)await startForUpdate(control,pending,journal,validateManifest(journal.phase==='complete'?journal.next:journal.old));
+    await unlink(pending);
   });
 }
 
 function nativeLifecycle(root:string,token:string):Lifecycle{
-  let state:any;
-  const call=async(path:string)=>{
-    const record=await json(join(root,'.local/web/server-control.json')).catch(()=>null);if(!record||record.root!==root&&resolve(record.root??'')!==root||!Number.isInteger(record.port)||!/^[a-f0-9]{64}$/.test(record.token))return null;
-    return new Promise<any>((done,reject)=>{const req=request({hostname:'127.0.0.1',port:record.port,path,method:path==='/status'?'GET':'POST',headers:{Authorization:'Bearer '+record.token,Connection:'close'},timeout:3000},res=>{let body='';res.on('data',chunk=>{body+=chunk;if(body.length>4096)res.destroy();});res.on('error',reject);res.on('end',()=>{if(res.statusCode!==200)return reject(Error('Service rejected update; stop old versions manually after tasks finish.'));try{const result=JSON.parse(body);done(result.token===record.token?result:null);}catch{reject(Error('Invalid service response'));}});});req.on('error',e=>(e as any).code==='ECONNREFUSED'?done(null):reject(e));req.on('timeout',()=>req.destroy(Error('Control request timed out')));req.end();});
+  let target:ManagedInstance|null=null;
+  let unconfirmedLaunch=false;
+  const recoveryPids=new Set<number>();
+  const rememberRecoveryPid=(pid:unknown)=>{
+    if(pid===undefined)return;
+    if(typeof pid!=='number'||!Number.isInteger(pid)||pid<1||pid>0x7fffffff)throw Error('Invalid Web process PID in update recovery.');
+    recoveryPids.add(pid);
   };
-  const stopped=async()=>{for(let i=0;i<150;i++){try{if(!await call('/status'))return;}catch(error:any){if(error.code!=='ECONNRESET')throw error;}await new Promise(r=>setTimeout(r,100));}throw Error('Service did not stop; update halted');};
+  const assertRecoveryProcessesExited=(except?:number)=>{
+    for(const pid of recoveryPids){
+      if(pid!==except&&!managedProcessExited(pid))throw Error(`A previously recorded Web process (PID ${pid}) is still running; recovery halted.`);
+    }
+  };
+  const identityChanged=()=>Error('Managed server identity changed; update halted.');
+  const call=async(path:string,state:ManagedInstance)=>{
+    if(!sameManagedInstance(state,await readManagedInstance(root)))throw identityChanged();
+    const response=await new Promise<unknown>((done,reject)=>{
+      const req=request({hostname:'127.0.0.1',port:state.port,path,method:path==='/status'?'GET':'POST',headers:{Authorization:'Bearer '+state.token,Connection:'close'},timeout:3000},res=>{
+        if(res.statusCode!==200){res.resume();reject(Error(`Service rejected ${path} (HTTP ${res.statusCode}); finish active work before updating.`));return;}
+        let body='';
+        res.on('data',chunk=>{body+=chunk;if(body.length>4096)res.destroy(Error('Invalid service response size'));});
+        res.on('error',reject);
+        res.on('end',()=>{try{done(JSON.parse(body));}catch{reject(Error('Invalid service response'));}});
+      });
+      req.on('error',reject);req.on('timeout',()=>req.destroy(Error(`Control request timed out: ${path}`)));req.end();
+    });
+    if(!sameManagedInstance(state,response))throw Error(`Managed server response identity did not match ${path}.`);
+    if(path!=='/stop'&&!sameManagedInstance(state,await readManagedInstance(root)))throw identityChanged();
+  };
+  const assertStopped=async()=>{
+    if(unconfirmedLaunch)throw Error('Could not verify ownership or exit of the startup attempt.');
+    const current=await readManagedInstance(root);
+    if(current&&(!target||!sameManagedInstance(target,current)))throw identityChanged();
+    if(target&&!managedProcessExited(target.pid))throw Error('The original Web process is still running; update halted.');
+    assertRecoveryProcessesExited();
+    const config=await json(join(root,'.local/web/config.json')).catch((error:any)=>{if(error.code==='ENOENT')return undefined;throw error;});
+    if(config===undefined&&!await exists(join(root,'.local/web/auth.json')))return;
+    if(config!==undefined&&(!config||typeof config!=='object'||Array.isArray(config)))throw Error('Invalid Web configuration.');
+    const portText=String(config?.port??3000),port=Number(portText);
+    if(!/^\d{1,5}$/.test(portText)||port<1||port>65535)throw Error('Invalid configured Web port.');
+    await new Promise<void>((done,reject)=>{
+      const socket=createServer();
+      socket.once('error',(error:NodeJS.ErrnoException)=>reject(error.code==='EADDRINUSE'?Error('Web port is occupied by an unmanaged instance.'):error));
+      socket.listen(port,'127.0.0.1',()=>socket.close(error=>error?reject(error):done()));
+    });
+    const after=await readManagedInstance(root);
+    if(after&&(!target||!sameManagedInstance(target,after)))throw identityChanged();
+  };
   return {
-    async prepare(){state=await call('/status');if(state){await call('/prepare-update');return true;}const config=await json(join(root,'.local/web/config.json')).catch(()=>null);if(config){await new Promise<void>((done,reject)=>{const socket=createServer();socket.once('error',()=>reject(Error('Web port is occupied by an unmanaged instance')));socket.listen(config.port??3000,'127.0.0.1',()=>socket.close(()=>done()));});}return false;},
-    async stop(){if(await call('/status')){await call('/stop');await stopped();}},
-    async start(){
+    async prepare(ownership){
+      let launchPid=ownership?.launchPid;
+      if(ownership){
+        rememberRecoveryPid(ownership.originalPid);
+        rememberRecoveryPid(launchPid);
+        if(ownership.launchId!==undefined){
+          if(typeof ownership.launchId!=='string')throw Error('Invalid update launch ID in recovery.');
+          const pid=await claimUpdateLaunch(root,ownership.launchId,0);
+          if(pid!==0){
+            if(launchPid!==undefined&&launchPid!==pid)throw Error('Update launch receipts disagree on the Web process PID.');
+            launchPid=pid;
+            rememberRecoveryPid(pid);
+          }
+        }
+      }
+      target=await readManagedInstance(root);
+      if(!target){await assertStopped();return false;}
+      try{await call('/status',target);}
+      catch(error){
+        if(!(error instanceof Error&&'code' in error&&error.code==='ECONNREFUSED')||!managedProcessExited(target.pid))throw error;
+        await assertStopped();
+        return false;
+      }
+      if(managedProcessExited(target.pid))throw Error('Managed control endpoint reported a Web process that already exited.');
+      const ownsLaunch=ownership?.launchId!==undefined&&ownership.launchId===target.updateLaunchId&&launchPid===target.pid;
+      if(ownership&&ownership.originalFingerprint!==instanceFingerprint(target)&&!ownsLaunch)throw Error('Managed server identity is not owned by this interrupted update; stop it separately before recovery.');
+      assertRecoveryProcessesExited(target.pid);
+      await call('/prepare-update',target);
+      return target;
+    },
+    async stop(){
+      if(unconfirmedLaunch)throw Error('Could not verify ownership or exit of the startup attempt.');
+      if(target){
+        if(!managedProcessExited(target.pid))await call('/stop',target);
+        await waitForManagedExit(root,target);
+      }
+      await assertStopped();
+    },
+    assertStopped,
+    async start(launch){
+      await assertStopped();
       const node=join(root,'runtime',process.platform==='win32'?'node.exe':'node'),configured=await exists(join(root,'.local/web/auth.json'));
-      const args=configured?['scripts/server-control.ts','--portable','--background']:['--input-type=module','-e',"await import('./src/server/app.ts'); const {default:sharp}=await import('sharp'); await sharp({create:{width:1,height:1,channels:3,background:'white'}}).png().toBuffer()"];
-      const result=spawnSync(node,args,{cwd:root,env:{...process.env,CODEX_WEB_UPDATE_TOKEN:token},windowsHide:true,encoding:'utf8',timeout:30000});if(result.status!==0)throw Error('Updated application failed startup: '+(result.stderr||result.error));if(configured&&!await call('/status'))throw Error('Updated service did not report ready');
+      // Old builds cannot attest to a disposable launch, so check imports without starting a persistent worker.
+      const launchServer=configured&&(!launch.legacy||launch.leaveRunning);
+      const args=launchServer?['scripts/server-control.ts','--portable','--background']:['--input-type=module','-e',"await import('./src/server/app.ts'); const {default:sharp}=await import('sharp'); await sharp({create:{width:1,height:1,channels:3,background:'white'}}).png().toBuffer()"];
+      const result=spawnSync(node,args,{cwd:root,env:{...process.env,CODEX_WEB_UPDATE_TOKEN:token,CODEX_WEB_UPDATE_LAUNCH_ID:launch.id},windowsHide:true,encoding:'utf8',timeout:30000});
+      if(launchServer&&result.pid>0){
+        unconfirmedLaunch=true;
+        const claimedPid=launch.legacy?undefined:await claimUpdateLaunch(root,launch.id,0);
+        if(claimedPid){
+          rememberRecoveryPid(claimedPid);
+          unconfirmedLaunch=!managedProcessExited(claimedPid);
+        }else if(claimedPid===0)unconfirmedLaunch=false;
+        const started=await readManagedInstance(root);
+        const owned=started?.updateLaunchId===launch.id&&started.pid===claimedPid;
+        const legacyReady=result.status===0&&launch.legacy&&started?.updateLaunchId===undefined&&/^Running in background:/m.test(result.stdout);
+        if(started&&!owned&&!legacyReady&&(!target||!sameManagedInstance(target,started)))throw identityChanged();
+        if(started&&(owned||legacyReady)){
+          const exited=managedProcessExited(started.pid);
+          if(!exited){await call('/status',started);await launch.recordPid(started.pid);}
+          if(owned){target=started;unconfirmedLaunch=false;}
+          if(exited&&result.status===0)throw Error('Updated service exited during startup.');
+        }else if(result.status===0)throw Error('Updated service did not report a verified startup identity.');
+      }
+      if(result.status!==0)throw Error('Updated application failed startup: '+(result.stderr||result.error||result.status));
     },
   };
 }
@@ -136,7 +270,7 @@ async function main(){
   const worker=args.indexOf('--worker');if(worker>=0)args.splice(worker,1);
   if(worker<0){
     const directory=await localDirectory(root,'.local/updates'),runner=await mkdtemp(join(directory,'runner-'));
-    for(const file of ['update-portable.ts','portable-manifest.ts'])await copyFile(new URL(file,import.meta.url),join(runner,file));
+    for(const file of runnerFiles)await copyFile(new URL(file,import.meta.url),join(runner,file));
     const result=spawnSync(process.execPath,[join(runner,'update-portable.ts'),'--worker','--root',root,...args],{stdio:'inherit',windowsHide:true});
     if(result.status!==0)throw Error('Update did not complete; inspect the message above.');return;
   }

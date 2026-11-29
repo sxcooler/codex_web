@@ -24,13 +24,13 @@ const stored=()=>JSON.parse(localStorage.getItem('codex.project-panel.'+project)
 const assertLayout=()=>{const aside=document.querySelector('aside'),area=preview();check(aside.scrollHeight<=aside.clientHeight+2,'右栏出现整体纵向滚动');check(area.getBoundingClientRect().bottom<=aside.getBoundingClientRect().bottom,'预览底部超出右栏');check(area.scrollWidth>area.clientWidth,'超宽内容没有横向滚动');check(document.documentElement.scrollWidth<=innerWidth,'页面横向溢出');};
 try{
  localStorage.clear();render();await tick(500);
- for(const tab of ['变更','文件']){
+ for(const tab of ['Git 日志','文件']){
   await click(find(tab));await click(fileList().querySelector('button'));
-  const area=preview(),list=fileList(),control=toggle(tab==='变更'?'变更文件':'文件列表');
+  const area=preview(),list=fileList(),control=toggle(tab==='Git 日志'?'变更文件':'文件列表');
   list.scrollTop=90;area.scrollTop=100;area.scrollLeft=50;await tick();const oldHeight=area.clientHeight,before=reads;
   await click(control);check(control.getAttribute('aria-expanded')==='false','折叠状态错误');check(!shown(list),'列表未隐藏');check(area.clientHeight>oldHeight+60,'折叠未增加预览高度');check(area.scrollTop===100&&area.scrollLeft===50,'预览滚动丢失');check(reads===before,'折叠触发请求');assertLayout();
   await click(control);check(list.scrollTop===90,'展开未恢复列表滚动');check(reads===before,'展开触发请求');
-  await click(control);visible=false;render();await tick();visible=true;render();await tick();check(toggle(tab==='变更'?'变更文件':'文件列表').getAttribute('aria-expanded')==='false','关闭重开丢失折叠');
+  await click(control);visible=false;render();await tick();visible=true;render();await tick();check(toggle(tab==='Git 日志'?'变更文件':'文件列表').getAttribute('aria-expanded')==='false','关闭重开丢失折叠');
  }
  await click(find('Git 日志'));await click(document.querySelector('.git-commit'));await click(fileList().querySelector('button'));
  const log=document.querySelector('.git-graph-list'),list=fileList(),area=preview();area.scrollTop=120;area.scrollLeft=80;await tick();await click(document.querySelector('.preview-close'));log.scrollTop=100;list.scrollTop=60;await tick();const before=reads,fullHeight=list.clientHeight;
@@ -47,6 +47,6 @@ try{
  session='two';root.render(null);await tick();render();await tick(300);check(toggle('提交记录').getAttribute('aria-expanded')==='false','同项目切会话丢失状态');
  project='other';render();await tick();check(toggle('变更文件').getAttribute('aria-expanded')==='true','项目状态串线');
  project='collapse';render();await tick(300);check(!document.querySelector('dialog:modal'),'返回项目不应自动打开历史预览');await click(toggle('提交文件'));check(shown(fileList()),'返回项目后无法展开提交文件');
- document.querySelector('#result').textContent='PASS: 三标签折叠 / Git 独立折叠 / 空间与双轴滚动 / 请求与状态保留 / 切提交 / 浮层 / 项目隔离';
+ document.querySelector('#result').textContent='PASS: 文件和变更折叠 / Git 独立折叠 / 空间与双轴滚动 / 请求与状态保留 / 切提交 / 浮层 / 项目隔离';
 }catch(e){document.querySelector('#result').textContent='FAIL: '+e.message;console.error(e);}
 </script></html>

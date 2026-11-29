@@ -21,8 +21,26 @@
 
 ## 源码包发布流程
 
+公开提交和注释标签使用维护者已确认的 GitHub 身份。GitHub 按提交邮箱关联账号，推送人和 Release 创建者可以与提交作者不同。对本仓库的维护者发布，先用 `gh api user` 和 `gh api repos/sxcooler/codex_web` 核对登录名与用户 ID，再使用该账号的 GitHub noreply 地址。在独立公开克隆中核对 author、committer、tagger，推送后从提交 API 复查 `author.login` 与 `committer.login`。仓库名、显示名都不能推导提交邮箱。
+
 按 [便携构建指南](portable.md#构建) 导出干净源码，核对包含 README.md（英文）、README_CN.md（中文） 和当前 docs 分类目录；WSL 测试环境、认证、日志和原生历史不进入源码包。检查归档文件清单及文本后，可在全新目录解压、初始化 Git 并配置自己的提交身份；发布已有仓库时应单独检查准备推送的历史，不能把源码包检查结果直接用于证明 Git 历史安全。
 
 ## Windows / Linux 发布物
 
-在已提交的同一版本上分别原生构建 Windows x64 ZIP、Linux x64 glibc tar.gz 和两个平台的应用更新 ZIP，选取一份通用源码 ZIP。对全新解压包执行产物检查并设置 `PORTABLE_TEST_UPDATE` 验证在线升级，确认 `manifest.json` 的 `sourceCommit` 与发布提交一致。核对归档排除项后汇总五个压缩包的 `SHA256SUMS.txt`，随版本标签一起上传 GitHub Release；不要上传已启动过的测试目录。
+在已提交的同一版本上分别原生构建 Windows x64 ZIP、Linux x64 glibc tar.gz 和两个平台的应用更新 ZIP，选取一份通用源码 ZIP。核对归档排除项后汇总五个压缩包的 `SHA256SUMS.txt`，随版本标签一起上传 GitHub Release；不要上传已启动过的测试目录。
+
+### 平台专项验收
+
+在 Linux 或启用 systemd 的 WSL2 中，以普通开发用户运行。源码和 `TMPDIR` 都应位于 Linux 文件系统，例如 WSL 内的 `~/` 和 `/tmp`。在能访问 `systemctl --user` 的登录会话中安装依赖并运行专项。
+
+```sh
+npm ci
+systemctl --user show -p Version --value
+npm run test:platform:linux
+```
+
+Linux 专项应通过 8 项，覆盖三种前台启动模式、意外启动参数拒停、真实用户级 systemd、模拟 Tailscale CLI、冒号文件名及大小写不同的项目目录。专项入口会启用原 systemd 用例。报告中保留 8 项的通过、失败、跳过及未执行数量。
+
+在各目标平台核对完整包和同平台应用更新 ZIP 的 SHA-256 后，将完整包解压到没有 `.local` 的独立测试目录。从打包时的 Git 提交运行 [便携包专项](portable.md#验证发布包)。每个平台应通过 1 项，覆盖包内 Node 启动、登录、在实例运行时执行同版本更新、重启及配置和认证数据保留。运行会在测试目录写入数据。
+
+两个专项在测试运行后输出 JSON 用例结果。缺少前置条件、指定用例失败、跳过或未执行时，命令返回非零。普通 `npm test` 仍按原平台和产物条件决定是否跳过，发布记录应单列专项结果。

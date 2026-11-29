@@ -141,12 +141,17 @@ test('manual verification releases its busy state after the normal read timeout'
 
 test('hidden pages stop automatic reads but keep the deadline and verify when visible',async({page},info)=>{
  const fixture=await setup(page,{locale:'en',width:390}),epoch=new Date('2026-10-15T03:00:00Z');await page.clock.install({time:epoch});
- fixture.state({available:true,status:'scheduled',scheduledAt:new Date(epoch.getTime()+90000).toISOString()});await page.goto('/settings?section=web');
- await page.evaluate(()=>Object.defineProperty(document,'visibilityState',{get:()=> 'hidden',configurable:true}));await page.clock.fastForward(210001);
- await expect(page.locator('.web-restart-current')).toContainText('needs verification');expect(fixture.reads()).toBe(0);
- await page.locator('.web-restart-current').scrollIntoViewIfNeeded();
+ const apiWrites:string[]=[];page.on('request',request=>{if(new URL(request.url()).pathname.startsWith('/api/')&&request.method()!=='GET')apiWrites.push(request.method()+' '+request.url());});
+ const scheduledAt=new Date(epoch.getTime()+90000).toISOString();fixture.state({available:true,status:'scheduled',scheduledAt});await page.goto('/settings?section=web');
+ const current=page.locator('.web-restart-current');await expect(current).toContainText('scheduled to restart');expect(fixture.reads()).toBe(0);
+ await page.evaluate(()=>{Object.defineProperty(document,'visibilityState',{get:()=> 'hidden',configurable:true});document.dispatchEvent(new Event('visibilitychange'));});
+ await page.clock.fastForward(90000);await expect(current).toContainText('scheduled to restart');expect(fixture.reads()).toBe(0);
+ await page.clock.fastForward(60000);await expect(current).toContainText('scheduled to restart');expect(fixture.reads()).toBe(0);
+ await page.clock.fastForward(60001);await expect(current).toContainText('needs verification');expect(fixture.reads()).toBe(0);
+ await current.scrollIntoViewIfNeeded();
  await page.screenshot({path:info.outputPath('unknown-restart.png'),fullPage:true});
- fixture.state({available:true,status:'success',scheduledAt:new Date(epoch.getTime()+90000).toISOString()});
+ fixture.state({available:true,status:'success',scheduledAt});
  await page.evaluate(()=>{Object.defineProperty(document,'visibilityState',{get:()=> 'visible',configurable:true});document.dispatchEvent(new Event('visibilitychange'));});
- await expect(page.locator('.web-restart-history')).toContainText('Succeeded');expect(fixture.writes).toEqual([]);expect(fixture.errors).toEqual([]);
+ await expect(page.locator('.web-restart-history')).toContainText('Succeeded');await expect(current).toHaveCount(0);
+ expect(fixture.reads()).toBe(1);expect(apiWrites).toEqual([]);expect(fixture.errors).toEqual([]);
 });

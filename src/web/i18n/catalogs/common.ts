@@ -13,6 +13,12 @@ export const zh={
  'api.read.invalidJson':(status:string)=>`服务器响应不完整或不是有效的 JSON${status}。请重新同步；若持续失败，请检查服务状态。`,
  'api.submit.invalidJson':(status:string)=>`服务器响应不完整或不是有效的 JSON${status}。提交结果待核实。请先核对历史，不要重复发送。`,
  'api.http.failed':(status:number)=>`请求失败 (${status})`,
+ 'error.runtime.exitPending':'正在等待上一个原生 Codex 进程退出。请稍后重新同步。',
+ 'error.runtime.cleanupPending':'上一个原生 Codex 进程已退出。请重新同步以重试清理。',
+ 'error.runtime.updating':'Codex 正在维护。请在维护结束后重新同步。',
+ 'error.thread.turnRejected':'原生 Codex 拒绝了这次发送请求。请检查输入后重新发送。',
+ 'error.thread.abortConflict':'画面中的轮次已结束或已更换，本次中止未执行。',
+ 'error.thread.inputTooLarge':'原生 Codex 拒绝了这次发送，输入过长。请缩短内容后重试。',
  'error.auth.invalid':'密码不正确，请重试。','error.auth.required':'登录已失效，请重新登录。','error.auth.rateLimited':'密码尝试过多，请稍后重试。','error.auth.busy':'密码验证服务繁忙，请稍后重试。','error.request.forbidden':'此请求不被允许。','error.request.invalid':'请求参数不合法，请检查输入。','error.route.missing':'此接口不存在，请检查版本或重新同步。','error.internal':'服务器内部错误，请检查服务状态。','error.thread.busy':'会话正在执行任务，请等待任务结束。',
 } as const;
 export const en={
@@ -28,5 +34,11 @@ export const en={
  'api.read.invalidJson':(status:string)=>`The server response is incomplete or is not valid JSON${status}. Resync. If this continues, check the service.`,
  'api.submit.invalidJson':(status:string)=>`The server response is incomplete or is not valid JSON${status}. The submission result is unconfirmed. Check history before sending again.`,
  'api.http.failed':(status:number)=>`Request failed (${status})`,
+ 'error.runtime.exitPending':'Waiting for the previous native Codex process to exit. Try syncing again shortly.',
+ 'error.runtime.cleanupPending':'The previous native Codex process has exited. Sync again to retry cleanup.',
+ 'error.runtime.updating':'Codex is undergoing maintenance. Sync again after maintenance finishes.',
+ 'error.thread.turnRejected':'Native Codex rejected the send request. Check the input before sending again.',
+ 'error.thread.abortConflict':'The displayed turn has ended or changed. The abort request was skipped.',
+ 'error.thread.inputTooLarge':'Native Codex rejected the request because the input was too long. Shorten it and try again.',
  'error.auth.invalid':'Incorrect password. Please retry.','error.auth.required':'Your login has expired. Please sign in again.','error.auth.rateLimited':'Too many password attempts. Please try again later.','error.auth.busy':'Password verification is busy. Please try again later.','error.request.forbidden':'This request is not allowed.','error.request.invalid':'The request parameters are invalid. Check your input.','error.route.missing':'This endpoint does not exist. Check the version or resync.','error.internal':'An internal server error occurred. Check the service.','error.thread.busy':'This conversation is running a task. Wait for it to finish.',
 } satisfies MessageSchema<typeof zh>;

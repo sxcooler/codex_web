@@ -2,6 +2,7 @@ import {test,expect,type Page,type Locator} from '@playwright/test';
 import {readFile} from 'node:fs/promises';
 
 type Upload={name:string;type:string;text:string;size:number;sameFile:boolean};
+type UploadRejection={status:number;code?:string};
 const previews=/^(预览粘贴文本 |Preview pasted text )/;
 const remove=/^(移除附件 |Remove attachment )/;
 const retry=/^(重试|Retry)$/;
@@ -22,7 +23,7 @@ async function openApp(page:Page,width=1440,locale='zh-CN'){
   await expect(page.locator('vite-error-overlay')).toHaveCount(0);
   await page.evaluate(()=>{
     const original=window.fetch;
-    const harness={mode:'success',uploads:[] as any[],pending:[] as (()=>void)[],files:[] as File[]};
+    const harness={mode:'success',uploads:[] as Upload[],pending:[] as (()=>void)[],files:[] as File[],rejections:{} as Record<string,UploadRejection>};
     (window as any).pasteHarness=harness;
     window.fetch=async(path,options={})=>{
       if(path!=='/api/uploads')return original(path,options);
@@ -30,8 +31,8 @@ async function openApp(page:Page,width=1440,locale='zh-CN'){
       const index=harness.files.length,sameFile=harness.files.includes(file);
       harness.files.push(file);
       harness.uploads.push({name:file.name,type:file.type,text:await file.text(),size:file.size,sameFile});
-      const rejected=file.name.toLowerCase().endsWith('.exe');
-      const response=()=>new Response(JSON.stringify(rejected?{error:'Invalid request',code:'REQUEST_VALIDATION_FAILED'}:harness.mode==='fail'?{error:'Controlled upload failure'}:{uploadId:'pasted-'+index,kind:file.type.startsWith('image/')?'image':'file'}),{status:rejected?400:harness.mode==='fail'?503:200});
+      const rejection=harness.rejections[file.name]??(file.name.toLowerCase().endsWith('.exe')?{status:400,code:'UPLOAD_TYPE_UNSUPPORTED'}:undefined);
+      const response=()=>new Response(JSON.stringify(rejection?{error:'Raw upload diagnostic',code:rejection.code}:harness.mode==='fail'?{error:'Controlled upload failure'}:{uploadId:'pasted-'+index,kind:file.type.startsWith('image/')?'image':'file'}),{status:rejection?.status??(harness.mode==='fail'?503:200)});
       if(harness.mode==='hold')return new Promise<Response>(resolve=>harness.pending.push(()=>resolve(response())));
       return response();
     };
@@ -49,14 +50,15 @@ async function paste(target:Locator,text:string,image=false){
     element.dispatchEvent(event);return event.defaultPrevented;
   },{text,image});
 }
-async function pasteFiles(target:Locator,files:{name:string;type:string;text:string}[],text=''){
-  return target.evaluate((element,{files,text})=>{
+async function transferFiles(target:Locator,files:{name:string;type:string;text:string}[],action:'paste'|'drop',text=''){
+  return target.evaluate((element,{files,action,text})=>{
     const data=new DataTransfer();data.setData('text/plain',text);
     for(const file of files)data.items.add(new File([file.text],file.name,{type:file.type}));
-    const event=new ClipboardEvent('paste',{bubbles:true,cancelable:true,clipboardData:data});
+    const event=action==='paste'?new ClipboardEvent('paste',{bubbles:true,cancelable:true,clipboardData:data}):new DragEvent('drop',{bubbles:true,cancelable:true,dataTransfer:data});
     element.dispatchEvent(event);return event.defaultPrevented;
-  },{files,text});
+  },{files,action,text});
 }
+const pasteFiles=(target:Locator,files:{name:string;type:string;text:string}[],text='')=>transferFiles(target,files,'paste',text);
 async function expanded(page:Page,value=true){
   const button=page.getByRole('button',{name:value?/^(展开输入|Expand composer)$/:/^(收起输入区|Collapse composer)$/});
   if(await button.isVisible())await button.click();
@@ -112,6 +114,114 @@ for(const width of [1440,390])for(const locale of ['zh-CN','en'])test(`clipboard
   await checkDraft(task,'新任务已有正文');
   expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
   expect(errors.filter(error=>!error.includes('400'))).toEqual([]);
+});
+
+for(const width of [1440,390])for(const locale of ['zh-CN','en'])test(`video attachments stay in the draft through mixed failures ${width}px ${locale}`,async({page},info)=>{
+  const errors=await openApp(page,width,locale);
+  const chinese=locale==='zh-CN';
+  await expanded(page);
+  const picker=page.getByRole('button',{name:chinese?'添加附件':'Add attachments'});
+  const [chooser]=await Promise.all([page.waitForEvent('filechooser'),picker.press('Enter')]);
+  await chooser.setFiles([
+    {name:'recording.MP4',mimeType:'video/mp4',buffer:Buffer.from('original MP4 bytes')},
+    {name:'unsupported.exe',mimeType:'application/octet-stream',buffer:Buffer.from('unsupported bytes')},
+  ]);
+  const row=(name:string)=>page.locator('.attachments li').filter({hasText:name});
+  const rejected=row('unsupported.exe');
+  await expect(row('recording.MP4')).toContainText(chinese?'就绪':'Ready');
+  await expect(rejected.getByRole('alert')).toHaveText(/PNG.*JPEG.*WebP.*TXT.*Markdown.*CSV.*JSON.*PDF.*MP4.*MOV.*WebM/);
+  const accepted=await page.locator('.attachments input[type=file]').getAttribute('accept');
+  expect(accepted?.split(',')).toEqual(expect.arrayContaining(['.mp4','.mov','.webm','video/mp4','video/quicktime','video/webm','image/png','application/pdf']));
+  const send=page.locator('.composer .primary');
+  await expect(send).toBeDisabled();
+
+  await page.evaluate(()=>{
+    const harness=(window as any).pasteHarness;
+    harness.rejections={
+      'renamed.MOV':{status:400,code:'UPLOAD_TYPE_MISMATCH'},
+      'damaged.webm':{status:400,code:'UPLOAD_VIDEO_INVALID'},
+      'bad-request.mp4':{status:400,code:'REQUEST_VALIDATION_FAILED'},
+    };
+  });
+  const input=page.locator('#message');
+  expect(await transferFiles(input,[{name:'renamed.MOV',type:'video/quicktime',text:'MIME mismatch'}],'drop')).toBe(true);
+  expect(await pasteFiles(input,[
+    {name:'damaged.webm',type:'video/webm',text:'original WebM bytes'},
+    {name:'bad-request.mp4',type:'video/mp4',text:'invalid request bytes'},
+  ])).toBe(true);
+  await expect(row('renamed.MOV').getByRole('alert')).toContainText(chinese?'不一致':'do not match');
+  await expect(row('damaged.webm').getByRole('alert')).toContainText(chinese?'重新导出':'Export the video again');
+  await expect(row('bad-request.mp4').getByRole('alert')).toContainText(chinese?'请求参数不合法':'request parameters are invalid');
+  await expect(row('bad-request.mp4').getByRole('alert')).not.toContainText('WebM');
+  await expect(row('recording.MP4')).toContainText(chinese?'就绪':'Ready');
+  await expect(page.locator('.attachments video')).toHaveCount(0);
+  const retryRejected=rejected.getByRole('button',{name:retry});
+  const removeRejected=rejected.getByRole('button',{name:remove});
+  await retryRejected.focus();
+  await page.keyboard.press('Tab');
+  await expect(removeRejected).toBeFocused();
+  const retryBox=(await retryRejected.boundingBox())!;
+  const removeBox=(await removeRejected.boundingBox())!;
+  const listBox=(await page.locator('.attachments ul').boundingBox())!;
+  expect(removeBox.x-retryBox.x-retryBox.width).toBeGreaterThanOrEqual(4);
+  expect(Math.abs(removeBox.y+removeBox.height/2-retryBox.y-retryBox.height/2)).toBeLessThanOrEqual(1);
+  const outlineSpace=await removeRejected.evaluate(button=>{
+    const {outlineWidth,outlineOffset}=getComputedStyle(button);
+    return Number.parseFloat(outlineWidth)+Number.parseFloat(outlineOffset);
+  });
+  expect(outlineSpace).toBeGreaterThan(0);
+  expect(listBox.x+listBox.width-removeBox.x-removeBox.width).toBeGreaterThanOrEqual(outlineSpace);
+  expect(removeBox.y-listBox.y).toBeGreaterThanOrEqual(outlineSpace);
+  expect(listBox.y+listBox.height-removeBox.y-removeBox.height).toBeGreaterThanOrEqual(outlineSpace);
+  await page.screenshot({path:info.outputPath('video-attachment-mixed.png')});
+  await page.keyboard.press('Enter');
+  for(const file of ['renamed.MOV','bad-request.mp4'])await row(file).getByRole('button',{name:remove}).click();
+
+  await page.evaluate(()=>{delete (window as any).pasteHarness.rejections['damaged.webm'];});
+  await row('damaged.webm').getByRole('button',{name:retry}).click();
+  await expect(row('damaged.webm')).toContainText(chinese?'就绪':'Ready');
+  const uploaded=await uploads(page);
+  const webm={name:'damaged.webm',type:'video/webm',text:'original WebM bytes',size:Buffer.byteLength('original WebM bytes')};
+  expect(uploaded.filter(file=>file.name==='damaged.webm')).toEqual([
+    {...webm,sameFile:false},
+    {...webm,sameFile:true},
+  ]);
+  const expectedIds=await page.evaluate(()=>{
+    const files:File[]=(window as any).pasteHarness.files;
+    return [`pasted-${files.findIndex(file=>file.name==='recording.MP4')}`,`pasted-${files.findLastIndex(file=>file.name==='damaged.webm')}`];
+  });
+  await expect(input).toHaveValue('');
+  await expect(send).toBeEnabled();
+  await page.screenshot({path:info.outputPath('video-attachment-ready.png')});
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
+  await send.click();
+  await expect.poll(()=>page.evaluate(()=>(window as any).testState.messages?.[0])).toMatchObject({text:'',attachmentIds:expectedIds});
+  expect(errors).toEqual([]);
+});
+
+test('video uploads distinguish server size, quota, and expired login errors',async({page})=>{
+  await openApp(page,1440,'en');
+  await expanded(page);
+  await page.evaluate(()=>{
+    (window as any).pasteHarness.rejections={
+      'too-large.mp4':{status:413},
+      'quota.webm':{status:507},
+      'too-many.mp4':{status:400,code:'UPLOAD_TOO_MANY_FILES'},
+      'auth.mov':{status:401,code:'AUTH_REQUIRED'},
+    };
+  });
+  const input=page.locator('#message');
+  await pasteFiles(input,[
+    {name:'too-large.mp4',type:'video/mp4',text:'size error'},
+    {name:'quota.webm',type:'video/webm',text:'quota error'},
+    {name:'too-many.mp4',type:'video/mp4',text:'count error'},
+  ]);
+  const rows=page.locator('.attachments li');
+  await expect(rows.filter({hasText:'too-large.mp4'}).getByRole('alert')).toContainText('15 MiB');
+  await expect(rows.filter({hasText:'quota.webm'}).getByRole('alert')).toContainText('1 GiB');
+  await expect(rows.filter({hasText:'too-many.mp4'}).getByRole('alert')).toContainText('at most 5 attachments');
+  await pasteFiles(input,[{name:'auth.mov',type:'video/quicktime',text:'auth error'}]);
+  await expect(page.locator('.login').getByRole('status')).toContainText('Please sign in again');
 });
 
 // Browser plugin not available: use the project's Playwright/Edge fixture, without touching the OS clipboard.

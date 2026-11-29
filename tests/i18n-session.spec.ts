@@ -6,6 +6,7 @@ for(const width of [1440,390])test(`switching a live conversation preserves draf
  const turn={id:'recent',status:'completed',startedAt:1760000000,items:[{id:'command',type:'commandExecution',command:'echo 原始输出',aggregatedOutput:'stdout 保持原文',status:'completed',exitCode:0},{id:'answer',type:'agentMessage',phase:'final_answer',text:raw}]};
  await page.route('**/api/**',async route=>{const req=route.request(),url=new URL(req.url()),path=url.pathname;calls.push(req.method()+' '+path);let data:any={};
   if(path==='/api/models')data={data:[]};else if(path==='/api/permission-modes')data={modes:[]};
+  else if(path==='/api/last-task-settings')data={revision:0,lastUsed:null};
   else if(path==='/api/account/usage')data={accountId:null};
   else if(path.endsWith('/status'))data={resync:false};
   else if(path.endsWith('/messages')){await route.abort('failed');return;}
@@ -31,6 +32,7 @@ test('stored attachment and model-load errors translate on switch while native n
  await page.addInitScript(()=>{window.EventSource=class extends EventTarget{constructor(){super();queueMicrotask(()=>this.dispatchEvent(new Event('ready')));}close(){}} as any;});
  await page.route('**/api/**',async route=>{const path=new URL(route.request().url()).pathname;calls.push(path);let data:any={},status=200;
   if(path==='/api/models'){status=503;data={error:'原生模型错误 native error',code:'RUNTIME_ERROR'};}
+  else if(path==='/api/last-task-settings')data={revision:0,lastUsed:null};
   else if(path==='/api/permission-modes')data={current:'ask',modes:[{id:'ask',available:true,reason:'原生权限说明'}]};
   else if(path==='/api/sessions/i18n-test')data={thread:{id:'i18n-test',name:'原生标题',turns:[]},phase:'IDLE',pending:[]};
   await route.fulfill({status,json:data});

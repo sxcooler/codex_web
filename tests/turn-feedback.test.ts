@@ -22,6 +22,18 @@ test('only a failed native turn is a confirmed failure, and stopped stays neutra
  assert.equal(feedback.turnOutcome({status:'interrupted'},'en')?.kind,'interrupted');
  assert.match(feedback.turnOutcome({status:'failed'},'en')!.detail,/specific reason/);
 });
+test('a provider rejection after turn admission names the failed setting and keeps the original error',()=>{
+ const details={type:'invalid_request_error',param:'reasoning.effort',code:'unsupported_value',message:'Fixture effort was rejected'};
+ const turn={id:'current',status:'failed',error:{message:JSON.stringify({error:details}),codexErrorInfo:'other'},items:[{type:'userMessage'}]};
+ assert.match(feedback.turnOutcome(turn,'zh-CN')?.reason??'',/不支持此推理强度/);
+ assert.match(feedback.turnOutcome(turn,'en')?.reason??'',/does not support this reasoning effort/);
+ assert.match(feedback.turnErrorText(turn),/Fixture effort was rejected/);
+ const missing={...turn,error:{message:'The requested fixture model does not exist',codexErrorInfo:'modelNotFound'}};
+ assert.match(feedback.turnOutcome(missing,'zh-CN')?.reason??'',/所选模型不可用/);
+ assert.match(feedback.turnOutcome(missing,'en')?.reason??'',/selected model is unavailable/);
+ assert.equal(feedback.turnOutcome({...turn,error:{message:JSON.stringify({error:{...details,param:'different'}})}},'en')?.reason,undefined);
+ assert.equal(feedback.turnOutcome({...turn,error:{message:'{incomplete provider error'}},'en')?.reason,undefined);
+});
 test('copy contains only the native error and turn timing, never the conversation or path',()=>{
  assert.equal(typeof feedback.turnErrorText,'function');
  const copied=feedback.turnErrorText({id:'t',status:'failed',startedAt:100,completedAt:110,error:{message:'native <b>failure</b>',codexErrorInfo:'other'},cwd:'private-path',items:[{text:'private-message'}]});

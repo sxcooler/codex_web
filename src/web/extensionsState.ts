@@ -1,3 +1,4 @@
+import {mergeExtensionItems,mergeExtensionSources} from '../codex/extension-cache.ts';
 import type {ExtensionsSnapshot,ExtensionSectionSnapshot,ExtensionItem,ExtensionMarketplace,ExtensionKind} from '../codex/extensions.ts';
 const internalSources=new Set(['openai-bundled','openai-primary-runtime']);
 export function appIconFallback(entry:ExtensionItem,items:ExtensionItem[]):string|null{
@@ -34,13 +35,11 @@ export function mergeExtensionSection(current:ExtensionsSnapshot|null,incoming:E
  const section=incoming.section,owned=(entry:ExtensionItem)=>section==='installed'?['plugin','skill'].includes(entry.kind):section==='apps'?entry.kind==='app':section==='mcp'?entry.kind==='mcp':false;
  const available=incoming.items.filter(entry=>owned(entry)||section==='installed'&&entry.kind==='mcp');
  const usable=(id:string)=>!incoming.sources.some(s=>s.id===id&&['error','unsupported','notLoaded'].includes(s.status));
- const replace=(entry:ExtensionItem)=>owned(entry)&&usable(entry.kind==='plugin'?'plugins':entry.kind==='skill'?'skills':entry.kind==='app'?'apps':'mcp');
- const previous=old?.items??[],items=previous.filter(entry=>!replace(entry));
- for(const entry of available){const index=items.findIndex(item=>item.key===entry.key),earlier=previous.find(item=>item.key===entry.key),next={...earlier,...entry,...(entry.config===undefined&&earlier?.config?{config:earlier.config}:{})};if(index>=0)items[index]=next;else items.push(next);}
+ const items=mergeExtensionItems(old?.items??[],available,incoming.sources,owned);
  if(!incoming.cache.stale&&incoming.sources.some(source=>source.id==='mcp-definitions'&&source.status==='ok')){
   const configured=new Set(incoming.items.filter(entry=>entry.kind==='mcp'&&entry.configured===true).map(entry=>entry.key));
   for(let index=0;index<items.length;index++)if(items[index].kind==='mcp')items[index]={...items[index],configured:configured.has(items[index].key)};
  }
- const sources=new Map((old?.sources??[]).map(s=>[s.id,s]));for(const source of incoming.sources)if(source.status!=='notLoaded'||!sources.has(source.id))sources.set(source.id,source);
+ const sources=new Map((old?.sources??[]).map(s=>[s.id,s]));for(const source of mergeExtensionSources(old?.sources??[],incoming.sources))if(source.status!=='notLoaded'||!sources.has(source.id))sources.set(source.id,source);
  return {...incoming,items,available:old?.available??[],marketplaces:section==='marketplaces'&&(usable('marketplaces')||!old)?incoming.marketplaces:old?.marketplaces??[],sources:[...sources.values()]};
 }

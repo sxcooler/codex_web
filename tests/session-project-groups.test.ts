@@ -35,12 +35,45 @@ test('explicit native project, Git metadata or Web project evidence veto Desktop
   for(const extra of [{projectId:'native-project'},{gitInfo:{branch:'main'}},{metadata:{project_path:cwd}}])assert.notEqual(groups([{cwd,...desktop,...extra}])[0].key,'');
 });
 
+test('Web sessions started without a project share one group across instances and working directories',()=>{
+  const web = {originator:'codex_remote_web', projectId:null, gitInfo:{branch:'main'}};
+  const project = {name:'App',path:'C:/work/App'};
+  const rows = [
+    {...web,id:'video',cwd:'C:/work/App/.local/qa/native-123456',metadata:{project_path:null}},
+    {...web,id:'renamed',cwd:'D:/scratch/any-name'},
+    {...web,id:'posix',cwd:'/tmp/别的工作目录',gitInfo:null},
+  ];
+  const before = structuredClone(rows);
+  const result = groups(rows,[project]);
+  assert.deepEqual(result.map(group=>[group.key,group.name,group.path,group.items.map(item=>item.id)]),[
+    ['','无项目','',['video','renamed','posix']],
+  ]);
+  assert.deepEqual(rows,before);
+});
+
+test('known Web affiliations and legacy external cwd groups retain their identity',()=>{
+  const web = {originator:'codex_remote_web', projectId:null};
+  const project = {name:'Existing',path:'C:/work/Existing'};
+  const external = 'D:/external/Real';
+  const rows = [
+    {...web,id:'scanned',cwd:'c:/WORK/existing'},
+    {...web,id:'web-history',cwd:external,metadata:{project_path:'E:/saved/Previous'}},
+    {...web,id:'native',projectId:'native-id',cwd:external},
+    {originator:'codex_remote_web',id:'old-header',cwd:external},
+    {originator:'codex_cli_rs',projectId:null,id:'cli',cwd:external},
+  ];
+  const result = groups(rows,[project]);
+  assert.deepEqual(result.map(group=>[group.name,group.items.map(item=>item.id)]),[
+    ['Existing',['scanned']],['Previous',['web-history']],['Real',['native','old-header','cli']],
+  ]);
+});
+
 test('one project grouping keeps Web directory affiliation while native membership is missing',()=>{
  const projects=[{name:'sample-project',path:'C:/work/sample-project'},{name:'codex_web',path:'C:/work/codex_web'}];
- const rows=[{id:'poemap',projectId:null,cwd:'\\\\?\\C:\\work\\sample-project',metadata:{project_path:'C:/work/sample-project'}},{id:'ponytail',projectId:null,cwd:'C:/work/sample-project'},{id:'502',projectId:'web',cwd:desktopRoot+'/2026-10-11/502',metadata:{project_path:'C:/work/codex_web'}},{id:'none',projectId:null,cwd:workRoot}];
+ const rows=[{id:'session-a',projectId:null,cwd:'\\\\?\\C:\\work\\sample-project',metadata:{project_path:'C:/work/sample-project'}},{id:'session-b',projectId:null,cwd:'C:/work/sample-project'},{id:'502',projectId:'web',cwd:desktopRoot+'/2026-10-11/502',metadata:{project_path:'C:/work/codex_web'}},{id:'none',projectId:null,cwd:workRoot}];
  const before=structuredClone(rows);
  const result=sessionGroups(rows,projects,workRoot,desktopRoot);
- assert.deepEqual(result.map(g=>[g.key,g.name,g.items.map(x=>x.id)]),[['c:/work/sample-project','sample-project',['poemap','ponytail']],['c:/work/codex_web','codex_web',['502']],['','无项目',['none']]]);
+ assert.deepEqual(result.map(g=>[g.key,g.name,g.items.map(x=>x.id)]),[['c:/work/sample-project','sample-project',['session-a','session-b']],['c:/work/codex_web','codex_web',['502']],['','无项目',['none']]]);
  assert.deepEqual(rows,before,'Grouping never mutates native cwd or membership');
 });
 

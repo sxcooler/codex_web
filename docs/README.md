@@ -79,3 +79,4 @@
 | `docs/compatibility/2026-09-09-mvp.md` | [verification/2026-09-09-mvp.md](verification/2026-09-09-mvp.md)：完整 MVP 阶段 |
 
 - [0.1.10 发布验收](verification/2026-11-02-release-0110.md)
+- [0.1.11 发布记录与升级说明](superpowers/reports/2026-11-29-release-0111.md)

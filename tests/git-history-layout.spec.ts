@@ -12,7 +12,7 @@ for(const [width,height] of [[360,800],[390,844],[1280,900],[1440,900]])for(cons
    :path.endsWith('/git/commit/diff')?{hunks:[{oldStart:1,newStart:1,oldLines:0,newLines:80,lines:Array.from({length:80},(_,i)=>({kind:'add',newLine:i+1,text:'changed demo line '+i}))}]}
    :{files:[]};await route.fulfill({json:data});
  });
- await page.goto('/tests/git-fetch-notice.html');await expect(page).toHaveTitle('Git 刷新提示回归');await page.locator('.tabs > button').nth(2).click();
+ await page.goto('/tests/git-fetch-notice.html');await expect(page).toHaveTitle('Git 刷新提示回归');await page.getByRole('button',{name:locale==='en'?'Git history':'Git 日志',exact:true}).click();
  await expect(page.locator('.git-commit')).toHaveCount(24);const history=page.locator('.git-history'),list=page.locator('.git-graph-list');
  const available=await history.evaluate(node=>node.clientHeight),initialHeight=await list.evaluate(node=>node.clientHeight);
  expect(initialHeight).toBeGreaterThan(available*.55);
@@ -20,15 +20,15 @@ for(const [width,height] of [[360,800],[390,844],[1280,900],[1440,900]])for(cons
  expect(labels[1].left).toBeGreaterThanOrEqual(labels[0].right);expect(Math.abs(labels[0].top-labels[1].top)).toBeLessThan(1);
  const selects=page.locator('.git-history-controls select');await selects.first().focus();await page.keyboard.press('Tab');await expect(selects.nth(1)).toBeFocused();
  await page.screenshot({path:info.outputPath('history-unselected.png')});
- await page.locator('.git-commit').first().click();await expect(page.locator('.commit-files-section .file-list button')).toHaveCount(12);
+ await page.locator('.git-commit').first().click();await expect(page.locator('.commit-files-section .git-file-diff')).toHaveCount(12);
  await page.screenshot({path:info.outputPath('history-areas.png')});
- await page.locator('.commit-files-section .file-list button').first().click();await expect(page.locator('.diff-line').first()).toContainText('changed demo line 0');
+ await page.locator('.commit-files-section .git-file-diff').first().click();await expect(page.locator('.diff-line').first()).toContainText('changed demo line 0');
  expect(await list.evaluate(node=>node.clientHeight)).toBeGreaterThanOrEqual(48);
  expect(await page.locator('.commit-files-section').evaluate(node=>node.clientHeight)).toBeGreaterThan(available*.18);
  const preview=page.locator('.preview-shell:modal');await expect(preview).toBeVisible();expect(await preview.evaluate(node=>node.clientHeight)).toBeGreaterThan(available*.8);
  await page.screenshot({path:info.outputPath('history-selected.png')});
  await page.locator('.preview-content').evaluate(node=>{(window as any).previewNode=node;node.scrollTop=100;});const readsBefore=reads.length;await page.keyboard.press('Escape');await expect(preview).toHaveCount(0);await list.evaluate(node=>node.scrollTop=100);
  const files=page.locator('.commit-files-section'),fileHeight=await files.evaluate(node=>node.clientHeight),toggle=history.locator(':scope > .panel-list-section > .panel-section-toggle');await toggle.click();expect(await files.evaluate(node=>node.clientHeight)).toBeGreaterThan(fileHeight);await toggle.click();
- await expect(list).toHaveJSProperty('scrollTop',100);await files.locator('.file-list button').first().click();await expect(preview).toBeVisible();await expect(page.locator('.preview-content')).toHaveJSProperty('scrollTop',100);expect(await page.locator('.preview-content').evaluate(node=>node===(window as any).previewNode)).toBe(true);
+ await expect(list).toHaveJSProperty('scrollTop',100);await files.locator('.git-file-diff').first().click();await expect(preview).toBeVisible();await expect(page.locator('.preview-content')).toHaveJSProperty('scrollTop',100);expect(await page.locator('.preview-content').evaluate(node=>node===(window as any).previewNode)).toBe(true);
  expect(reads.length).toBe(readsBefore);expect(writes).toEqual([]);expect(errors).toEqual([]);await expect(page.locator('vite-error-overlay')).toHaveCount(0);expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
 });

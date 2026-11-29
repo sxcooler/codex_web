@@ -2,9 +2,11 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
 import {pathKey} from '../projects.ts';
+import type {LastTaskSettings} from '../codex/last-task-settings.ts';
 
 export type SessionMetadata={thread_id:string;project_path:string|null;web_title:string|null;last_opened_at:number;created_at:number;favorite:boolean;hidden:boolean;updated_at:number|null};
 export type ProjectSync={native_project_id:string|null;idempotency_key:string;suppressed:boolean};
+type StoredTaskSettings={revision:number;model:string;effort:string|null};
 
 export class MetadataStore {
   readonly db:DatabaseSync;
@@ -21,7 +23,23 @@ export class MetadataStore {
       } else if(!exists) this.db.exec(`CREATE TABLE session_meta(thread_id TEXT PRIMARY KEY,project_path TEXT,web_title TEXT,last_opened_at INTEGER NOT NULL,created_at INTEGER NOT NULL,favorite INTEGER NOT NULL DEFAULT 0,hidden INTEGER NOT NULL DEFAULT 0,updated_at INTEGER); PRAGMA user_version=1`);
       this.db.exec('CREATE TABLE IF NOT EXISTS known_forks(seq INTEGER PRIMARY KEY AUTOINCREMENT,thread_id TEXT NOT NULL UNIQUE,header TEXT NOT NULL,confirmed_at INTEGER NOT NULL)');
       this.db.exec('CREATE TABLE IF NOT EXISTS project_sync(native_home TEXT NOT NULL,workspace_id TEXT NOT NULL,native_project_id TEXT,idempotency_key TEXT NOT NULL,suppressed INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(native_home,workspace_id))');
+      this.db.exec(`CREATE TABLE IF NOT EXISTS last_task_settings(
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+        revision INTEGER NOT NULL CHECK(revision BETWEEN 1 AND 9007199254740991),
+        model TEXT NOT NULL CHECK(length(model)>0),
+        effort TEXT CHECK(length(effort)>0)
+      ) STRICT`);
     } catch(error) { this.db.close(); throw error; }
+  }
+  lastTaskSettings():LastTaskSettings {
+    const row=this.db.prepare('SELECT revision,model,effort FROM last_task_settings WHERE singleton=1').get() as StoredTaskSettings|undefined;
+    return row?{revision:row.revision,lastUsed:{model:row.model,effort:row.effort}}:{revision:0,lastUsed:null};
+  }
+  saveLastTaskSettings(lastUsed:NonNullable<LastTaskSettings['lastUsed']>):LastTaskSettings {
+    const row=this.db.prepare(`INSERT INTO last_task_settings(singleton,revision,model,effort) VALUES(1,1,?,?)
+      ON CONFLICT(singleton) DO UPDATE SET revision=revision+1,model=excluded.model,effort=excluded.effort
+      RETURNING revision`).get(lastUsed.model,lastUsed.effort) as {revision:number};
+    return {revision:row.revision,lastUsed};
   }
   get(id:string):SessionMetadata|null { const row=this.db.prepare('SELECT * FROM session_meta WHERE thread_id=?').get(id) as any; return row?{...row,favorite:!!row.favorite,hidden:!!row.hidden}:null; }
   projectSync(home:string,workspaceId:string):ProjectSync{

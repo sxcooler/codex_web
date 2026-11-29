@@ -7,7 +7,7 @@ param(
     [switch]$Diagnostics,
     [switch]$JsonOutput,
     [string]$ForceScopeFile,
-    [ValidateRange(5, 3600)][int]$DelaySeconds = 90,
+    [ValidateRange(5, 3600)][int]$DelaySeconds = 5,
     [switch]$Worker,
     [string]$RequestFile
 )
@@ -15,7 +15,7 @@ param(
 Set-Location -LiteralPath $projectRoot
 
 function Get-ManagedServer {
-    $json = & $nodePath --input-type=module -e "import {managedServer} from './scripts/server-control.ts'; console.log(JSON.stringify(await managedServer()));"
+    $json = & $nodePath --input-type=module -e "import {managedServer} from './scripts/server-control.ts'; import {instanceFingerprint} from './scripts/managed-instance.ts'; const server = await managedServer(); console.log(JSON.stringify(server ? {pid:server.pid, origin:server.origin, diagnosticsEnabled:server.diagnosticsEnabled === true, instanceFingerprint:instanceFingerprint(server)} : null));"
     if ($LASTEXITCODE -ne 0) { throw 'Cannot verify the managed server.' }
     $server = $json | ConvertFrom-Json
     if (-not $server) { throw 'No managed server. In desktop PowerShell, stop the manually launched server and run scripts/windows/start-server.ps1 -Background.' }
@@ -38,13 +38,20 @@ if ($Worker) {
         $server = Get-ManagedServer
         $owners = @(Get-NetTCPConnection -State Listen -LocalPort $request.port -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique)
         if ($server.pid -ne $request.oldPid -or $owners.Count -ne 1 -or $owners[0] -ne $server.pid) { throw 'Server or listener identity changed; nothing was stopped.' }
+        if ($request.PSObject.Properties['instanceFingerprint'] -and $request.instanceFingerprint -cne $server.instanceFingerprint) { throw 'Managed server identity changed since preflight; nothing was stopped.' }
         $status = 'ready'
         $message = "Desktop Session $($request.sessionId) and current server verified."
         $newProcessId = 0
         if (-not $CheckOnly) {
             $stopArgs = @(if ($request.forceScope) { @('--stop-for-restart', $RequestFile) } elseif ($request.requireIdle) { @('--stop-if-idle') } else { @('--stop') })
-            & $nodePath (Join-Path $projectRoot 'scripts/server-control.ts') @stopArgs 2>&1 | Out-File -LiteralPath $log -Append -Encoding UTF8
-            if ($LASTEXITCODE -ne 0) { throw 'Managed stop failed; no process was forcibly killed.' }
+            try {
+                $env:CODEX_WEB_EXPECTED_INSTANCE = $server.instanceFingerprint
+                & $nodePath (Join-Path $projectRoot 'scripts/server-control.ts') @stopArgs 2>&1 | Out-File -LiteralPath $log -Append -Encoding UTF8
+                $stopExit = $LASTEXITCODE
+            } finally {
+                Remove-Item Env:CODEX_WEB_EXPECTED_INSTANCE -ErrorAction SilentlyContinue
+            }
+            if ($stopExit -ne 0) { throw 'Managed stop failed; no process was forcibly killed.' }
             for ($attempt = 0; $attempt -lt 100; $attempt++) {
                 if (-not (Get-NetTCPConnection -State Listen -LocalPort $request.port -ErrorAction SilentlyContinue)) { break }
                 Start-Sleep -Milliseconds 200
@@ -87,7 +94,7 @@ $RequestFile = Join-Path $projectRoot ".local/web/$taskName.json"
 $environment = @{}
 foreach ($key in @('PORT', 'WEB_ORIGIN', 'WORK_ROOT', 'CODEX_BIN')) { $environment[$key] = [Environment]::GetEnvironmentVariable($key, 'Process') }
 $forceScope = if ($ForceScopeFile) { Get-Content -LiteralPath $ForceScopeFile -Raw | ConvertFrom-Json } else { $null }
-@{oldPid=$old.ProcessId;oldStarted=$old.CreationDate.ToUniversalTime().ToString('o');sessionId=$desktops[0];port=$port;taskName=$taskName;environment=$environment;requireIdle=[bool]$RequireIdle;diagnosticsEnabled=[bool]$Diagnostics;forceScope=$forceScope} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $RequestFile -Encoding UTF8
+@{oldPid=$old.ProcessId;oldStarted=$old.CreationDate.ToUniversalTime().ToString('o');instanceFingerprint=$server.instanceFingerprint;sessionId=$desktops[0];port=$port;taskName=$taskName;environment=$environment;requireIdle=[bool]$RequireIdle;diagnosticsEnabled=[bool]$Diagnostics;forceScope=$forceScope} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $RequestFile -Encoding UTF8
 $shell = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
 $arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" -Worker -RequestFile `"$RequestFile`""
 $level = if ((New-Object Security.Principal.WindowsPrincipal($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { 'Highest' } else { 'Limited' }

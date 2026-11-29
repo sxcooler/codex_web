@@ -4,12 +4,17 @@ import {MetadataStore} from '../src/server/metadata.ts';
 import {ProjectCatalog} from '../src/server/project-catalog.ts';
 import {Runtime} from '../src/codex/runtime.ts';
 
+function ownedServer(runtime:Runtime){
+ const exited=Promise.withResolvers<void>(),server={whenExited:()=>exited.promise,close:async()=>{exited.resolve();}};
+ (runtime as any).server=server;return server;
+}
+
 function fixture(){
  const root=process.platform==='win32'?'C:/work':'/work',metadata=new MetadataStore(':memory:');
  const workspaces=['one','two'].map(id=>({id,name:id,path:root+'/'+id}));
  let home='/native/one',native=workspaces.map(p=>({id:'native-'+p.id,name:p.name,roots:[{path:p.path}]}));
  const threads:any[]=[];const reads:any[]=[],writes:any[]=[],events:string[]=[];let active=0,max=0;
- const runtime:any={projectContext:async()=>({home,epoch:home}),assertProjectContext:(context:any)=>{if(context.home!==home)throw Object.assign(Error('changed'),{code:'RUNTIME_SYNC_RESTARTED'});},listProjects:async()=>structuredClone(native),createProject:async()=>{throw Error('unexpected registration');},
+ const runtime:any={isRunning:()=>true,background:async(work:any)=>work(),projectContext:async()=>({home,epoch:home}),assertProjectContext:(context:any)=>{if(context.home!==home)throw Object.assign(Error('changed'),{code:'RUNTIME_SYNC_RESTARTED'});},listProjects:async()=>structuredClone(native),createProject:async()=>{throw Error('unexpected registration');},
   list:async(cursor:any,archived:boolean,_sort:any,_search:any,projectId:any)=>{assert.equal(projectId,null);reads.push({cursor,archived});events.push('list');return {data:threads.filter(t=>!!t.archived===archived&&t.projectId===null),nextCursor:null};},
   setThreadProject:async(id:string,projectId:string,expected:any)=>{runtime.assertProjectContext(expected.context);const thread=threads.find(t=>t.id===id);assert.equal(thread.cwd,expected.cwd);assert.equal(thread.projectId,null);writes.push({id,projectId,expected});events.push('write');active++;max=Math.max(max,active);await Promise.resolve();active--;thread.projectId=projectId;return {threadId:id,nativeProjectId:projectId,cwd:thread.cwd};}
  };
@@ -68,9 +73,10 @@ test('repeated cursors never trigger partial writes or an infinite pagination lo
  try{await (f.catalog as any).maintain();assert.equal(reads,2);assert.equal(f.writes.length,0);assert.equal((f.catalog.snapshot() as any).sessionSync.failed,1);}finally{await f.close();}
 });
 
-test('service startup and a shared minute timer maintain affiliations without any browser client',async t=>{
+test('service startup waits for viewing demand before shared minute maintenance',async t=>{
  const f=fixture();t.mock.timers.enable({apis:['setInterval']});
- try{(f.catalog as any).start();await (f.catalog as any).maintain();const before=f.reads.length;(f.catalog as any).start();t.mock.timers.tick(60_000);await (f.catalog as any).maintain();assert.equal(f.reads.length,before+2);await f.catalog.close();t.mock.timers.tick(60_000);assert.equal(f.reads.length,before+2);}finally{await f.close();}
+ const flush=async()=>{for(let i=0;i<8;i++)await new Promise(resolve=>setImmediate(resolve));};
+ try{f.catalog.start();t.mock.timers.tick(60_000);await flush();assert.equal(f.reads.length,0);f.catalog.setViewers(1);f.catalog.start();t.mock.timers.tick(60_000);await flush();assert.equal(f.reads.length,2);f.catalog.setViewers(0);t.mock.timers.tick(60_000);await flush();assert.equal(f.reads.length,2);await f.catalog.close();}finally{await f.close();}
 });
 
 for(const change of ['project','cwd','epoch','ignored'])test('automatic runtime assignment rejects '+change+' drift without overwriting another identity',async t=>{
@@ -109,16 +115,23 @@ test('a source change while the fresh header is read prevents any native write',
 
 test('a native process failure during metadata-only maintenance can retry without opening or resuming the thread',async t=>{
  const runtime=new Runtime({executable:'unused',cwd:process.cwd()}),context={home:'/home',epoch:'one'},cwd=process.cwd();let writes=0,projectId:any=null;
+ const server=ownedServer(runtime);
  t.after(()=>runtime.close());t.mock.method(runtime,'assertProjectContext',()=>{});
  t.mock.method(runtime,'threadHeaderRead',async()=>({id:'one',cwd,projectId,status:{type:'notLoaded'}}));
- t.mock.method(runtime as any,'mutation',async()=>{if(++writes===1){(runtime as any).onFailure(undefined,Error('stopped'));throw Object.assign(Error('stopped'),{statusCode:503});}projectId='target';});
+ t.mock.method(runtime as any,'mutation',async()=>{if(++writes===1){(runtime as any).onFailure(server);throw Object.assign(Error('stopped'),{statusCode:503});}projectId='target';});
  await assert.rejects(runtime.setThreadProject('one','target',{cwd,context}));
  assert.equal((runtime as any).state('one').error,undefined);assert.notEqual((runtime as any).state('one').recoverOnIdle,true);
  await runtime.setThreadProject('one','target',{cwd,context});assert.equal(writes,2);assert.equal(projectId,'target');assert.equal((runtime as any).state('one').loaded,false);
 });
 
-for(const patch of [{loaded:true},{cwd:'/owned'},{error:'existing'},{contextUnknown:true},{activeTurnId:'turn'}, {openPromise:Promise.resolve()}, {nameWrite:Promise.resolve()}, {externalWriter:true}])test('process failure does not treat a real or unresolved state as metadata-only '+Object.keys(patch)[0],async t=>{
+for(const patch of [{error:'existing'},{contextUnknown:true},{activeTurnId:'turn'}, {openPromise:Promise.resolve()}, {nameWrite:Promise.resolve()}, {externalWriter:true}])test('process failure does not treat an unresolved state as metadata-only '+Object.keys(patch)[0],async t=>{
  const runtime=new Runtime({executable:'unused',cwd:process.cwd()});t.after(()=>runtime.close());
- const state=(runtime as any).state('one');Object.assign(state,{maintenanceOnly:true},patch);(runtime as any).onFailure(undefined,Error('stopped'));
+ const server=ownedServer(runtime),state=(runtime as any).state('one');Object.assign(state,{maintenanceOnly:true},patch);(runtime as any).onFailure(server);
  assert.ok(state.error);assert.equal(state.recoverOnIdle,true);
+});
+
+for(const patch of [{loaded:true},{cwd:'/owned'}])test('process failure preserves verified idle state without inventing an unknown operation '+Object.keys(patch)[0],async t=>{
+ const runtime=new Runtime({executable:'unused',cwd:process.cwd()});t.after(()=>runtime.close());
+ const server=ownedServer(runtime),state=(runtime as any).state('one');Object.assign(state,{maintenanceOnly:true},patch);(runtime as any).onFailure(server);
+ assert.equal(state.error,undefined);assert.notEqual(state.recoverOnIdle,true);
 });

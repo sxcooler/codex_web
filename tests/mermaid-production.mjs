@@ -7,6 +7,20 @@ import {chromium} from 'playwright';
 import {buildServer} from '../src/server/app.ts';
 import {initializeAuth} from '../src/server/auth.ts';
 
+async function checkDiagramLayout(diagram){
+ const stage=diagram.getByRole('application');
+ const frame=await stage.locator('..').boundingBox(),drawing=await stage.boundingBox();
+ const zoom=await diagram.getByRole('button',{name:'放大',exact:true}).boundingBox();
+ assert.ok(Math.abs(frame.width-drawing.width)<=2,`Drawing area ${drawing.width}px wide in a ${frame.width}px viewport`);
+ assert.ok(zoom.y>=drawing.y+drawing.height-1,'Zoom controls must sit below the drawing area');
+ const center=await stage.locator('[role="img"] > svg').evaluate(svg=>{
+  const {x,y,width,height}=svg.viewBox.baseVal;
+  const point=new DOMPoint(x+width/2,y+height/2).matrixTransform(svg.getScreenCTM());
+  return {x:point.x,y:point.y};
+ });
+ assert.ok(Math.abs(center.x-drawing.x-drawing.width/2)<=2&&Math.abs(center.y-drawing.y-drawing.height/2)<=2,'Diagram must be centered in its drawing area');
+}
+
 async function touchDrag(page,x,y,dx,dy){
  const cdp=await page.context().newCDPSession(page);
  try{
@@ -64,6 +78,7 @@ try{
    await diagram.scrollIntoViewIfNeeded();
    const svg=diagram.locator('[aria-label="Mermaid chart"] svg');await svg.waitFor({state:'visible',timeout:30000});
    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+   await checkDiagramLayout(diagram);
    const heights=await page.evaluate(()=>{window.diagramResizeObserver.disconnect();return window.diagramHeights;});
    assert.ok(Math.max(...heights)-Math.min(...heights)<=1,`Diagram loading shifted layout: ${heights.join(' -> ')}`);
    const styles=await svg.evaluate(element=>({
@@ -91,6 +106,7 @@ try{
    }
    await diagram.getByRole('button',{name:'全屏查看',exact:true}).click();
    await page.getByRole('dialog',{name:'全屏查看'}).locator('svg .node text').first().waitFor({state:'visible'});
+   await checkDiagramLayout(diagram);
    if(viewport.width<600){
     const stage=page.getByRole('dialog',{name:'全屏查看'}).getByRole('application');
     const original=await stage.evaluate(el=>el.style.transform),box=await stage.boundingBox();

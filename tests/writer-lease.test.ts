@@ -3,7 +3,12 @@ import test from 'node:test';
 import {mkdtemp,mkdir,writeFile,readFile,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
+import childProcess from 'node:child_process';
+import {once} from 'node:events';
+import {syncBuiltinESMExports} from 'node:module';
+import {fileURLToPath} from 'node:url';
 import {retainWriterLease} from '../src/codex/writer-lease.ts';
+import {Runtime} from '../src/codex/runtime.ts';
 test('writer check refuses unsupported path and identifier without starting a helper',async()=>{
  await assert.rejects(retainWriterLease('relative','bad'),/WRITER_CHECK_UNSUPPORTED/);
 });
@@ -16,4 +21,49 @@ test('Windows readonly helper preserves actual missing-file exception and refuse
  await writeFile(join(dir,id+'.lock'),'writer-sentinel');
  await assert.rejects(retainWriterLease(home,id),error=>(error as any).code==='WRITER_CHECK_NOT_HELD');
  assert.equal(await readFile(join(dir,'.coordination.lock'),'utf8'),'coordination-sentinel');assert.equal(await readFile(join(dir,id+'.lock'),'utf8'),'writer-sentinel');
+});
+
+async function heldWriter(t:any){
+ const home=await mkdtemp(join(tmpdir(),'writer-close-recovery-')),id='00000000-0000-4000-8000-000000000001',directory=join(home,'thread-writer-locks');
+ await mkdir(directory);await writeFile(join(directory,'.coordination.lock'),'coordination');const path=join(directory,id+'.lock');await writeFile(path,'writer');
+ const script=`$ErrorActionPreference='Stop';$file=[IO.File]::Open('${path.replaceAll("'","''")}',[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete));try{$file.Lock(0,1);[Console]::WriteLine('ready');[Console]::ReadLine()|Out-Null}finally{$file.Dispose()}`;
+ const writer=childProcess.spawn('powershell.exe',['-NoProfile','-EncodedCommand',Buffer.from(script,'utf16le').toString('base64')],{windowsHide:true,stdio:['pipe','pipe','pipe']});
+ const writerEnded=once(writer,'close'),beforeCleanup:Array<()=>Promise<void>>=[];let timer:ReturnType<typeof setTimeout>|undefined;
+ t.after(async()=>{for(const close of beforeCleanup)await close();writer.stdin.end();await writerEnded;await rm(home,{recursive:true,force:true});});
+ try{await Promise.race([once(writer.stdout,'data').then(([data])=>assert.match(String(data),/ready/)),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('isolated writer did not become ready')),5000);})]);}finally{clearTimeout(timer);}
+ let helper:any;const spawn=childProcess.spawn;
+ const mocked=t.mock.method(childProcess,'spawn',(...args:any[])=>{helper=(spawn as any)(...args);return helper;});syncBuiltinESMExports();
+ let lease:Awaited<ReturnType<typeof retainWriterLease>>;
+ try{lease=await retainWriterLease(home,id);}finally{mocked.mock.restore();syncBuiltinESMExports();}
+ t.after(()=>lease.close().catch(()=>{}));
+ return {home,id,lease,helper,writer,beforeCleanup};
+}
+
+test('a real helper close failure is retryable only after that helper confirms exit and never proves an external writer free',{skip:process.platform!=='win32',timeout:15_000},async t=>{
+ const {home,id,lease,helper,writer}=await heldWriter(t);assert.equal(await lease.released(),false);
+ t.mock.method(helper.stdin,'end',()=>helper.stdin);const exited=once(helper,'close');
+ await assert.rejects(lease.close(),/did not close within 1000ms/);await exited;
+ await lease.close();await assert.rejects(lease.released());assert.equal(writer.exitCode,null,'closing a readonly helper cannot stop the independent writer');
+ const current=await retainWriterLease(home,id);try{assert.equal(await current.released(),false);}finally{await current.close();}
+});
+
+test('the first close still reports a real helper failure that arrived before closing started',{skip:process.platform!=='win32',timeout:15_000},async t=>{
+ const {lease,helper,writer}=await heldWriter(t),exited=once(helper,'close');
+ helper.kill();await exited;
+ await assert.rejects(lease.close(),/Writer check exited/);
+ await lease.close();await assert.rejects(lease.released());assert.equal(writer.exitCode,null);
+});
+
+test('runtime cleanup retries a real failed writer helper close after both owned processes confirm exit',{skip:process.platform!=='win32',timeout:15_000},async t=>{
+ const {home,id,lease,helper,writer,beforeCleanup}=await heldWriter(t),oldHome=process.env.CODEX_HOME;process.env.CODEX_HOME=home;
+ const events:any[]=[],runtime=new Runtime({executable:process.execPath,args:[fileURLToPath(new URL('./fixtures/runtime-server.mjs',import.meta.url))],cwd:home,idleMs:60_000,diagnostic:event=>events.push(event)}),internal=runtime as any;
+ t.after(async()=>{await runtime.close().catch(()=>{});if(oldHome===undefined)delete process.env.CODEX_HOME;else process.env.CODEX_HOME=oldHome;});
+ beforeCleanup.push(()=>runtime.close().catch(()=>{}));
+ const created=await runtime.create({cwd:home,clientRequestId:'owned-cleanup'}),server=internal.server,state=internal.state(created.threadId);state.writerLease=lease;state.writerLeaseServer=server;
+ t.mock.method(helper.stdin,'end',()=>helper.stdin);t.mock.method(console,'error',()=>{});
+ assert.equal((await runtime.reclaim()).outcome,'unverified');assert.strictEqual(state.writerLease,lease);await server.whenExited();
+ const report=await runtime.inspectRestart();assert.equal(report.issues[0].code,'RUNTIME_CLEANUP_PENDING');assert.match(report.issues[0].message,/did not close within 1000ms/);
+ assert.equal(events.filter(event=>event.event==='native_start').length,1);
+ await Promise.all([runtime.list(),runtime.models()]);assert.equal(events.filter(event=>event.event==='native_start').length,2);assert.equal(state.writerLease,undefined);assert.notEqual(state.handoffReady,true);
+ assert.equal(writer.exitCode,null);const current=await retainWriterLease(home,id);try{assert.equal(await current.released(),false);}finally{await current.close();}
 });

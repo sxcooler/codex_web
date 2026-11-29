@@ -1,7 +1,7 @@
 import {createHash} from 'node:crypto';
-import {ExtensionCatalogCache,type ExtensionReadContext} from './extension-cache.ts';
+import {ExtensionCatalogCache,mergeExtensionItems,mergeExtensionSources,type ExtensionReadContext} from './extension-cache.ts';
 import {readExtensionSection,searchExtensions,classifyExtensionReadError} from './extension-catalog.ts';
-import {changeExtension,type ExtensionPeer,type ExtensionSection,type ExtensionSectionSnapshot,type ExtensionSearchPage,type ExtensionMutation,type ExtensionItem,type ExtensionsSnapshot} from './extensions.ts';
+import {changeExtension,completeExtensionSources,pluginInventorySources,type ExtensionPeer,type ExtensionSection,type ExtensionSectionSnapshot,type ExtensionSearchPage,type ExtensionMutation,type ExtensionItem,type ExtensionsSnapshot} from './extensions.ts';
 type Identity={base:string;context:ExtensionReadContext;peer:ExtensionPeer;state:{version?:string;sequence:number;generation:number}};
 type Target={base:string;contextKey:string;kind:ExtensionItem['kind'];id:string;expiresAt:number;query?:string;cursor?:string;key:string};
 type SearchHistory={base:string;updatedAt:number;pages:Map<string,{next:string|null;keys:string[]}>};
@@ -18,7 +18,7 @@ export class ExtensionService {
  private targets=new Map<string,Target>();
  private unsupportedApps=new Map<string,Set<string>>();
  private searchHistory=new Map<string,SearchHistory>();
- private pendingWrites=new Map<string,{required:ExtensionSection[];remaining:Set<ExtensionSection>}>();
+ private pendingWrites=new Map<string,{required:ExtensionSection[];remaining:Set<ExtensionSection>;pluginRemoval:boolean}>();
  private options:{peer:(cwd:string)=>Promise<ExtensionPeer>;epoch:()=>string;normalize:(path:string)=>string};
  constructor(options:{peer:(cwd:string)=>Promise<ExtensionPeer>;epoch:()=>string;normalize:(path:string)=>string}){this.options=options;}
  private key(context:ExtensionReadContext){return createHash('sha256').update(JSON.stringify(context)).digest('hex');}
@@ -58,7 +58,7 @@ export class ExtensionService {
  private register(id:Identity,items:ExtensionItem[],search?:{query:string;cursor?:string}){
   const contextKey=this.key(id.context),now=Date.now();
   for(const [key,target]of this.targets)if(target.expiresAt<=now)this.targets.delete(key);
-  for(const item of items){const key=JSON.stringify([contextKey,item.key]),previous=this.targets.get(key);this.targets.set(key,{base:id.base,contextKey,kind:item.kind,id:item.id,key:item.key,expiresAt:now+60_000,...(previous?.query?{query:previous.query,cursor:previous.cursor}:{}),...search});}
+  for(const item of items){if(item.stale)continue;const key=JSON.stringify([contextKey,item.key]),previous=this.targets.get(key);this.targets.set(key,{base:id.base,contextKey,kind:item.kind,id:item.id,key:item.key,expiresAt:now+60_000,...(previous?.query?{query:previous.query,cursor:previous.cursor}:{}),...search});}
   while(this.targets.size>5000)this.targets.delete(this.targets.keys().next().value!);
  }
  async read(cwd:string,options:{section?:ExtensionSection;refresh?:boolean;key?:string}={}):Promise<ExtensionSectionSnapshot>{
@@ -71,7 +71,10 @@ export class ExtensionService {
     const result=await this.cache.read(id.context,key,{ttlMs:ttl[section],maxAgeMs:900_000},async()=>{
      sequence=++this.sequence;
      try{return await readExtensionSection(id.peer,cwd,section,options);}catch(error){if((error as any)?.code==='EXTENSION_INVALID_INPUT')throw error;throw classifyExtensionReadError(error);}
-    },options.refresh);
+    },options.refresh,(previous,incoming)=>{
+     const same=previous?.userVersion===incoming.userVersion?previous:undefined,sources=mergeExtensionSources(same?.sources??[],incoming.sources);
+     return {data:{...incoming,sources,items:mergeExtensionItems(same?.items??[],incoming.items,sources,()=>true)},complete:!sources.some(source=>['partial','error','unsupported'].includes(source.status)&&source.id!=='skill-recommendations')};
+    });
     this.assertCurrent(id);
     if(id.context.configGeneration!==id.state.generation)throw unavailable();
     const generation=id.state.generation;
@@ -80,10 +83,13 @@ export class ExtensionService {
     if(generation!==id.state.generation)this.cache.seed(id.context,key,result);
     if(result.data.userVersion!==null&&id.state.version!==undefined&&result.data.userVersion!==id.state.version)throw unavailable();
     id.context={...id.context,configGeneration:id.state.generation};
-    const sources=result.error?[...result.data.sources.filter(source=>source.id!==section),{id:section,status:'error' as const,count:null,reason:'The native catalog could not be read. Refresh before changing it.',...result.error,failedAt:result.fetchedAt,lastSuccessAt:result.lastSuccessAt}]:result.data.sources;
+    const sources=result.error?[...result.data.sources.filter(source=>source.id!==section),{id:section,status:'error' as const,count:null,reason:'The native catalog could not be read. Refresh before changing it.',...result.error,failedAt:result.fetchedAt,...(result.lastSuccessAt===null?{}:{lastSuccessAt:result.lastSuccessAt})}]:result.data.sources;
     const pending=this.pendingWrites.get(id.base);
-    if(pending&&options.refresh&&!options.key&&!result.stale&&!result.error&&!sources.some(s=>s.id!=='skill-recommendations'&&['error','unsupported','partial'].includes(s.status))){pending.remaining.delete(section);if(!pending.remaining.size)this.pendingWrites.delete(id.base);}
-    const data={...result.data,section,contextKey:this.key(id.context),sources,cache:{fetchedAt:result.fetchedAt,lastSuccessAt:result.lastSuccessAt,stale:result.stale},writePendingSections:[...(this.pendingWrites.get(id.base)?.remaining??[])]};
+    if(pending?.remaining.has(section)&&options.refresh&&!options.key&&!result.error){
+     const complete=pending.pluginRemoval?result.data.userVersion!==null&&completeExtensionSources(sources,'configuration',...pluginInventorySources):!result.stale&&!sources.some(s=>s.id!=='skill-recommendations'&&['error','unsupported','partial'].includes(s.status));
+     if(complete){pending.remaining.delete(section);if(!pending.remaining.size)this.pendingWrites.delete(id.base);}
+    }
+    const data={...result.data,items:result.error?result.data.items.map(item=>({...item,stale:true,writable:false,policyWritable:false})):result.data.items,section,contextKey:this.key(id.context),sources,cache:{fetchedAt:result.fetchedAt,lastSuccessAt:result.lastSuccessAt,stale:result.stale},writePendingSections:[...(this.pendingWrites.get(id.base)?.remaining??[])]};
     this.register(id,data.items);return data;
    }catch(error){
     if((error as any)?.code==='EXTENSION_CONTEXT_CHANGED'){if(attempt===0){this.cache.invalidate(id.context,[section]);continue;}throw error;}
@@ -141,7 +147,8 @@ export class ExtensionService {
    if((error as any)?.code==='EXTENSION_WRITE_UNKNOWN'){
     this.assertCurrent(id);
     const sections:ExtensionSection[]=input.action.startsWith('skill.')?['installed']:input.action.startsWith('marketplace.')?['installed','apps','mcp','marketplaces']:input.action.startsWith('plugin.')||target?.kind==='plugin'?['installed','apps','mcp']:target?.kind==='app'?['installed','apps']:['installed','mcp'];
-    this.pendingWrites.set(id.base,{required:sections,remaining:new Set(sections)});this.cache.invalidate({...id.context,configGeneration:id.state.generation},sections);
+    const pluginRemoval=input.action==='plugin.remove',required:ExtensionSection[]=pluginRemoval?['installed']:sections;
+    this.pendingWrites.set(id.base,{required,remaining:new Set(required),pluginRemoval});this.cache.invalidate({...id.context,configGeneration:id.state.generation},sections);
    }
    throw error;
   }

@@ -7,55 +7,110 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import {Lifecycle,redactLifecycleText} from '../src/server/lifecycle.ts';
 import type {RestartScope} from '../src/codex/runtime.ts';
+import {claimUpdateLaunch, instanceFingerprint, managedProcessExited, readManagedInstance, sameManagedInstance, waitForManagedExit, type ManagedInstance} from './managed-instance.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const data = join(root, '.local', 'web');
 const record = join(data, 'server-control.json');
 const windows = process.platform === 'win32';
-type Instance = { token: string; port: number; pid: number; root: string; origin: string; diagnosticsEnabled?: boolean };
 
 // A private local control endpoint proves ownership without trusting a reusable PID.
-export async function managedServer(stop: boolean | 'idle' | 'prepare' | 'restart' = false,scope?:RestartScope): Promise<Instance | null> {
+export async function managedServer(stop: boolean | 'idle' | 'prepare' | 'restart' = false,scope?:RestartScope,expected?:ManagedInstance|string): Promise<ManagedInstance | null> {
   if(stop==='restart'&&!scope)throw Error('Force restart requires an authorized scope');
-  let state: Instance;
-  try { state = JSON.parse(await readFile(record, 'utf8')); } catch (error: any) { if (error.code === 'ENOENT') return null; throw error; }
-  if (state.root !== root || !/^[a-f0-9]{64}$/.test(state.token) || !Number.isInteger(state.port) || state.port < 1 || state.port > 65535) throw new Error('Invalid local server record; no process was stopped.');
-  return new Promise((resolve, reject) => {
+  const state = await readManagedInstance(root);
+  if (expected !== undefined && (!state || (typeof expected === 'string' ? state.token !== expected : !sameManagedInstance(expected,state)))) {
+    throw Error('Managed server identity changed before the control request.');
+  }
+  if (!state) return null;
+  const response = new Promise<ManagedInstance>((resolve, reject) => {
     const req = request({ hostname: '127.0.0.1', port: state.port, path: stop==='restart'?'/stop-restart':stop === 'idle' ? '/stop-idle' : stop === 'prepare' ? '/prepare-update' : stop ? '/stop' : '/status', method: stop ? 'POST' : 'GET', headers: { Authorization: `Bearer ${state.token}`, Connection: 'close',...(stop==='restart'?{'Content-Type':'application/json'}:{}) }, timeout: stop==='restart'?45_000:stop === 'idle' ? 30_000 : 1000 }, res => {
       if(stop==='idle'&&res.statusCode===404){res.resume();reject(Object.assign(new Error('Legacy control endpoint'),{code:'CONTROL_IDLE_UNSUPPORTED'}));return;}
       let text = '';
-      res.on('data', chunk => { text += chunk; if (text.length > 2048) res.destroy(); });
-      res.on('error', () => resolve(null));
+      res.on('data', chunk => { text += chunk; if (text.length > 2048) res.destroy(Error('Managed control response exceeded the size limit.')); });
+      res.on('error', reject);
       res.on('end', () => {
-        if((stop==='idle'||stop==='prepare')&&res.statusCode===409){
-          let result:any;try{result=JSON.parse(text);}catch{}
-          reject(Object.assign(Error(typeof result?.error==='string'?result.error:'Idle preparation refused; no process was stopped'),{code:result?.code}));return;
+        let result;
+        try { result=JSON.parse(text); } catch { /* An empty HTTP error response has no diagnostic fields. */ }
+        if (res.statusCode===409 && (stop==='idle'||stop==='prepare'||stop==='restart')) {
+          const fallback = stop==='restart' ? 'Restart scope changed' : 'Idle preparation refused';
+          reject(Object.assign(Error(typeof result?.error==='string' ? result.error : fallback),{code:result?.code}));
+          return;
         }
-        try { const result = JSON.parse(text);if(stop==='restart'&&res.statusCode===409){reject(Object.assign(Error(result.error??'Restart scope changed; no process was stopped'),{code:result.code}));return;} resolve(res.statusCode === 200 && result.token === state.token && result.root === root ? state : null); } catch { resolve(null); }
+        if (res.statusCode!==200 || !sameManagedInstance(state,result)) {
+          reject(Error('Cannot verify managed server identity (HTTP '+res.statusCode+').'));
+          return;
+        }
+        resolve(state);
       });
     });
-    req.on('error', () => resolve(null)); req.on('timeout', () => req.destroy()); req.end(stop==='restart'?JSON.stringify(scope):undefined);
+    req.on('error', reject); req.on('timeout', () => req.destroy(Error('Managed server control request timed out.'))); req.end(stop==='restart'?JSON.stringify(scope):undefined);
   });
+  try {
+    const verified = await response;
+    if (!stop && managedProcessExited(verified.pid)) throw Error('Control endpoint responded for a Web process that has already exited.');
+    return verified;
+  }
+  catch (error: any) {
+    if (!stop && expected === undefined && error.code === 'ECONNREFUSED' && managedProcessExited(state.pid)) {
+      const current = await readManagedInstance(root);
+      if (current && !sameManagedInstance(state,current)) throw Error('Managed server identity changed during the status check.');
+      return null;
+    }
+    throw error;
+  }
+}
+
+async function confirmedNativeExit(state:ManagedInstance,staleActivity=false):Promise<boolean>{
+  if(!state.diagnosticsEnabled)return false;
+  try{
+    let last:any,sample:any;
+    const previous=await readFile(join(data,'diagnostics.jsonl.1'),'utf8').catch((error:any)=>{if(error.code==='ENOENT')return '';throw error;});
+    for(const line of (previous+await readFile(join(data,'diagnostics.jsonl'),'utf8')).trim().split('\n')){
+      const event=JSON.parse(line);
+      if(event.pid===state.pid&&['native_start','native_exit'].includes(event.event))last=event;
+      if(event.pid===state.pid&&event.event==='sample')sample=event;
+    }
+    if(last?.event!=='native_exit'||last.expected!==true||!Number.isSafeInteger(last.nativePid)||last.nativePid<1)return false;
+    if(staleActivity){
+      const runtime=sample?.runtime,age=Date.now()-Date.parse(sample?.time),shutdown=Date.parse(runtime?.idle?.lastReclaim?.checkedAt),exited=Date.parse(last.time);
+      // Samples arrive every 10 seconds; require recent, complete evidence of this failed shutdown.
+      if(!(age>=0&&age<=15_000&&Date.parse(sample.time)>=exited&&Math.abs(shutdown-exited)<=2000)||sample.dropped!==0||sample.writeFailures!==0)return false;
+      if(sample.http?.active!==0||sample.http?.streams!==0||runtime?.starting!==false||runtime?.stopping!==false||runtime?.inFlight!==0||runtime?.reads!==0)return false;
+      if(!(runtime.failures>0)||runtime.native?.nativePid!==last.nativePid||runtime.native.pendingCount!==0||runtime.native.lateOutcomeCount!==0)return false;
+      if(!Array.isArray(runtime.threads)||runtime.threads.length||runtime.idle.lastReclaim.outcome!=='unverified')return false;
+    }
+    try{process.kill(last.nativePid,0);return false;}catch(error:any){return error.code==='ESRCH';}
+  }catch{return false;}
 }
 
 export async function stopServer(onlyIfIdle = false,scope?:RestartScope) {
-  const state = await managedServer();
+  let expected: ManagedInstance | undefined;
+  const scheduled = process.env.CODEX_WEB_EXPECTED_INSTANCE;
+  if (scheduled !== undefined) {
+    const current = await readManagedInstance(root);
+    if (!current || instanceFingerprint(current) !== scheduled) throw Error('Managed server identity changed since the restart precheck.');
+    expected = current;
+  }
+  const state = await managedServer(false,undefined,expected);
   if (!state) { process.stdout.write('No managed Codex Web server is running.\n'); return; }
-  let stopped: Instance | null;
-  try { stopped=await managedServer(scope?'restart':onlyIfIdle ? 'idle' : true,scope); }
+  let stopped: ManagedInstance | null;
+  try { stopped=await managedServer(scope?'restart':onlyIfIdle ? 'idle' : true,scope,state); }
   catch(error:any){
-    if(scope||error.code!=='CONTROL_IDLE_UNSUPPORTED')throw error;
-    // Bootstrap an older server only through its authenticated idle check and admission lock.
-    if(!await managedServer('prepare'))throw new Error('Legacy idle check refused shutdown; no process was stopped.');
-    stopped=await managedServer(true);
+    const recovering=onlyIfIdle&&['RUNTIME_UNAVAILABLE','RUNTIME_THREAD_BUSY'].includes(error.code)&&error.message.includes('thread/loaded/list | App-server closed')&&await confirmedNativeExit(state,error.code==='RUNTIME_THREAD_BUSY');
+    if(scope||error.code!=='CONTROL_IDLE_UNSUPPORTED'&&!recovering)throw error;
+    let staleActivity=false;
+    try{if(!await managedServer('prepare',undefined,state))throw new Error('Local idle check refused shutdown; no process was stopped.');}
+    catch(localError:any){
+      // Failed idle shutdown already closed admission; its cached unknown states are not live tasks.
+      if(!recovering||localError.code!=='RUNTIME_THREAD_BUSY'||!await confirmedNativeExit(state,true))throw localError;
+      staleActivity=true;
+    }
+    if(recovering&&(!await managedServer(false,undefined,state)||!await confirmedNativeExit(state,staleActivity)))throw new Error('Native exit evidence changed; no process was stopped.');
+    stopped=await managedServer(true,undefined,state);
   }
   if (!stopped) throw new Error('Shutdown refused or unconfirmed. Check for active sessions; no other process was stopped.');
-  for (let attempt = 0; attempt < 150; attempt++) {
-    const current = await managedServer();
-    if (!current || current.token !== state.token) { process.stdout.write('Codex Web stopped.\n'); return; }
-    await delay(100);
-  }
-  throw new Error('Shutdown is taking longer than expected; inspect server.log. No process was forcibly killed.');
+  await waitForManagedExit(root,state);
+  process.stdout.write('Codex Web stopped.\n');
 }
 
 export async function runServer(portable = false, diagnosticsEnabled = false) {
@@ -66,11 +121,18 @@ export async function runServer(portable = false, diagnosticsEnabled = false) {
   process.env.WEB_DATA_DIR = data;
   await mkdir(data, { recursive: true, mode: 0o700 });
   const config = JSON.parse(await readFile(join(data, 'config.json'), 'utf8').catch((error: any) => { if (error.code === 'ENOENT') return '{}'; throw error; }));
+    const launchId=process.env.CODEX_WEB_UPDATE_LAUNCH_ID;
+    if (launchId) {
+      const claimed=await claimUpdateLaunch(root,launchId,process.pid);
+      if (claimed!==process.pid) throw Error('Portable update launch was cancelled or already claimed.');
+      const owner=JSON.parse(await readFile(join(root,'.local/update-lock.json'),'utf8'));
+      if (!owner.token||owner.token!==process.env.CODEX_WEB_UPDATE_TOKEN) throw Error('Portable update launch owner changed.');
+    }
   const port=Number(process.env.PORT??config.port??3000);if(Number.isInteger(port)&&port>0&&port<=65535)lifecycle.port=port;
   const { startServer } = await import('../src/server/main.ts');
   const app = await startServer(diagnosticsEnabled,false); // Returns only after this instance successfully binds its Web port.
   const token = randomBytes(32).toString('hex');
-  let state: Instance;
+    let state: ManagedInstance;
   let closing: Promise<void> | undefined;
   const shutdown = (reason:string) => closing ??= (async () => {
     lifecycle.record('shutdown_begin',{reason});
@@ -117,6 +179,11 @@ export async function runServer(portable = false, diagnosticsEnabled = false) {
     await new Promise<void>((resolve, reject) => { control.once('error', reject); control.listen(0, '127.0.0.1', resolve); });
     const address = control.address(); if (!address || typeof address === 'string') throw new Error('Control address unavailable');
     state = { token, port: address.port, pid: process.pid, root, origin: process.env.WEB_ORIGIN ?? config.origin ?? 'http://localhost:3000', diagnosticsEnabled };
+      if(launchId){
+        const owner=JSON.parse(await readFile(join(root,'.local/update-lock.json'),'utf8'));
+        if(!owner.token||owner.token!==process.env.CODEX_WEB_UPDATE_TOKEN)throw Error('Portable update launch owner changed.');
+        state.updateLaunchId=launchId;
+      }
     const temporary = record + '.' + token;
     await writeFile(temporary, JSON.stringify(state), { mode: 0o600, flag: 'wx' });
     await rename(temporary, record);
@@ -175,6 +242,7 @@ async function main() {
   if(!args.includes('--stop')&&!args.includes('--stop-if-idle')&&!args.includes('--status')){
     const lock=await readFile(join(root,'.local/update-lock.json'),'utf8').catch((e:any)=>{if(e.code==='ENOENT')return '';throw e;});
     const pending=await stat(join(root,'.local/updates/pending.json')).then(()=>true,(e:any)=>{if(e.code==='ENOENT')return false;throw e;});
+    if(process.env.CODEX_WEB_UPDATE_LAUNCH_ID&&!lock)throw Error('Portable update launch expired.');
     if((lock||pending)&&(!lock||JSON.parse(lock).token!==process.env.CODEX_WEB_UPDATE_TOKEN))throw Error('Application update in progress or interrupted; run Update --recover.');
   }
   if (args.some(arg => !['--worker', '--portable', '--background', '--foreground', '--status', '--stop','--stop-if-idle','--diagnostics'].includes(arg))) throw new Error('Unknown server control argument');

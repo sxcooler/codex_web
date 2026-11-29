@@ -46,3 +46,26 @@ test('bounded LRU evicts old contexts and search pages without flushing unrelate
  await read(context,'installed');assert.equal(calls,8);
  cache.invalidate(context,['search']);await read(context,'search:a:1');assert.equal(calls,9);
 });
+
+for(const fail of [false,true])test(`explicit refresh queues one forced read after ordinary ${fail?'failure':'success'}`,async()=>{
+ const cache=new ExtensionCatalogCache(),held=deferred<string>(),forced=deferred<string>();let reads=0;
+ const normal=cache.read(context,'apps',policy,()=>{reads++;return held.promise;});
+ await Promise.resolve();
+ const load=()=>{reads++;return forced.promise;},one=cache.read(context,'apps',policy,load,true),two=cache.read(context,'apps',policy,load,true);
+ let settled=false;void one.then(()=>settled=true);if(fail)held.resolve(Promise.reject(Error('ordinary failed')) as any);else held.resolve('ordinary');
+ await normal.catch(()=>{});await new Promise(r=>setImmediate(r));assert.equal(reads,2);assert.equal(settled,false);
+ forced.resolve('forced');assert.equal((await one).data,'forced');assert.equal((await two).data,'forced');assert.equal(reads,2);
+});
+
+test('identity invalidation cancels queued forced loader before it executes',async()=>{
+ const cache=new ExtensionCatalogCache(),held=deferred<string>();let forced=0;
+ const normal=cache.read(context,'apps',policy,()=>held.promise);await Promise.resolve();
+ const refresh=cache.read(context,'apps',policy,async()=>{forced++;return 'wrong identity';},true);
+ cache.invalidate();held.resolve('old');await assert.rejects(normal,{code:'EXTENSION_CONTEXT_CHANGED'});await assert.rejects(refresh,{code:'EXTENSION_CONTEXT_CHANGED'});assert.equal(forced,0);
+});
+
+test('cold partial results keep the maximum retention age without inventing a success time',async()=>{
+ let now=1;const cache=new ExtensionCatalogCache({now:()=>now}),merge=(_old:unknown,data:string)=>({data,complete:false});
+ const partial=await cache.read(context,'installed',policy,async()=>'partial',false,merge);assert.equal(partial.lastSuccessAt,null);assert.equal(partial.stale,true);
+ now=900_002;await assert.rejects(cache.read(context,'installed',policy,async()=>{throw Error('offline');},true,merge));
+});

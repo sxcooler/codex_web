@@ -37,11 +37,14 @@ test('release exports exclude local state, credentials and history', () => {
   for (const path of ['.git/config', '.local/web/config.json', '.worktrees/a/README.md', '.superpowers/plan.md', '.playwright-mcp/snapshot.yml', '.env', '.env.production', 'secret.pem', 'a.sqlite-wal', 'releases/a.zip', 'nested/auth.json', 'vapid.json', 'credentials.json']) assert.equal(sourceAllowed(path), false, path);
   for (const path of ['.gitignore', '.env.example', 'README.md', 'src/server/auth.ts', 'tests/auth.test.ts']) assert.equal(sourceAllowed(path), true, path);
   assert.ok(runtimeFiles.every(path => sourceAllowed(path) || path === 'dist'));
-  const sharedImport = readFileSync(new URL('../src/server/push.ts', import.meta.url), 'utf8').match(/from '([^']+notificationTarget\.ts)'/)![1];
-  const sharedPath = relative(resolve('src'), resolve('src/server', sharedImport)).replaceAll('\\', '/');
-  const packagedPath = 'src/' + sharedPath;
-  assert.ok(appFile(packagedPath), 'Shared notification helper must be accepted by the existing portable updater');
-  assert.ok(runtimeFiles.some(base => packagedPath === base || packagedPath.startsWith(base + '/')) && runtimeAllowed(packagedPath), 'Portable server must include its shared notification target import');
+  for(const [module,dependency] of [['push.ts','notificationTarget.ts'],['api.ts','event-stream.ts']]){
+    const code=readFileSync(new URL('../src/server/'+module,import.meta.url),'utf8');
+    const specifier=[...code.matchAll(/from '([^']+)'/g)].map(match=>match[1]).find(path=>path.endsWith('/'+dependency));
+    assert.ok(specifier,'Expected server import for '+dependency);
+    const path=relative(resolve('.'),resolve('src/server',specifier)).replaceAll('\\','/');
+    assert.ok(appFile(path),'Installed updaters must accept '+path);
+    assert.ok(runtimeFiles.some(base=>path===base||path.startsWith(base+'/'))&&runtimeAllowed(path),'Portable runtime must include '+path);
+  }
   for (const path of ['src/server/debug.log', 'src/codex/.env', 'dist/.local/auth.json']) assert.equal(runtimeAllowed(path), false, path);
   assert.equal(runtimeAllowed('dist/assets/index.js'), true);
   for (const path of ['scripts/windows/install-startup.ps1', 'scripts/windows/startup-launcher.cs', 'scripts/windows/codex-web.ico']) {
@@ -59,6 +62,8 @@ test('portable documentation preserves bilingual README links and the existing u
   for(const directory of ['docs/verification','docs/design','docs/assets'])await mkdir(join(source,directory),{recursive:true});
   const architecture='docs/design/2026-10-14-internationalization.arch.md',asset='docs/assets/review.png';
   const design='[源码](../../src/web/main.tsx)\n![截图](../assets/review.png)';
+  const license=await readFile(new URL('../LICENSE',import.meta.url));
+  await writeFile(join(source,'LICENSE'),license);
   await writeFile(join(source,architecture),design);await writeFile(join(source,asset),Buffer.from('image fixture'));
   await writeFile(join(source,'docs/README.md'),`[中文](../README_CN.md) · [English](../README.md)\n[国际化](design/2026-10-14-internationalization.arch.md)\n源码文件 \`../README_CN.md\`。`);
   await writeFile(join(source,'README.md'),'[中文](README_CN.md)\n\nEnglish');
@@ -68,6 +73,8 @@ test('portable documentation preserves bilingual README links and the existing u
   assert.equal(await readFile(join(target,'README_EN.md'),'utf8'),'[English](README.md)\n\n中文');
   assert.equal(await readFile(join(target,'README.md'),'utf8'),'[中文](README_EN.md)\n\nEnglish');
   assert.ok(appFile('README.md')&&appFile('README_EN.md'),'Both languages must remain accepted by existing updaters');
+  assert.deepEqual(await readFile(join(target,'docs/LICENSE')),license);
+  assert.ok(appFile('docs/LICENSE'),'Installed updaters must accept the project license');
   assert.ok(!(await readdir(target)).includes('README_CN.md'));
   const index=await readFile(join(target,'docs/README.md'),'utf8');
   assert.match(index,/\[中文\]\(\.\.\/README_EN\.md\)/);

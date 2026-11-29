@@ -6,12 +6,16 @@ import {join} from 'node:path';
 import {spawn,spawnSync} from 'node:child_process';
 import {setTimeout as delay} from 'node:timers/promises';
 import {createServer,connect} from 'node:net';
+import {createServer as createHttpServer} from 'node:http';
+import {writeFileSync,unlinkSync} from 'node:fs';
+import {createHash} from 'node:crypto';
 const reportArgs=['--report-exclude-env','--report-exclude-network'];
 
 async function fixture(body=''){
  const root=await mkdtemp(join(tmpdir(),'codex exit '));
  for(const dir of ['scripts/windows','src/server','.local/web'])await mkdir(join(root,dir),{recursive:true});
  await copyFile(new URL('../scripts/server-control.ts',import.meta.url),join(root,'scripts/server-control.ts'));
+ await copyFile(new URL('../scripts/managed-instance.ts',import.meta.url),join(root,'scripts/managed-instance.ts'));
  await copyFile(new URL('../scripts/windows/background-host.ps1',import.meta.url),join(root,'scripts/windows/background-host.ps1'));
  await copyFile(new URL('../src/server/lifecycle.ts',import.meta.url),join(root,'src/server/lifecycle.ts'));
  await writeFile(join(root,'src/server/main.ts'),`import {createServer} from 'node:http'; export async function startServer(diagnosticsEnabled=false){${body} const app=createServer((req,res)=>res.end(String(diagnosticsEnabled))); await new Promise(resolve=>app.listen(0,'127.0.0.1',resolve)); return {server:app,prepareRestart:async()=>{},close:async()=>{app.closeAllConnections();await new Promise(resolve=>app.close(resolve));${body==='/*close-failure*/'?"throw Error('close sentinel');":''}}};}`);
@@ -26,6 +30,168 @@ function run(root:string,...args:string[]){
  let stderr='';child.stderr.on('data',v=>stderr+=v);child.stdout.resume();
  const done=new Promise<number|null>(resolve=>child.once('close',resolve));return {child,done,stderr:()=>stderr};
 }
+
+test('idle recovery requires owned native exit evidence, a missing process and the local admission fence',{timeout:20_000},async()=>{
+ const root=await fixture();
+ await writeFile(join(root,'src/server/main.ts'),`import {existsSync,writeFileSync} from 'node:fs';export async function startServer(){return {prepareRestart(){throw Object.assign(Error('Native activity unavailable'),{code:'RUNTIME_UNAVAILABLE',inspection:{issues:[{stage:'thread/loaded/list',message:'App-server closed'}]}});},prepareUpdate(){if(existsSync(new URL('../../busy',import.meta.url)))throw Object.assign(Error('busy'),{code:'RUNTIME_THREAD_BUSY'});writeFileSync(new URL('../../fenced',import.meta.url),'yes');},async close(){}};}`);
+ const worker=run(root,'--diagnostics');
+ const control=()=>new Promise<{code:number|null;output:string}>(resolve=>{
+  const child=spawn(process.execPath,[join(root,'scripts/server-control.ts'),'--stop-if-idle'],{cwd:root,windowsHide:true});let output='';
+  child.stdout.on('data',v=>output+=v);child.stderr.on('data',v=>output+=v);child.once('close',code=>resolve({code,output}));
+ });
+ try{
+  const state=await ready(root),native=spawn(process.execPath,['-e',''],{windowsHide:true});await new Promise(resolve=>native.once('close',resolve));
+  const path=join(root,'.local/web/diagnostics.jsonl'),exit={event:'native_exit',pid:state.pid,nativePid:native.pid,expected:true,time:new Date().toISOString()};
+  assert.notEqual((await control()).code,0,'missing diagnostics cannot authorize recovery');
+  await writeFile(path,JSON.stringify({...exit,pid:state.pid+1})+'\n');assert.notEqual((await control()).code,0,'another service receipt cannot authorize recovery');
+  await writeFile(path,JSON.stringify({...exit,nativePid:process.pid})+'\n');assert.notEqual((await control()).code,0,'a live native PID cannot authorize recovery');
+  await writeFile(path,JSON.stringify({...exit,expected:false})+'\n');assert.notEqual((await control()).code,0,'an unexpected exit cannot authorize recovery');
+  await writeFile(path,JSON.stringify(exit)+'\n'+JSON.stringify({event:'native_start',pid:state.pid,nativePid:process.pid})+'\n');assert.notEqual((await control()).code,0,'a later native instance invalidates exit evidence');
+  await writeFile(path,JSON.stringify(exit)+'\n');await writeFile(join(root,'busy'),'task');
+  const busy=await control();assert.notEqual(busy.code,0);assert.match(busy.output,/busy/);assert.equal(worker.child.exitCode,null,'an active task preserves the worker');
+  await rm(join(root,'busy'));const recovered=await control();assert.equal(recovered.code,0,recovered.output);
+  assert.equal(await readFile(join(root,'fenced'),'utf8'),'yes');assert.equal(await worker.done,0);
+ }finally{await cleanup(root,worker.child);}
+});
+
+for(const code of ['RUNTIME_UNAVAILABLE','RUNTIME_THREAD_BUSY'])for(const rotated of [false,true])test(`idle recovery accepts only fresh empty diagnostics for stale shutdown failure state (${code}, rotated=${rotated})`,{timeout:15_000},async()=>{
+ const root=await fixture();
+ await writeFile(join(root,'src/server/main.ts'),`export async function startServer(){return {prepareRestart(){throw Object.assign(Error('Native activity unavailable'),{code:'${code}',inspection:{issues:[{stage:'thread/loaded/list',message:'App-server closed'}]}});},prepareUpdate(){throw Object.assign(Error('stale local state'),{code:'RUNTIME_THREAD_BUSY'});},async close(){}};}`);
+ const worker=run(root,'--diagnostics');
+ const control=()=>new Promise<{code:number|null;output:string}>(resolve=>{
+  const child=spawn(process.execPath,[join(root,'scripts/server-control.ts'),'--stop-if-idle'],{cwd:root,windowsHide:true});let output='';child.stdout.on('data',v=>output+=v);child.stderr.on('data',v=>output+=v);child.once('close',code=>resolve({code,output}));
+ });
+ try{
+  const state=await ready(root),native=spawn(process.execPath,['-e',''],{windowsHide:true});await new Promise(resolve=>native.once('close',resolve));
+  const exit={event:'native_exit',pid:state.pid,nativePid:native.pid,expected:true,time:new Date().toISOString()};
+  if(rotated)await writeFile(join(root,'.local/web/diagnostics.jsonl.1'),JSON.stringify(exit)+'\n');
+  const prefix=rotated?'':JSON.stringify(exit)+'\n';
+  const sample={event:'sample',pid:state.pid,time:new Date().toISOString(),dropped:0,writeFailures:0,http:{active:0,streams:0},runtime:{starting:false,stopping:false,inFlight:0,reads:0,failures:1,native:{nativePid:native.pid,pendingCount:0,lateOutcomeCount:0},threads:[],idle:{lastReclaim:{outcome:'unverified',checkedAt:exit.time}}}};
+  for(const patch of [{time:new Date(Date.now()-60000).toISOString()},{dropped:1},{writeFailures:1},{runtime:{...sample.runtime,threads:[{phase:'RUNNING'}]}},{runtime:{...sample.runtime,inFlight:1}},{runtime:{...sample.runtime,reads:1}},{runtime:{...sample.runtime,native:{...sample.runtime.native,lateOutcomeCount:1}}},{runtime:{...sample.runtime,idle:{lastReclaim:{outcome:'blocked',checkedAt:exit.time}}}},{http:{active:1,streams:0}},{http:{active:0,streams:1}}]){
+   await writeFile(join(root,'.local/web/diagnostics.jsonl'),prefix+JSON.stringify({...sample,...patch})+'\n');assert.notEqual((await control()).code,0,'incomplete, stale or busy evidence must preserve the worker');
+  }
+  if(rotated){
+   await writeFile(join(root,'.local/web/diagnostics.jsonl'),JSON.stringify(sample)+'\n'+JSON.stringify({event:'native_start',pid:state.pid,nativePid:process.pid})+'\n');
+   assert.notEqual((await control()).code,0,'a new native start in the current log invalidates the rotated exit');
+  }
+  await writeFile(join(root,'.local/web/diagnostics.jsonl'),prefix+JSON.stringify(sample)+'\n');
+  const recovered=await control();assert.equal(recovered.code,0,recovered.output+JSON.stringify({exit,sample,diagnostics:await readFile(join(root,'.local/web/diagnostics.jsonl'),'utf8')}));assert.equal(await worker.done,0);
+ }finally{await cleanup(root,worker.child);}
+});
+
+function stopCommand(root:string,args:string|string[],env=process.env){
+ const child=spawn(process.execPath,[join(root,'scripts/server-control.ts'),...(Array.isArray(args)?args:[args])],{cwd:root,env,windowsHide:true});
+ let output='';child.stdout.on('data',value=>output+=value);child.stderr.on('data',value=>output+=value);
+ return new Promise<{code:number|null;output:string}>((resolve,reject)=>{child.once('error',reject);child.once('close',code=>resolve({code,output}));});
+}
+
+for(const replaceBeforeStop of [true,false])test('idle recovery reports replacement '+(replaceBeforeStop?'before':'after')+' the original receives the final stop',{timeout:10_000},async()=>{
+ const root=await fixture(),record=join(root,'.local/web/server-control.json');let statuses=0,originalStops=0,replacementPosts=0;
+ const original:any={token:'a'.repeat(64),pid:process.pid,root:join(root,'/'),origin:'http://localhost',diagnosticsEnabled:true},replacement:any={...original,token:'b'.repeat(64)};
+ const next=createHttpServer((req,res)=>{if(req.method==='POST')replacementPosts++;res.end(JSON.stringify(replacement));});
+ await new Promise<void>(resolve=>next.listen(0,'127.0.0.1',resolve));replacement.port=(next.address() as any).port;
+ const old=createHttpServer((req,res)=>{
+  if(req.url==='/stop-idle'){res.writeHead(409).end(JSON.stringify({code:'RUNTIME_UNAVAILABLE',error:'Native activity unavailable | thread/loaded/list | App-server closed'}));return;}
+  if(req.url==='/status'&&++statuses===2&&replaceBeforeStop)writeFileSync(record,JSON.stringify(replacement));
+  if(req.url==='/stop'){originalStops++;if(!replaceBeforeStop)writeFileSync(record,JSON.stringify(replacement));}
+  res.end(JSON.stringify(original));
+ });
+ await new Promise<void>(resolve=>old.listen(0,'127.0.0.1',resolve));original.port=(old.address() as any).port;
+ try{
+  const native=spawn(process.execPath,['-e',''],{windowsHide:true});await new Promise(resolve=>native.once('close',resolve));
+  await writeFile(record,JSON.stringify(original));await writeFile(join(root,'.local/web/diagnostics.jsonl'),JSON.stringify({event:'native_exit',pid:original.pid,nativePid:native.pid,expected:true})+'\n');
+  const result=await stopCommand(root,'--stop-if-idle');
+  assert.equal(replacementPosts,0,result.output);assert.equal(originalStops,replaceBeforeStop?0:1,result.output);
+  assert.notEqual(result.code,0,result.output);assert.match(result.output,/identity changed|replaced/i);
+ }finally{await Promise.all([new Promise<void>(resolve=>old.close(()=>resolve())),new Promise<void>(resolve=>next.close(()=>resolve()))]);await cleanup(root);}
+});
+
+test('managed stop distinguishes missing records, an unreachable live owner and a confirmed stale record',async()=>{
+ const root=await fixture(),file=join(root,'.local/web/server-control.json');
+ try{
+  const empty=await stopCommand(root,'--stop');assert.equal(empty.code,0,empty.output);assert.match(empty.output,/no managed/i);
+  const {port}=JSON.parse(await readFile(join(root,'.local/web/config.json'),'utf8'));
+  const state={token:'a'.repeat(64),pid:process.pid,port,root:join(root,'/'),origin:'http://localhost'};
+  await writeFile(file,JSON.stringify(state));
+  const unreachable=await stopCommand(root,'--stop');assert.notEqual(unreachable.code,0,unreachable.output);
+  assert.match(unreachable.output,/unreachable|cannot verify|ECONNREFUSED/i);
+  const gone=spawn(process.execPath,['-e',''],{windowsHide:true});await new Promise(resolve=>gone.once('close',resolve));
+  await writeFile(file,JSON.stringify({...state,pid:gone.pid}));
+  const stale=await stopCommand(root,'--stop');assert.equal(stale.code,0,stale.output);assert.match(stale.output,/no managed|already exited/i);
+  let posts=0;const inconsistent={...state,pid:gone.pid};
+  const responding=createHttpServer((req,res)=>{if(req.method==='POST')posts++;res.end(JSON.stringify(inconsistent));});
+  try{
+   await new Promise<void>(resolve=>responding.listen(0,'127.0.0.1',resolve));inconsistent.port=(responding.address() as any).port;
+   await writeFile(file,JSON.stringify(inconsistent));
+   const mismatched=await stopCommand(root,'--stop');assert.equal(posts,0,mismatched.output);assert.notEqual(mismatched.code,0,mismatched.output);
+  }finally{await new Promise<void>(resolve=>responding.close(()=>resolve()));}
+ }finally{await cleanup(root);}
+});
+
+test('managed stop waits for the original Web process even when its control record disappears',{timeout:30_000},async()=>{
+ const root=await fixture(),file=join(root,'.local/web/server-control.json');let stops=0;
+ const state={root:join(root,'/'),pid:process.pid,token:'a'.repeat(64),port:0,origin:'http://localhost'};
+ const endpoint=createHttpServer((req,res)=>{
+  if(req.method==='POST'&&req.url==='/stop'){stops++;unlinkSync(file);}
+  res.end(JSON.stringify(state));
+ });
+ try{
+  await new Promise<void>(resolve=>endpoint.listen(0,'127.0.0.1',resolve));state.port=(endpoint.address() as any).port;
+  await writeFile(file,JSON.stringify(state));
+  const result=await stopCommand(root,'--stop');
+  assert.equal(stops,1,result.output);assert.notEqual(result.code,0,result.output);assert.match(result.output,/exit|longer|still running/i);
+ }finally{await new Promise<void>(resolve=>endpoint.close(()=>resolve()));await cleanup(root);}
+});
+
+test('a portable update can identify its new worker and an expired launch cannot start another',async()=>{
+ const root=await fixture(),lock=join(root,'.local/update-lock.json');
+ const id='c50a8ccd-2a95-4f34-803d-8869dddbdd02';
+ const env={...process.env,CODEX_WEB_UPDATE_TOKEN:'test-owner',CODEX_WEB_UPDATE_LAUNCH_ID:id};
+ const args=[join(root,'scripts/server-control.ts'),'--worker','--portable'];
+ let worker:ReturnType<typeof spawn>|undefined;
+ try{
+  const receipt=join(root,'.local/updates','launch-'+id+'.pid');
+  await mkdir(join(root,'.local/updates'),{recursive:true});
+  await writeFile(lock,JSON.stringify({pid:process.pid,token:env.CODEX_WEB_UPDATE_TOKEN}));
+  worker=spawn(process.execPath,args,{cwd:root,env,windowsHide:true});worker.stdout?.resume();worker.stderr?.resume();
+  const state=await ready(root);assert.equal(state.pid,worker.pid);assert.equal(state.updateLaunchId,id);
+  assert.equal(Number(await readFile(receipt,'utf8')),worker.pid);
+  const exit=new Promise(resolve=>worker!.once('close',resolve));
+  const fingerprint=createHash('sha256').update(JSON.stringify([root,state.port,state.pid,state.token,id])).digest('hex');
+  const stopped=await stopCommand(root,'--stop',{...process.env,CODEX_WEB_EXPECTED_INSTANCE:fingerprint});
+  assert.equal(stopped.code,0,stopped.output);assert.equal(await exit,0);
+  await rm(lock);
+  await writeFile(join(root,'src/server/main.ts'),"export async function startServer(){throw Error('fixture reached startup');}");
+  const stale=spawnSync(process.execPath,args,{cwd:root,env,windowsHide:true,encoding:'utf8',timeout:5000});
+  assert.notEqual(stale.status,0);assert.match(stale.stderr,/update.*(expired|active|owner)|lock/i);
+  await writeFile(receipt,'0');await writeFile(lock,JSON.stringify({pid:process.pid,token:env.CODEX_WEB_UPDATE_TOKEN}));
+  const cancelled=spawnSync(process.execPath,args,{cwd:root,env,windowsHide:true,encoding:'utf8',timeout:5000});
+  assert.notEqual(cancelled.status,0);assert.match(cancelled.stderr,/cancel|claimed/i);assert.equal((await readFile(receipt,'utf8')).trim(),'0');
+ }finally{await cleanup(root,worker);}
+});
+
+test('ordinary, idle and scoped stop reject a replacement after the restart precheck',async()=>{
+ const root=await fixture(),file=join(root,'.local/web/server-control.json'),request=join(root,'request.json');
+ const live={root:join(root,'/'),pid:process.pid,token:'b'.repeat(64),port:0,origin:'http://localhost'};
+ let posts=0;
+ const endpoint=createHttpServer((req,res)=>{
+  if(req.method==='POST'){posts++;writeFileSync(file,JSON.stringify({...live,token:'c'.repeat(64)}));}
+  res.end(JSON.stringify(live));
+ });
+ try{
+  await new Promise<void>(resolve=>endpoint.listen(0,'127.0.0.1',resolve));live.port=(endpoint.address() as any).port;
+  const oldFingerprint=createHash('sha256').update(JSON.stringify([root,live.port,live.pid,'a'.repeat(64),null])).digest('hex');
+  const env={...process.env,CODEX_WEB_EXPECTED_INSTANCE:oldFingerprint};
+  await writeFile(request,JSON.stringify({forceScope:{epoch:'approved',sessions:[]}}));
+  for(const args of [['--stop'],['--stop-if-idle'],['--stop-for-restart',request]]){
+   await writeFile(file,JSON.stringify(live));
+   const result=await stopCommand(root,args,env);
+   assert.equal(posts,0,result.output);assert.notEqual(result.code,0,result.output);assert.match(result.output,/identity changed/i);
+  }
+  await rm(file);
+  const absent=await stopCommand(root,'--stop',env);assert.notEqual(absent.code,0,absent.output);
+ }finally{await new Promise<void>(resolve=>endpoint.close(()=>resolve()));await cleanup(root);}
+});
 
 test('private force restart passes only the authenticated confirmed scope to the owned runtime',{timeout:10_000},async()=>{
  const root=await fixture();

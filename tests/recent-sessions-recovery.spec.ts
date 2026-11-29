@@ -3,7 +3,7 @@ const pendingReads=new Set<()=>void>();
 test.afterEach(()=>{for(const finish of pendingReads)finish();pendingReads.clear();});
 
 async function setup(page:Page){
-  const state={reads:0,fail:false,hold:false,finish:()=>{},posted:0};
+  const state={reads:0,fail:false,hold:false,finish:()=>{},posted:0,deferred:false,staleFailure:false,name:'保留当前会话'};
   page.on('close',()=>state.finish());
   await page.addInitScript(()=>{
     (window as any).__sharedSource=null;
@@ -18,7 +18,7 @@ async function setup(page:Page){
       state.reads++;
       if(state.hold)await new Promise<void>(resolve=>{state.finish=()=>{pendingReads.delete(state.finish);resolve();};pendingReads.add(state.finish);});
       if(state.fail){await route.abort('failed');return;}
-      data={data:[{id:'list-recovery',name:'保留当前会话',release:{requested:true,handoffReady:false}}],nextCursor:null};
+      data={data:[{id:'list-recovery',name:state.name,release:{requested:true,handoffReady:false}}],nextCursor:null,...(state.deferred?{stale:true,deferred:true}:state.staleFailure?{stale:true,error:{code:'SHARED_STATE_UNAVAILABLE',message:'Fixture list sync failed'}}:{})};
     }else if(path==='/api/sessions/list-recovery')data={thread:{id:'list-recovery',name:'保留当前会话',turns:[{id:'done',status:'completed',items:[{type:'agentMessage',id:'answer',text:'已完成的内容仍在这里'}]}]},phase:'IDLE',pending:[],epoch:'test',revision:0,syncCursor:'test:0'};
     else if(path==='/api/models')data={data:[]};
     else if(path==='/api/permission-modes')data={modes:[]};
@@ -29,6 +29,29 @@ async function setup(page:Page){
   return state;
 }
 async function publishSessions(page:Page){await page.evaluate(()=>(window as any).__sharedSource.dispatchEvent(new MessageEvent('sessions',{data:'{"revision":1}'})));}
+
+for(const width of [1440,390])for(const english of [false,true])test(`deferred cached recent sessions retain rows without an error and real failures recover ${width} ${english?'en':'zh'}`,async({page},info)=>{
+  const state=await setup(page),errors:string[]=[];page.on('pageerror',error=>errors.push(error.message));
+  await page.setViewportSize({width,height:900});
+  await page.addInitScript(locale=>localStorage.setItem('codex-web:locale:v1',locale),english?'en':'zh-CN');
+  await page.goto('/sessions/list-recovery');await expect(page).toHaveURL(/\/sessions\/list-recovery$/);await expect(page).toHaveTitle(/Codex/);
+  const refresh=page.locator(`[aria-label="${english?'Refresh recent conversations':'刷新最近会话'}"]`),draft=page.locator('#message'),alert=page.locator('.app-notifications [role="alert"]');
+  await expect(refresh).toBeEnabled();await expect(page.locator('.timeline')).toContainText('已完成的内容仍在这里');
+  await draft.fill('Preserved sleeping draft');await draft.focus();state.deferred=true;state.name='Deferred rows must not replace the current list';
+  const before=state.reads;await publishSessions(page);await expect.poll(()=>state.reads).toBeGreaterThan(before);await expect(refresh).toBeEnabled();
+  await expect(alert).toHaveCount(0);await expect(page.locator('.recent')).toContainText('保留当前会话');await expect(page.locator('.recent')).not.toContainText(state.name);
+  await expect(draft).toHaveValue('Preserved sleeping draft');await expect(draft).toBeFocused();
+  if(width===390)await page.locator('[data-panel-toggle="left"]').click();await expect(refresh).toBeVisible();
+  await page.screenshot({path:info.outputPath('recent-deferred.png'),fullPage:true});
+  state.deferred=false;state.staleFailure=true;state.name='保留当前会话';await publishSessions(page);
+  await expect(alert).toContainText('Fixture list sync failed');await expect(alert).toHaveClass(/error/);
+  await page.screenshot({path:info.outputPath('recent-real-error.png'),fullPage:true});
+  state.staleFailure=false;state.name='Recovered recent conversation';await refresh.focus();await page.keyboard.press('Enter');
+  await expect(alert).toHaveCount(0);await expect(page.locator('.recent')).toContainText('Recovered recent conversation');await refresh.focus();await expect(refresh).toBeFocused();
+  await expect(draft).toHaveValue('Preserved sleeping draft');await expect(page.locator('.timeline')).toContainText('已完成的内容仍在这里');
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);expect(state.posted).toBe(0);expect(errors).toEqual([]);
+  await expect(page.locator('vite-error-overlay')).toHaveCount(0);await page.screenshot({path:info.outputPath('recent-recovered.png'),fullPage:true});
+});
 
 for(const width of [1280,390])test(`shared list updates keep the error and layout stable until success at ${width}px`,async({page})=>{
   const state=await setup(page);await page.setViewportSize({width,height:900});await page.clock.install();

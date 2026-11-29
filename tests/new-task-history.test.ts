@@ -12,7 +12,7 @@ const flush=async()=>{for(let i=0;i<8;i++)await new Promise(resolve=>setImmediat
 async function fixture(t:any){
  const runtime=new Runtime({executable:'unused',cwd}),internal=runtime as any;t.after(()=>runtime.close());
  const policy={mode:'custom',approvalPolicy:'never',approvalsReviewer:'user',sandbox:{type:'dangerFullAccess'}};
- t.mock.method(internal,'resolvePermissions',async()=>policy);t.mock.method(internal,'validateTurnOptions',async()=>{});
+ t.mock.method(internal,'resolvePermissions',async()=>policy);
  let starts=0;t.mock.method(internal,'mutation',async(method:string)=>{if(method==='turn/start'){starts++;return {turn:{id:'first',status:'inProgress',items:[]}};}return {thread:{id:threadId,cwd,projectId:'project',name:'Task',status:{type:'idle'},turns:[]},cwd,model:'fixture',approvalPolicy:'never',approvalsReviewer:'user',sandbox:policy.sandbox};});
  t.mock.method(internal,'getServer',async()=>({}));
  const created=await runtime.create({cwd,nativeProjectId:'project',clientRequestId:'create-task',prompt:'fake prompt'});

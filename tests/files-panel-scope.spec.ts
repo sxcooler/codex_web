@@ -15,7 +15,7 @@ async function setup(page:Page){
   if(path.endsWith('/entry'))result={type:'file',path:url.searchParams.get('path')};
   else if(path.endsWith('/content'))result={text:url.searchParams.get('path')==='README.md'?'[child](child.txt)\n\n![photo](photo.png)\n\n[escape](../outside.txt)\n\n'+Array.from({length:80},(_,i)=>`Paragraph ${i}`).join('\n\n'):path.includes('old')?'old scope':'current scope'};
   else if(path.endsWith('/files')&&!path.includes('/git/'))result={files:[{path:'README.md',type:'file'},{path:'child.txt',type:'file'},{path:'photo.png',type:'file'},...Array.from({length:30},(_,i)=>({path:'filler-'+i+'.txt',type:'file'}))]};
-  else if(path.endsWith('/git/files'))result={files:[{path:'child.txt',status:'M'}]};
+  else if(path.endsWith('/git/files'))result={files:url.searchParams.get('staged')==='true'?[]:[{path:'child.txt',status:'M'}]};
   else if(path.endsWith('/git/diff')||path.endsWith('/git/commit/diff'))result={hunks:[{oldStart:1,oldLines:1,newStart:1,newLines:1,lines:[{kind:'add',text:'Changed',newLine:1}]}]};
   else if(path.endsWith('/git/repositories'))result={repositories:[{path:'',name:'Main',kind:'main',available:true},{path:'nested',name:'Nested',kind:'nested',available:true}],complete:true};
   else if(path.endsWith('/git/log'))result={repository:true,commits:[{id:'1'.repeat(40),parents:[],subject:'First',author:'QA',date:'2026-10-30T00:00:00Z',refs:[]}],branches:[],nextCursor:null};
@@ -44,27 +44,28 @@ for(const cachedTab of ['changes','history'])test(`files-only overrides cached $
  expect(requests.slice(before).every(request=>request.path.startsWith('/api/files'))).toBe(true);expect(errors).toEqual([]);
 });
 
-test('Changes and Files refresh only their own reads; History fetch keeps its repository and stale result scope',async({page})=>{
+test('local refresher reads the active tab and remote fetch keeps its repository scope',async({page})=>{
  const {requests,errors,held}=await setup(page);await page.goto('/tests/files-panel-scope.html');
- await page.locator('.directory-list button').count();await expect(page.locator('.file-list button').first()).toBeVisible();await page.locator('.file-list button').first().click();await expect(page.locator('.diff-line')).toBeVisible();
+ await page.locator('.git-change-group .git-file-diff').click();await expect(page.locator('.diff-line')).toBeVisible();
  let before=requests.length;await page.getByRole('button',{name:'↻ 刷新',exact:true}).click();await settle(page);
- expect(requests.slice(before).map(r=>r.path.split('?')[0]).sort()).toEqual(['/api/sessions/session/git/diff','/api/sessions/session/git/files']);
+ expect(requests.slice(before).map(r=>r.path.split('?')[0]).sort()).toEqual(['/api/sessions/session/git/diff','/api/sessions/session/git/files','/api/sessions/session/git/files','/api/sessions/session/git/log','/api/sessions/session/git/repositories']);
+ expect(requests.slice(before).every(r=>r.method==='GET')).toBe(true);
  await page.getByRole('button',{name:'文件',exact:true}).click();await page.getByTitle('child.txt',{exact:true}).click();await expect(page.locator('.source-preview')).toBeVisible();
  before=requests.length;await page.getByRole('button',{name:'↻ 刷新',exact:true}).click();await settle(page);expect(requests.slice(before).map(r=>r.path.split('?')[0]).sort()).toEqual(['/api/sessions/session/files','/api/sessions/session/files/content']);
  await page.getByRole('button',{name:'Git 日志',exact:true}).click();await page.getByLabel('Git 仓库',{exact:true}).selectOption('nested');await expect(page.locator('.git-commit')).toBeVisible();
  held.prefix='/api/sessions/session';held.fetch=true;before=requests.length;
- await page.getByRole('button',{name:'↻ 刷新',exact:true}).click();await page.getByRole('button',{name:'↻ 刷新',exact:true}).dispatchEvent('click');await settle(page);
+ await page.getByRole('button',{name:'获取远程更新',exact:true}).click();await page.getByRole('button',{name:'获取远程更新',exact:true}).dispatchEvent('click');await settle(page);
  expect(requests.slice(before).filter(r=>r.path.endsWith('/git/fetch'))).toEqual([{path:'/api/sessions/session/git/fetch',method:'POST',body:{repository:'nested'}}]);
  await page.getByRole('button',{name:'文件',exact:true}).click();await page.getByRole('button',{name:'↻ 刷新',exact:true}).click();await settle(page);
  expect(requests.slice(before).filter(r=>r.method==='POST')).toHaveLength(1);
  held.release!();held.fetch=false;await settle(page);await expect(page.locator('.fetch-result')).toHaveCount(0);
  await page.getByRole('button',{name:'Git 日志',exact:true}).click();await expect(page.locator('.fetch-result')).toContainText('backup');expect(requests.slice(before).filter(r=>r.path.includes('/git/log')).every(r=>r.path.includes('repository=nested'))).toBe(true);
- held.fetch=true;held.release=undefined;await page.getByRole('button',{name:'↻ 刷新',exact:true}).click();await expect.poll(()=>!!held.release).toBe(true);const release=held.release!;await render(page,{projectId:'other',id:'other'});await settle(page);release();await settle(page);await expect(page.locator('.fetch-result')).toHaveCount(0);expect(errors).toEqual([]);
+ held.fetch=true;held.release=undefined;await page.getByRole('button',{name:'获取远程更新',exact:true}).click();await expect.poll(()=>!!held.release).toBe(true);const release=held.release!;await render(page,{projectId:'other',id:'other'});await settle(page);release();await settle(page);await expect(page.locator('.fetch-result')).toHaveCount(0);expect(errors).toEqual([]);
 });
 
 test('a late fetch does not refresh or display its result in another repository',async({page})=>{
  const {held,requests,errors}=await setup(page);await page.goto('/tests/files-panel-scope.html');await page.getByRole('button',{name:'Git 日志',exact:true}).click();await expect(page.locator('.git-commit')).toBeVisible();
- held.prefix='/api/sessions/session';held.fetch=true;await page.getByRole('button',{name:'↻ 刷新',exact:true}).click();await expect.poll(()=>!!held.release).toBe(true);
+ held.prefix='/api/sessions/session';held.fetch=true;await page.getByRole('button',{name:'获取远程更新',exact:true}).click();await expect.poll(()=>!!held.release).toBe(true);
  await page.getByLabel('Git 仓库',{exact:true}).selectOption('nested');await expect(page.locator('.git-commit')).toBeVisible();await settle(page);const before=requests.length;held.release!();await settle(page);
  expect(requests.slice(before).filter(r=>r.path.includes('/git/log'))).toEqual([]);await expect(page.locator('.fetch-result')).toHaveCount(0);
  await page.getByLabel('Git 仓库',{exact:true}).selectOption('');await expect(page.locator('.fetch-result')).toContainText('backup');expect(requests.filter(r=>r.method==='POST')).toEqual([{path:'/api/sessions/session/git/fetch',method:'POST',body:{repository:''}}]);expect(errors).toEqual([]);

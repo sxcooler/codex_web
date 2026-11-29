@@ -18,6 +18,7 @@ async function fixture(page:Page,options:{turns?:any[];fork?:(route:Route)=>Prom
     const path=new URL(route.request().url()).pathname;requests.push(path);let data:any={};
     if(path==='/api/auth/session')data={authenticated:true,csrfToken:'test'};
     else if(path==='/api/projects')data={projects:[]};
+    else if(path==='/api/last-task-settings')data={revision:0,lastUsed:null};
     else if(path==='/api/sessions'){
       if(options.listFails?.())return route.fulfill({status:503,json:{error:'list unavailable'}});
       data={data:[{id:'source-thread',name:'源会话'},...(options.forkNames?[...forked].map(([id,name])=>({id,name})):[{id:'new-thread',name:'新分支'}])],nextCursor:null};

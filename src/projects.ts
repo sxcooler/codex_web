@@ -1,7 +1,7 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
-import { lstat, mkdir, readdir, realpath, open } from 'node:fs/promises';
-import type { Dirent } from 'node:fs';
+import { access, lstat, mkdir, readdir, realpath, open, rename, rmdir, unlink } from 'node:fs/promises';
+import { constants, type BigIntStats, type Dirent } from 'node:fs';
 import { basename, dirname, join, isAbsolute, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
@@ -10,9 +10,11 @@ import sharp from 'sharp';
 const run = promisify(execFile);
 export const pathKey = (path: string, platform: string = process.platform) => platform === 'win32' ? path.toLowerCase() : path;
 const fold = pathKey;
-const sensitivePath = (path: string) => /(?:^|\/)\.git(?:\/|$)/i.test(path) || /(?:^|\/)\.env(?:\.|\/|$)/i.test(path) || /(?:^|\/)(?:credentials?|secrets?)(?:\.|\/|$)/i.test(path) || /(?:^|\/)\.codex-uploads(?:\/|$)/i.test(path);
+const sensitivePath = (path: string) => /(?:^|\/)\.git(?:\/|$)/i.test(path) || /(?:^|\/)\.env(?:\.|\/|$)/i.test(path) || /(?:^|\/)(?:credentials?|secrets?)(?:\.|\/|$)/i.test(path) || /(?:^|\/)\.codex-uploads(?:\/|$)/i.test(path)
+  || /(?:^|\/)\.codex-web-save-[a-f0-9-]{36}\.tmp(?:\/|$)/i.test(path);
 const MAX_VIEW_BYTES = 1024 * 1024;
 const MAX_VIEW_LINES = 20_000;
+export const FILE_SAVE_BODY_LIMIT = 6 * MAX_VIEW_BYTES + 4096;
 const MAX_PATCH_BYTES = 5 * 1024 * 1024;
 const imagePath = (path: string) => /\.(png|jpe?g|webp|gif|avif|svg)$/i.test(path);
 const HISTORY_PAGE_SIZE = 100;
@@ -22,7 +24,7 @@ const inside = (root: string, path: string) => { const rel=relative(root,path);r
 function parsePatch(path: string, patch: string, extra: Record<string, unknown> = {}) {
   const binary=/Binary files |GIT binary patch/.test(patch); const hunks:any[]=[]; let h:any;
   let oldLine=0,newLine=0,count=0,truncated=Buffer.byteLength(patch)>MAX_VIEW_BYTES;
-  let parsedBytes=0; for(const line of patch.split('\n')) {
+  let parsedBytes=0; for(const line of patch.replace(/\n$/,'').split('\n')) {
     parsedBytes+=Buffer.byteLength(line)+1;if(parsedBytes>MAX_VIEW_BYTES){truncated=true;break;}
     const m=/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
     if(m){h={oldStart:+m[1],oldLines:+(m[2]??1),newStart:+(m[3]),newLines:+(m[4]??1),lines:[]};hunks.push(h);oldLine=h.oldStart;newLine=h.newStart;continue;}
@@ -46,6 +48,44 @@ function parseNumstat(parts:string[],start=0){
 }
 function problem(message: string, statusCode = 400) {
   return Object.assign(new Error(message), { statusCode, code: 'PROJECT_ERROR' });
+}
+
+type EntryType = 'file' | 'directory';
+type WriteLocation = { id: string; rel: string; target: string; parent: string; directories: BigIntStats[] };
+const fileProblem = (statusCode: number, code: string, message: string) => Object.assign(new Error(message), { statusCode, code });
+const fileConflict = () => fileProblem(409, 'FILE_VERSION_CONFLICT', 'The file changed. Reload it before saving.');
+const fileExists = () => fileProblem(409, 'FILE_EXISTS', 'An entry with this name already exists.');
+const fileTooLarge = () => fileProblem(413, 'FILE_TOO_LARGE', 'Editable text is limited to 1 MiB and 20,000 lines.');
+const fileReadOnly = () => fileProblem(415, 'FILE_READ_ONLY', 'This file has binary content, an unsupported encoding or mixed line endings.');
+const unsafeFilePath = () => fileProblem(403, 'FILE_WRITE_FORBIDDEN', 'File mutations require an accessible project path without links.');
+const fileVersion = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+const sameEntry = (a: BigIntStats, b: BigIntStats) => a.dev === b.dev && a.ino === b.ino;
+const sameFile = (a: BigIntStats, b: BigIntStats) => sameEntry(a, b) && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+const noEntry = (error: NodeJS.ErrnoException) => error.code === 'ENOENT' || error.code === 'ENOTDIR';
+const statEntry = (path: string) => lstat(path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+  if (noEntry(error)) return null;
+  throw error;
+});
+const readFlags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+const textControls = /[\x00-\x08\x0b\x0e-\x1f\x7f]/;
+const checkTextLines = (text: string) => { if (text.split('\n').length > MAX_VIEW_LINES) throw fileTooLarge(); };
+
+function editableText(bytes: Buffer) {
+  const encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? 'utf-16le'
+    : bytes[0] === 0xfe && bytes[1] === 0xff ? 'utf-16be' : 'utf-8';
+  const bomLength = encoding !== 'utf-8' ? 2 : bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;
+  let text: string;
+  try { text = new TextDecoder(encoding, { fatal: true, ignoreBOM: true }).decode(bytes.subarray(bomLength)); }
+  catch { throw fileReadOnly(); }
+  if (textControls.test(text)) throw fileReadOnly();
+  let newline: string | undefined;
+  const normalized = text.replace(/\r\n|\r|\n/g, ending => {
+    if (newline !== undefined && ending !== newline) throw fileReadOnly();
+    newline = ending;
+    return '\n';
+  });
+  checkTextLines(normalized);
+  return { text: normalized, encoding, bom: bytes.subarray(0, bomLength), newline: newline ?? '\n' };
 }
 
 export function validateFolder(name: string, platform: string = process.platform): string {
@@ -106,6 +146,7 @@ export class Projects {
   root: string;
   #items = new Map<string, Project>();
   #allowDirectoryLinks: boolean;
+  #fileWrites = new Map<string, Promise<void>>();
   // One server process owns project refreshes; share work and briefly retain its result.
   #fetches = new Map<string, Promise<{skipped?:string;remotes:{name:string;status:'updated'|'failed'|'timeout';error?:string}[]}>>();
   constructor(root: string, allowProjectDirectoryLinks = false) {
@@ -169,8 +210,6 @@ export class Projects {
     project.name = input.name.trim();
     return project;
   }
-
-  async clone(input: { name: string; folderName: string; repoUrl: string }) { return this.create(input); }
 
   async fetchRemotes(id: string, repository = '') {
     const project=await this.#repository(await this.resolve(id),repository),key=fold(project.path);
@@ -313,9 +352,19 @@ export class Projects {
     return {remotes};
   }
 
+  async #gitWorktree(id:string,repository:string) {
+    const project=await this.#repository(await this.resolve(id),repository);
+    if(!project.isRepository)throw problem('Directory is not a repository root',409);
+    return project;
+  }
+
   async gitStatus(id: string) {
-    const project = await this.resolve(id);
-    const parts = (await git(project.path, ['status', '--porcelain=v1', '-z', '--untracked-files=all'])).split('\0');
+    const project = await this.#gitWorktree(id,'');
+    return {project:{id:project.id,name:project.name,path:project.path},entries:await this.#gitStatusAt(project.path)};
+  }
+
+  async #gitStatusAt(path:string) {
+    const parts = (await git(path, ['status', '--porcelain=v1', '-z', '--untracked-files=all'])).split('\0');
     const entries: { path: string; index: string; worktree: string; originalPath?: string }[] = [];
     for (let i = 0; i < parts.length; i++) {
       const part = parts[i];
@@ -324,11 +373,11 @@ export class Projects {
       if (/[RC]/.test(part.slice(0, 2))) entry.originalPath = parts[++i];
       entries.push(entry);
     }
-    return { project, entries };
+    return entries;
   }
 
-  async gitDiff(id: string, staged = false) {
-    const project = await this.resolve(id);
+  async gitDiff(id: string, staged = false, repository = '') {
+    const project = await this.#gitWorktree(id,repository);
     const text = await git(project.path, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', ...(staged ? ['--cached'] : []), '--']);
     return { text, staged, untrackedIncluded: false };
   }
@@ -362,7 +411,18 @@ export class Projects {
       throw problem('Invalid project-relative path');
     }
   }
-  async #safeGitPath(id:string,value:string){const project=await this.resolve(id);this.#validateRelative(value);const rel=value.split(sep).join('/');const parent=await realpath(dirname(join(project.path,rel))).catch(()=>{throw problem('Parent directory not found',404)});const inside=relative(await realpath(project.path),parent);if(inside.startsWith(`..${sep}`)||inside==='..'||isAbsolute(inside))throw problem('Path escapes project',403);return {project,rel};}
+  async #safeGitPath(root:string,rel:string) {
+    let parent=dirname(join(root,rel));
+    while(parent!==root){
+      try {
+        if(!inside(root,await realpath(parent)))throw problem('Path escapes project',403);
+        break;
+      } catch(error:any){
+        if(!noEntry(error))throw error;
+        parent=dirname(parent);
+      }
+    }
+  }
 
   async listFiles(id: string|undefined, directory = '') {
     const { target, rel } = await this.#safePath(id, directory, false);
@@ -437,8 +497,12 @@ export class Projects {
   }
 
   async readFile(id: string|undefined, path: string) {
-    const { project, target, rel } = await this.#safePath(id, path, true);
+    const { target, rel } = await this.#safePath(id, path, true);
     this.#checkVisible(rel);
+    return this.#readFileContent(target,rel);
+  }
+
+  async #readFileContent(target:string,rel:string) {
     const info = await lstat(target); const bytes = await this.#readBounded(target,MAX_VIEW_BYTES);
     let truncated = info.size > MAX_VIEW_BYTES;
     const encoding=bytes[0]===0xff&&bytes[1]===0xfe?'utf-16le':bytes[0]===0xfe&&bytes[1]===0xff?'utf-16be':'utf-8';
@@ -449,48 +513,253 @@ export class Projects {
     return { path: rel, text, size: info.size, truncated, binary: false };
   }
 
+  #writableRelative(value: string) {
+    this.#validateRelative(value);
+    const rel = process.platform === 'win32' ? value.replaceAll('\\', '/') : value;
+    if (rel.length > 1024 || !rel.isWellFormed() || rel.split('/').some(part => part === '.'
+      || /[\x00-\x1f]/.test(part)
+      || (process.platform === 'win32' && (/[<>"|?*]|[. ]$/.test(part)
+        || /^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|clock\$)(?: *\.|$)/i.test(part))))) {
+      throw problem('Invalid project-relative path');
+    }
+    this.#checkVisible(rel);
+    return rel;
+  }
+
+  #newEntryPath(directory: string, name: string) {
+    if (typeof name !== 'string' || !name || name.length > 255 || /[\\/]/.test(name) || name === '..') throw problem('Invalid entry name');
+    return directory ? directory + '/' + name : name;
+  }
+
+  async #writeLocation(id: string, path: string): Promise<WriteLocation> {
+    const rel = this.#writableRelative(path);
+    if (!rel) throw problem('A project-relative entry is required');
+    const project = await this.resolve(id);
+    const parts = rel.split('/'), target = join(project.path, ...parts);
+    if (!inside(project.path, target)) throw unsafeFilePath();
+    this.#checkVisible(target.split(sep).join('/'));
+    let parent = project.path;
+    const directories: BigIntStats[] = [];
+    for (const part of ['', ...parts.slice(0, -1)]) {
+      parent = join(parent, part);
+      const info = await statEntry(parent);
+      if (!info) throw problem('Parent directory not found', 404);
+      if (!info.isDirectory() || info.isSymbolicLink() || fold(await realpath(parent)) !== fold(parent)) throw unsafeFilePath();
+      directories.push(info);
+    }
+    return { id, rel, target, parent, directories };
+  }
+
+  async #recheckWriteLocation(location: WriteLocation) {
+    const current = await this.#writeLocation(location.id, location.rel);
+    if (fold(current.target) !== fold(location.target) || !current.directories.every((info, index) => sameEntry(info, location.directories[index]))) throw unsafeFilePath();
+  }
+
+  async #writableEntry(location: WriteLocation) {
+    const info = await statEntry(location.target);
+    if (!info) return null;
+    if ((!info.isFile() && !info.isDirectory()) || info.isSymbolicLink() || (info.isFile() && info.nlink !== 1n)
+      || fold(await realpath(location.target)) !== fold(location.target)) throw unsafeFilePath();
+    return info;
+  }
+
+  async #editSnapshot(location: WriteLocation, expectedVersion?: string) {
+    const info = await this.#writableEntry(location);
+    if (!info) throw expectedVersion ? fileConflict() : problem('File not found', 404);
+    if (!info.isFile()) throw expectedVersion ? fileConflict() : problem('Not a regular file');
+    if (info.size > MAX_VIEW_BYTES) throw expectedVersion ? fileConflict() : fileTooLarge();
+    const handle = await open(location.target, readFlags);
+    try {
+      const opened = await handle.stat({ bigint: true });
+      if (!opened.isFile() || opened.nlink !== 1n || !sameFile(info, opened)) throw fileConflict();
+      const buffer = Buffer.allocUnsafe(Number(opened.size) + 1);
+      let length = 0;
+      while (length < buffer.length) {
+        const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
+        if (!bytesRead) break;
+        length += bytesRead;
+      }
+      const after = await handle.stat({ bigint: true });
+      await this.#recheckWriteLocation(location);
+      const current = await this.#writableEntry(location);
+      if (!current || !sameFile(opened, after) || !sameFile(after, current) || BigInt(length) !== after.size) throw fileConflict();
+      const bytes = buffer.subarray(0, length), version = fileVersion(bytes);
+      if (expectedVersion && version !== expectedVersion) throw fileConflict();
+      return { ...editableText(bytes), version, info: current };
+    } finally { await handle.close(); }
+  }
+
+  async editFile(id: string, path: string) {
+    const location = await this.#writeLocation(id, path);
+    const { text, version } = await this.#editSnapshot(location);
+    return { path: location.rel, text, version, workspaceId: id };
+  }
+
+  async #mutateFiles<T>(id: string, mutate: () => Promise<T>): Promise<T> {
+    const pending = (this.#fileWrites.get(id) ?? Promise.resolve()).then(mutate);
+    const settled = pending.then(() => {}, () => {});
+    this.#fileWrites.set(id, settled);
+    try { return await pending; }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'EEXIST') throw fileExists();
+      if (code === 'ENOTEMPTY') throw fileProblem(409, 'DIRECTORY_NOT_EMPTY', 'The directory must be empty before deletion.');
+      if (code === 'EACCES' || code === 'EPERM' || code === 'EROFS' || code === 'ELOOP') throw unsafeFilePath();
+      if (noEntry(error as NodeJS.ErrnoException)) throw problem('File or parent directory not found', 404);
+      if (code === 'ENAMETOOLONG' || code === 'EINVAL') throw problem('Invalid project-relative path');
+      throw error;
+    } finally { if (this.#fileWrites.get(id) === settled) this.#fileWrites.delete(id); }
+  }
+
+  async saveFile(id: string, { path, text, version }: { path: string; text: string; version: string }) {
+    if (typeof text !== 'string' || !text.isWellFormed() || text.includes('\r') || textControls.test(text)
+      || typeof version !== 'string' || !/^[a-f0-9]{64}$/.test(version)) throw problem('Expected LF text and a file version');
+    if (text.length > MAX_VIEW_BYTES) throw fileTooLarge();
+    checkTextLines(text);
+    return this.#mutateFiles(id, async () => {
+      const location = await this.#writeLocation(id, path).catch(error => { if (error.statusCode === 404) throw fileConflict(); throw error; });
+      const before = await this.#editSnapshot(location, version).catch(error => { if (noEntry(error)) throw fileConflict(); throw error; });
+      const content = text.replaceAll('\n', before.newline);
+      const encoded = Buffer.from(content, before.encoding === 'utf-8' ? 'utf8' : 'utf16le');
+      if (before.encoding === 'utf-16be') encoded.swap16();
+      const bytes = Buffer.concat([before.bom, encoded]);
+      if (bytes.length > MAX_VIEW_BYTES) throw fileTooLarge();
+      await access(location.target, constants.W_OK).catch(error => { if (noEntry(error)) throw fileConflict(); throw error; });
+      const savedVersion = fileVersion(bytes);
+      if (savedVersion === version) return { path: location.rel, version };
+
+      const temporary = join(location.parent, '.codex-web-save-' + randomUUID() + '.tmp');
+      const handle = await open(temporary, 'wx', 0o600);
+      let tempInfo: BigIntStats | undefined, replaced = false;
+      try {
+        tempInfo = await handle.stat({ bigint: true });
+        await handle.writeFile(bytes);
+        await handle.chmod(Number(before.info.mode & 0o777n));
+        await handle.sync();
+        const writtenTemp = await handle.stat({ bigint: true });
+        const current = await this.#editSnapshot(location, version).catch(error => { if (noEntry(error)) throw fileConflict(); throw error; });
+        const currentTemp = await statEntry(temporary);
+        if (!sameFile(before.info, current.info)) throw fileConflict();
+        if (!currentTemp?.isFile() || currentTemp.nlink !== 1n || !sameFile(currentTemp, writtenTemp)) throw unsafeFilePath();
+        // The version is rechecked before rename; Node has no atomic filesystem compare-and-swap.
+        await rename(temporary, location.target).catch(error => { if (noEntry(error)) throw fileConflict(); throw error; });
+        replaced = true;
+        return { path: location.rel, version: savedVersion };
+      } finally {
+        if (!replaced && tempInfo) {
+          try {
+            await this.#recheckWriteLocation(location);
+            const current = await statEntry(temporary);
+            if (current?.isFile() && sameEntry(current, tempInfo)) await unlink(temporary);
+          } catch { /* Leave a path whose identity can no longer be established untouched. */ }
+        }
+        await handle.close().catch(() => {});
+      }
+    });
+  }
+
+  async createFileEntry(id: string, { directory, name, type }: { directory: string; name: string; type: EntryType }) {
+    const parent = directory === '.' ? '' : this.#writableRelative(directory);
+    if (type !== 'directory' && type !== 'file') throw problem('Invalid entry type');
+    return this.#mutateFiles(id, async () => {
+      const location = await this.#writeLocation(id, this.#newEntryPath(parent, name));
+      await this.#recheckWriteLocation(location);
+      if (type === 'directory') await mkdir(location.target);
+      else await (await open(location.target, 'wx')).close();
+      return { path: location.rel, type };
+    });
+  }
+
+  async renameFileEntry(id: string, { path, name }: { path: string; name: string }) {
+    return this.#mutateFiles(id, async () => {
+      const location = await this.#writeLocation(id, path);
+      const destination = await this.#writeLocation(id, this.#newEntryPath(location.rel.split('/').slice(0, -1).join('/'), name));
+      await this.#recheckWriteLocation(location);
+      const info = await this.#writableEntry(location);
+      if (!info) throw problem('File not found', 404);
+      if (await statEntry(destination.target)) throw fileExists();
+      await rename(location.target, destination.target);
+      return { path: destination.rel, type: info.isDirectory() ? 'directory' : 'file' };
+    });
+  }
+
+  async deleteFileEntry(id: string, path: string) {
+    return this.#mutateFiles(id, async () => {
+      const location = await this.#writeLocation(id, path);
+      await this.#recheckWriteLocation(location);
+      const info = await this.#writableEntry(location);
+      if (!info) throw problem('File not found', 404);
+      if (info.isDirectory()) await rmdir(location.target);
+      else await unlink(location.target);
+      return { path: location.rel };
+    });
+  }
+
   #checkVisible(rel:string){if(sensitivePath(rel))throw problem('Sensitive file is not readable',403);}
   async #readBounded(path:string,maxBytes:number){const handle=await open(path,'r');try{const bytes=Buffer.allocUnsafe(maxBytes+1);const {bytesRead}=await handle.read(bytes,0,bytes.length,0);return bytes.subarray(0,bytesRead);}finally{await handle.close();}}
   async readReportFile(id:string,path:string,maxBytes:number){const {project,target,rel}=await this.#safePath(id,path,true);this.#checkVisible(rel);const info=await lstat(target);if(info.size>maxBytes)throw problem('Report exceeds size limit',413);const bytes=await this.#readBounded(target,maxBytes);if(bytes.length>maxBytes)throw problem('Report exceeds size limit',413);return {path:rel,bytes,mtimeMs:info.mtimeMs};}
 
   async #revision(projectPath: string) { try { return (await git(projectPath,['rev-parse','HEAD'])).trim(); } catch { return null; } }
 
-  async gitFiles(id: string, staged = false) {
-    const { project, entries } = await this.gitStatus(id); const files=[];
-    const changed=entries.map(entry=>{const selected=staged?entry.index:entry.worktree;return {...entry,status:entry.index==='?'?(staged?'unchanged':'untracked'):selected.trim()?selected:'unchanged'};}).filter(entry=>entry.status!=='unchanged');
+  async #changedFileTarget(id:string,root:string,repository:string,rel:string) {
+    const {target}=await this.#safePath(id,repository?repository+'/'+rel:rel,true);
+    if(!inside(root,target))throw problem('Path escapes repository',403);
+    return target;
+  }
+
+  async gitFiles(id: string, staged = false, repository = '') {
+    const project=await this.#gitWorktree(id,repository),entries=await this.#gitStatusAt(project.path),files=[];
+    const changed=entries.map(entry=>{const selected=staged?entry.index:entry.worktree;return {...entry,status:entry.index==='?'?(staged?'unchanged':'untracked'):selected.trim()?selected:'unchanged'};}).filter(entry=>entry.status!=='unchanged'&&!this.#sensitiveHistoryPath(entry.path)&&(!entry.originalPath||!this.#sensitiveHistoryPath(entry.originalPath)));
     const stats=changed.some(entry=>entry.status!=='untracked')?parseNumstat((await git(project.path,['diff','--numstat','-z','-M','--no-ext-diff','--no-textconv','--no-color',...(staged?['--cached']:[]),'--'])).split('\0')):new Map();
     for (const entry of changed) {
-      const {status,path}=entry; let added=0, deleted=0, binary=false;
-      if (status === 'untracked') { const content=await this.readFile(id,path); binary=content.binary; if (!binary) added=content.text.split('\n').length-(content.text.endsWith('\n')?1:0); }
+      const {status,path}=entry;
+      // Git reports untracked embedded repositories as slash-terminated directory entries.
+      if (status === 'untracked' && path.endsWith('/')) continue;
+      let added=0, deleted=0, binary=false;
+      if (status === 'untracked') {
+        const target=await this.#changedFileTarget(id,project.path,repository,path).catch((error:any)=>{
+          if(error.code==='PROJECT_ERROR'&&[400,403,404].includes(error.statusCode))return null;
+          throw error;
+        });
+        if(target){const content=await this.#readFileContent(target,path);binary=content.binary;if(!binary)added=content.text.split('\n').length-(content.text.endsWith('\n')?1:0);}
+      }
       else {const stat=stats.get(path);if(stat){({added,deleted,binary}=stat);}}
       files.push({path, ...(entry.originalPath?{oldPath:entry.originalPath}:{}), status: status === 'R' ? 'renamed' : status, added, deleted, binary});
     }
     return { files, revision: await this.#revision(project.path) };
   }
 
-  async gitPatch(id: string, path: string, staged = false) {
-    const { project, rel } = await this.#safeGitPath(id,path);
-    const status=await this.gitStatus(id); const untracked=!staged&&status.entries.some(e=>e.path===rel&&e.index==='?');
-    if (untracked) {
-      const {target}=await this.#safePath(id,rel,true);this.#checkVisible(rel);const info=await lstat(target);if(info.size>MAX_PATCH_BYTES)throw problem('Patch exceeds 5 MiB',413);const bytes=await this.#readBounded(target,MAX_PATCH_BYTES);if(bytes.subarray(0,8192).includes(0))return '';let text:string;try{text=new TextDecoder('utf-8',{fatal:true}).decode(bytes);}catch{return '';}const finalNewline=text.endsWith('\n');const lines=text.split('\n');if(finalNewline)lines.pop();const body=lines.map(line=>`+${line}`).join('\n');return `diff --git a/${rel} b/${rel}\nnew file mode 100644\n--- /dev/null\n+++ b/${rel}\n@@ -0,0 +1,${lines.length} @@\n${body}${finalNewline?'\n':'\n\\ No newline at end of file\n'}`;
-    }
-    const patch=await git(project.path,['diff','--no-ext-diff','--no-textconv','--no-color',...(staged?['--cached']:[]),'--',':(literal)'+rel],30_000,MAX_PATCH_BYTES+1);if(Buffer.byteLength(patch)>MAX_PATCH_BYTES)throw problem('Patch exceeds 5 MiB',413);return patch;
+  async gitPatch(id: string, path: string, staged = false, repository = '') {
+    const project=await this.#gitWorktree(id,repository),rel=this.#historyPath(path);
+    return this.#gitPatchAt(id,project.path,repository,rel,staged);
   }
 
-  async gitFileDiff(id: string, path: string, staged = false) {
-    const rel = this.#historyPath(path);
+  async #gitPatchAt(id:string,root:string,repository:string,rel:string,staged:boolean) {
+    await this.#safeGitPath(root,rel);
+    const entry=(await this.#gitStatusAt(root)).find(e=>e.path===rel);
+    const untracked=!staged&&entry?.index==='?';
+    if (untracked) {
+      const target=await this.#changedFileTarget(id,root,repository,rel);const info=await lstat(target);if(info.size>MAX_PATCH_BYTES)throw problem('Patch exceeds 5 MiB',413);const bytes=await this.#readBounded(target,MAX_PATCH_BYTES);if(bytes.subarray(0,8192).includes(0))return '';let text:string;try{text=new TextDecoder('utf-8',{fatal:true}).decode(bytes);}catch{return '';}const finalNewline=text.endsWith('\n');const lines=text.split('\n');if(finalNewline)lines.pop();const body=lines.map(line=>`+${line}`).join('\n');return `diff --git a/${rel} b/${rel}\nnew file mode 100644\n--- /dev/null\n+++ b/${rel}\n@@ -0,0 +1,${lines.length} @@\n${body}${finalNewline?'\n':'\n\\ No newline at end of file\n'}`;
+    }
+    const paths=[':(literal)'+rel];
+    if(entry?.originalPath&&/[RC]/.test(staged?entry.index:entry.worktree))paths.push(':(literal)'+this.#historyPath(entry.originalPath));
+    const patch=await git(root,['diff','--no-ext-diff','--no-textconv','--no-color',...(staged?['--cached']:[]),'--',...paths],30_000,MAX_PATCH_BYTES+1);if(Buffer.byteLength(patch)>MAX_PATCH_BYTES)throw problem('Patch exceeds 5 MiB',413);return patch;
+  }
+
+  async gitFileDiff(id: string, path: string, staged = false, repository = '') {
+    const rel=this.#historyPath(path),project=await this.#gitWorktree(id,repository);
     if (imagePath(rel)) {
-      const {project,entries} = await this.gitStatus(id);
+      const entries=await this.#gitStatusAt(project.path);
       const entry = entries.find(item => item.path === rel), code = entry && (staged ? entry.index : entry.worktree);
       if (!entry || !code?.trim() || (staged && code === '?')) throw problem('Path is not a changed file');
       const head = await this.#revision(project.path);
       const oldPath = /[RC]/.test(code) && entry.originalPath ? this.#historyPath(entry.originalPath) : rel;
       return {path:rel,staged,revision:head,images:{
         before: code === 'A' || code === '?' || (staged && !head) ? null : {path:oldPath,revision:staged ? head : 'index'},
-        after: code === 'D' ? null : {path:rel,...(staged ? {revision:'index'} : {})},
+        after: code === 'D' ? null : staged ? {path:rel,revision:'index'} : {path:repository?repository+'/'+rel:rel},
       }};
     }
-    const { project } = await this.#safeGitPath(id,rel); const patch=await this.gitPatch(id,rel,staged);
+    const patch=await this.#gitPatchAt(id,project.path,repository,rel,staged);
     return parsePatch(rel,patch,{staged,revision:await this.#revision(project.path)});
   }
 

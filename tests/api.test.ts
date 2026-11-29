@@ -112,7 +112,7 @@ test('fork API enforces authentication, strict body and native project associati
     const root=join(dir,'work');await mkdir(root);
     const projects=new Projects(root),project=await projects.create({name:'Fork project',folderName:'fork-project'});
     const dataDir=join(dir,'data');await initializeAuth(dataDir,'fork-api-password-long');
-    app=await buildServer({dataDir,origin:'http://localhost:3000',projects,runtime});
+    app=await buildServer({dataDir,origin:'http://localhost:3000',projects,runtime});runtime.setViewerCount(1); // This HTTP fixture represents a visible client.
     await (runtime as any).call('fixture/native-thread',{threadId:'source',status:{type:'notLoaded'},thread:{cwd:project.path,turns:[{id:'first',status:'completed',items:[]}]}});
     const payload={lastTurnId:'first',clientRequestId:'fork-api-request-1'},url='/api/sessions/source/fork';
     const csrf=await app.inject({url:'/api/auth/session',headers:{host:'localhost:3000'}});
@@ -164,7 +164,7 @@ test('authenticated project/session routes keep cwd server-owned and SSE closes 
   const picture=await sharp({create:{width:1200,height:800,channels:3,background:'#89cdb1'}}).png().toBuffer();
   let imageReads=0;
   Object.assign(runtime, {
-    ...nativeProjects(dir),
+    ...nativeProjects(dir),setViewerCount:()=>{},touch:()=>{},isRunning:()=>true,background:async(work:()=>Promise<any>)=>work(),
     create: async (input: any) => { created = input; return {threadId:'thread-1',status:'idle'}; },
     saveModelDefaults: async (cwd:string,model:string,effort:string,expectedVersion:string) => {modelDefaults={cwd,model,effort,expectedVersion};return {model,effort,effectiveModel:model,effectiveEffort:effort};},
     list: async (_cursor:string,archived=false) => {archiveFilter=archived;return { data:[{id:'thread-1',cwd:created?.cwd}],nextCursor:null };},

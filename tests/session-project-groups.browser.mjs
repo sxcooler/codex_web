@@ -14,7 +14,7 @@ const rows=[
  {id:'external',name:'真实未注册项目任务',cwd:'C:/external/External',projectId:null,gitInfo:null,metadata:{project_path:null}},
  {id:'git',name:'临时根下真实仓库任务',cwd:desktopRoot+'/2026-10-07/git-task',...desktop,gitInfo:{branch:'main'}},
  {id:'alias',name:'同一注册项目另一个任务',cwd:'c:/work/known/'},
- {id:'poemap',name:'poemap随机录像验证与后续工作',cwd:'\\\\?\\C:\\work\\sample-project',projectId:null,metadata:{project_path:'C:/work/sample-project'}},
+ {id:'sample-task',name:'poemap随机录像验证与后续工作',cwd:'\\\\?\\C:\\work\\sample-project',projectId:null,metadata:{project_path:'C:/work/sample-project'}},
  {id:'ponytail',name:'Ponytail 历史会话',cwd:'C:/work/sample-project',projectId:null},
  {id:'502',name:'codex_web 历史会话',cwd:desktopRoot+'/2026-10-11/502',projectId:'native-web',metadata:{project_path:null}},
 ].map((row,index)=>({...row,createdAt:100-index,updatedAt:100-index}));

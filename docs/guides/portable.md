@@ -66,6 +66,14 @@ CLI 安装与账户登录分开；安装成功不表示已登录，按官方登�
 
 完整数据备份与迁移见 [部署指南](deployment.md#备份升级与回滚)。分享给别人时发送原始发布压缩包，**不要重新压缩已经使用过的目录**。
 
+### 从 0.1.10 升级到 0.1.11
+
+本版更新了编辑器和附件处理所需的运行依赖。Windows x64 下载 `codex-web-0.1.11-win-x64.zip`，Linux x64 glibc 下载 `codex-web-0.1.11-linux-x64.tar.gz`，用同一发布页的 `SHA256SUMS.txt` 核对文件。应用更新 ZIP 仅适用于运行环境指纹匹配的同平台安装。
+
+1. 等待活动任务结束，停止旧实例，用 `Status.cmd` 或 `bash Status.sh` 确认已停止。若旧版提示有中断的更新，先按该版本的恢复流程处理。
+2. 完整备份旧安装的 `.local/web`，包括配置、认证、数据库及附件。将新版完整包解压到空目录，把备份复制到新安装的 `.local/web`，保留原权限。外部项目和 Codex CLI 可以继续使用原位置。
+3. 从新版目录启动，使用原密码登录，检查项目与附件。若使用自启动且安装目录发生变化，更新启动项路径。保留旧安装和停止时的备份，直到核验完成。
+
 **0.1.8 增量包仅用于运行环境指纹相同、安装文件校验通过的同平台官方便携安装。0.1.8 沿用 0.1.7 的运行依赖、固定 Node 24.20.0 和运行环境指纹算法；本轮验证对象为官方 0.1.7 完整包自身更新器。发布结果与证据范围见 [0.1.8 发布验收](../verification/2026-10-14-release-018.md) 和版本发布页。更早版本本轮未验证直接升级；开发源码目录、跨平台和修改过运行依赖的安装，请使用 0.1.8 完整包迁移。**
 
 新发布流程额外生成 `codex-web-版本-win-x64-update.zip` / `codex-web-版本-linux-x64-update.zip` 应用更新包。它们不包含 Node、node_modules 和用户数据；下载对应平台的更新包及发布页 SHA256 后，在安装目录运行：
@@ -80,7 +88,9 @@ CLI 安装与账户登录分开；安装成功不表示已登录，按官方登�
 bash Update.sh /path/to/codex-web-版本-linux-x64-update.zip 发布页中的64位SHA256
 ```
 
-运行环境不兼容或安装文件被修改时拒绝更新，改用完整包迁移。更新前结束活动任务与待处理交互；更新器验证当前实例后正常停止，更新应用文件、清除旧版已淘汰文件并验证启动，保留更新前的运行/停止状态。`.local` 和外部项目不覆盖，自启动根目录不移动。更新备份保留在 `.local/updates/backup-*`；只备份应用文件，不等于完整用户数据备份。
+运行环境不兼容或安装文件被修改时拒绝更新，改用完整包迁移。更新前结束活动任务与待处理交互。更新器核实当前实例并确认原 Web 进程退出后，替换应用文件、清除旧版已淘汰文件并验证启动，保留更新前的运行或停止状态。用户配置和外部项目留在原处，自启动仍指向原安装目录。应用文件备份保存在 `.local/updates/backup-*`，用户数据应另行备份。
+
+首次升级到支持停机身份核验的版本时，旧安装里的 Update 入口仍会执行旧更新器。要在这一次升级也使用新的核验流程，先核对新版应用更新 ZIP 的 SHA-256，将它解压到安装目录以外。用旧安装的 `runtime/node.exe`（Linux 为 `runtime/node`）运行解压后的 `scripts/update-portable.ts 更新ZIP SHA256 --root 旧安装目录`。若旧安装已有中断更新，应先完成那次恢复，其保存的恢复程序沿用创建它的版本。
 
 中断后再次启动会提示恢复，执行 `Update.cmd --recover` / `bash Update.sh --recover`。恢复会保留备份；不要手动删除 `pending.json` 或更新锁来跳过恢复。启动失败会尝试恢复旧应用；恢复失败保留记录并报错，不谎报成功。数据格式迁移不兼容的版本应使用完整包和单独备份方案。
 
@@ -119,23 +129,23 @@ Linux 同样可传 `--node-binary /path/to/node`。Linux tar.gz 保留启动脚�
 
 ## 验证发布包
 
-解压到全新测试目录后可运行产物检查（会在该测试目录创建配置和测试数据）：
+核对完整包和同平台应用更新 ZIP 的发布 SHA-256 后，将完整包解压到尚无 `.local` 的全新测试目录。从打包时的 Git 提交运行以下命令，产物检查会在测试目录创建配置和测试数据。
 
 ```powershell
 $env:PORTABLE_TEST_DIR = 'C:\temp\fresh-release'
 $env:PORTABLE_TEST_CODEX = 'C:\path\to\codex.exe'
-node --test tests/portable-package.test.ts
+$env:PORTABLE_TEST_UPDATE = 'C:\temp\codex-web-版本-win-x64-update.zip'
+npm run test:platform:portable
 ```
 
-`PORTABLE_TEST_CODEX` 指向已有的独立 CLI，检测仅执行 `--version`。检查会校验清单、清空子进程的 Node 搜索路径、检查端口冲突，并用隔离的测试密码启动和登录；不会调用模型。普通 `npm test` 会跳过这项需要真实产物的检查。
+三个变量均使用绝对路径。`PORTABLE_TEST_CODEX` 指向已有的独立 CLI，检测仅执行 `--version`。专项检查对照当前 Git 提交验证清单，用包内 Node 和隔离的测试密码启动和登录，再执行同版本在线更新，验证重启及配置和认证文件逐字节保留。普通 `npm test` 在未设置 `PORTABLE_TEST_DIR` 时跳过产物用例。
 
-Linux 对应命令（必须使用新解压、尚无 `.local` 的目录）：
+Linux 上以同样方式设置路径并运行专项。
 
 ```sh
 PORTABLE_TEST_DIR=/tmp/fresh-release PORTABLE_TEST_CODEX="$HOME/.local/bin/codex" \
-  node --test tests/portable-package.test.ts
+  PORTABLE_TEST_UPDATE=/tmp/codex-web-版本-linux-x64-update.zip \
+  npm run test:platform:portable
 ```
 
-Linux 检查直接运行包内 `Start.sh`，验证启动脚本在含空格的解压路径下可用，并在检查结束时停止服务。
-
-设置 `PORTABLE_TEST_UPDATE` 为对应应用更新 ZIP 的绝对路径，可在同一检查中追加已运行实例的升级、重启与配置/认证数据保留验证。
+Linux 检查直接运行包内 `Start.sh`。可将解压目录命名为带空格的路径来覆盖该启动场景。检查结束时停止测试服务；重跑时重新解压到全新目录。

@@ -11,17 +11,19 @@ export async function retainWriterLease(home:string,threadId:string):Promise<Wri
  if(process.platform!=='win32'||typeof home!=='string'||!isAbsolute(home)||!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(threadId))throw Error('WRITER_CHECK_UNSUPPORTED: Windows, absolute CODEX_HOME and UUID thread identifier are required');
  const directory=join(home,'thread-writer-locks'),coordination=join(directory,'.coordination.lock');
  const child=spawn('powershell.exe',['-NoProfile','-ExecutionPolicy','Bypass','-File',fileURLToPath(new URL('./writer-lease.ps1',import.meta.url))],{windowsHide:true,stdio:['pipe','pipe','pipe']});
- let stopped=false,closing:Promise<void>|undefined,stderr='',failure:Error|undefined;
+ let stopped=false,exited=false,closing:Promise<void>|undefined,stderr='',failure:Error|undefined;
  const waiting=new Set<ReturnType<typeof Promise.withResolvers<any>>>(),queue:ReturnType<typeof Promise.withResolvers<any>>[]=[];
  const fail=(error:Error)=>{failure??=error;stopped=true;for(const pending of waiting)pending.reject(failure);};
  const ended=new Promise<void>(resolve=>child.once('close',(code,signal)=>{
+  exited=true;
   if(!closing||code!==0)fail(Error(`Writer check exited (code ${code}, signal ${signal})${stderr?': '+stderr:''}`));
   stopped=true;for(const pending of waiting)pending.reject(failure??Error('Writer check stopped'));resolve();
  }));
  child.on('error',error=>fail(new Error(error.message.slice(0,1024),{cause:error})));
  child.stdin.on('error',error=>{fail(new Error(error.message.slice(0,1024),{cause:error}));void close().catch(()=>{});});child.stderr.on('data',chunk=>{stderr=(stderr+chunk.toString()).slice(0,2048);});
  createInterface({input:child.stdout}).on('line',line=>{const pending=queue.shift();if(!pending)return;try{pending.resolve(JSON.parse(line));}catch{pending.reject(Error('WRITER_CHECK_INVALID'));}});
- const close=()=>closing??=Promise.resolve().then(async()=>{
+ // Preserve the first failure; cleanup retries need this helper's confirmed exit.
+ const close=()=>exited&&closing?Promise.resolve():closing??=Promise.resolve().then(async()=>{
   clearTimeout(lifetime);child.stdin.end();
   const deadline=setTimeout(()=>{failure??=Error('Writer check did not close within 1000ms');child.kill();},1000);deadline.unref();
   try{await ended;if(failure)throw failure;}finally{clearTimeout(deadline);}

@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {cacheEntry,loadPanelState,openPanelFile,savePanelState,type StorageLike} from '../src/web/panelState.ts';
 
-const complete={tab:'files' as const,files:{collapsed:false,directory:'docs',path:'docs/readme.md',fragment:'',back:[],forward:[],recent:['docs/readme.md'],mode:'source' as const,listScroll:18,previewScroll:19,contentScroll:20},changes:{collapsed:false,staged:true,path:'a.ts',split:true,listScroll:7,previewScroll:8,contentScroll:9},history:{repository:'sdk',listCollapsed:false,filesCollapsed:false,filesScroll:0,ref:'all',commit:'abc',parent:'def',path:'old.ts',scroll:31,listScroll:120,pages:2}};
+const legacyChanges={collapsed:false,staged:true,path:'a.ts',split:true,listScroll:7,contentScroll:9};
+const complete={tab:'files' as const,files:{collapsed:false,directory:'docs',path:'docs/readme.md',fragment:'',back:[],forward:[],recent:['docs/readme.md'],mode:'source' as const,listScroll:18,contentScroll:20},history:{repository:'sdk',listCollapsed:false,filesCollapsed:false,filesScroll:0,ref:'all',commit:'abc',parent:'def',path:'old.ts',scroll:31,listScroll:120,pages:2,uncommitted:false,changes:legacyChanges}};
 
 test('history repository defaults to main for old state and survives project reload',()=>{
  const values=new Map<string,string>(),storage:StorageLike={getItem:key=>values.get(key)??null,setItem:(key,value)=>{values.set(key,value);}};
@@ -18,13 +19,35 @@ test('history repository defaults to main for old state and survives project rel
 test('project panel state is isolated and only lightweight fields are persisted',()=>{
  const values=new Map<string,string>(),storage:StorageLike={getItem:key=>values.get(key)??null,setItem:(key,value)=>{values.set(key,value);}};
  savePanelState(storage,'one',complete);
- assert.equal(loadPanelState(storage,'two').tab,'changes');
+ assert.equal(loadPanelState(storage,'two').tab,'history');
  assert.deepEqual(loadPanelState(storage,'one'),complete);
  assert.equal(values.get('codex.project-panel.one')?.includes('content":"'),false);
 });
-test('invalid persisted panel state safely falls back',()=>{const storage:StorageLike={getItem:()=>'{bad',setItem:()=>{}};assert.equal(loadPanelState(storage,'one').tab,'changes');});
-test('malformed nested fields are normalized',()=>{const storage:StorageLike={getItem:()=>JSON.stringify({tab:'files',files:{directory:7,mode:'wrong',back:[null,{},7],forward:'bad',recent:[null,7]}}),setItem:()=>{}};assert.deepEqual(loadPanelState(storage,'one').files,{collapsed:false,directory:'',path:'',fragment:'',back:[],forward:[],recent:[],mode:'preview',listScroll:0,previewScroll:0,contentScroll:0});});
-test('blocked storage does not crash reads or writes',()=>{const storage:StorageLike={getItem:()=>{throw Error('blocked');},setItem:()=>{throw Error('blocked');}};assert.equal(loadPanelState(storage,'one').tab,'changes');assert.doesNotThrow(()=>savePanelState(storage,'one',complete));});
+test('legacy preview scroll is dropped while list, content and Git history positions survive',()=>{
+ const values=new Map<string,string>(),storage:StorageLike={getItem:key=>values.get(key)??null,setItem:(key,value)=>{values.set(key,value);}},key='codex.project-panel.old';
+ storage.setItem(key,JSON.stringify({...complete,files:{...complete.files,previewScroll:19},changes:{...legacyChanges,previewScroll:8}}));
+ const state=loadPanelState(storage,'old');
+ assert.deepEqual(state,complete);
+ savePanelState(storage,'old',state);
+ assert.equal(values.get(key)?.includes('previewScroll'),false);
+});
+test('legacy Changes opens main worktree history and preserves commit and file browsing preferences',()=>{
+ const storage:StorageLike={getItem:()=>JSON.stringify({...complete,tab:'changes',history:{...complete.history,repository:'',uncommitted:undefined,changes:undefined},changes:legacyChanges}),setItem:()=>{}};
+ assert.deepEqual(loadPanelState(storage,'old'),{...complete,tab:'history',history:{...complete.history,repository:'',uncommitted:true}});
+});
+test('legacy Changes stays on main even when the old History was on a nested repository',()=>{
+ const history={...complete.history,uncommitted:undefined,changes:undefined,listCollapsed:true,filesCollapsed:true};
+ const storage=(tab:string):StorageLike=>({getItem:()=>JSON.stringify({...complete,tab,history,changes:legacyChanges}),setItem:()=>{}});
+ const migrated=loadPanelState(storage('changes'),'old');
+ assert.equal(migrated.tab,'history');
+ assert.deepEqual(migrated.history,{repository:'',ref:'HEAD',commit:'',parent:'',path:'',scroll:0,listScroll:0,pages:1,filesScroll:0,listCollapsed:true,filesCollapsed:true,uncommitted:true,changes:legacyChanges});
+ const savedHistory=loadPanelState(storage('history'),'old').history;
+ assert.deepEqual([savedHistory.repository,savedHistory.ref,savedHistory.commit,savedHistory.path],['sdk','all','abc','old.ts']);
+ assert.equal(savedHistory.changes.path,'');
+});
+test('invalid persisted panel state safely falls back',()=>{const storage:StorageLike={getItem:()=>'{bad',setItem:()=>{}};assert.equal(loadPanelState(storage,'one').tab,'history');});
+test('malformed nested fields are normalized',()=>{const storage:StorageLike={getItem:()=>JSON.stringify({tab:'files',files:{directory:7,mode:'wrong',back:[null,{},7],forward:'bad',recent:[null,7]}}),setItem:()=>{}};assert.deepEqual(loadPanelState(storage,'one').files,{collapsed:false,directory:'',path:'',fragment:'',back:[],forward:[],recent:[],mode:'preview',listScroll:0,contentScroll:0});});
+test('blocked storage does not crash reads or writes',()=>{const storage:StorageLike={getItem:()=>{throw Error('blocked');},setItem:()=>{throw Error('blocked');}};assert.equal(loadPanelState(storage,'one').tab,'history');assert.doesNotThrow(()=>savePanelState(storage,'one',complete));});
 
 test('panel response cache evicts the oldest entry and refreshes recency',()=>{
  let cache:Record<string,number>={};
@@ -40,10 +63,11 @@ test('file navigation restores reading positions, branches after back and bounds
  const storage:StorageLike={getItem:()=>null,setItem:()=>{}};
  let state=openPanelFile(loadPanelState(storage,'one'),'docs/a.md','L12');
  state.files.mode='source';state.files.contentScroll=240;state.files.fragment='';
- state=openPanelFile(state,'other/b.md');
+ state=openPanelFile(state,'other/b.md');assert.equal(state.files.contentScroll,0);
+ state.files.listScroll=45;state.files.contentScroll=135;
  state=openPanelFile(state,'', '', 'back');
- assert.equal(state.files.path,'docs/a.md');assert.equal(state.files.directory,'docs');assert.equal(state.files.mode,'source');assert.equal(state.files.contentScroll,240);
- state=openPanelFile(state,'', '', 'forward');assert.equal(state.files.path,'other/b.md');
+ assert.equal(state.files.path,'docs/a.md');assert.equal(state.files.directory,'docs');assert.equal(state.files.mode,'source');assert.equal(state.files.contentScroll,240);assert.equal(state.files.listScroll,0);
+ state=openPanelFile(state,'', '', 'forward');assert.equal(state.files.path,'other/b.md');assert.equal(state.files.contentScroll,135);
  state=openPanelFile(state,'', '', 'back');state=openPanelFile(state,'docs/c.md');
  assert.deepEqual(state.files.forward,[]);assert.deepEqual(state.files.recent,['docs/c.md','docs/a.md','other/b.md']);
  state=openPanelFile(state,'docs/c.md','L3');assert.equal(state.files.back.length,1);assert.equal(state.files.fragment,'L3');
@@ -66,6 +90,6 @@ test('section collapse preferences survive storage and old settings default to e
  assert.deepEqual(loadPanelState(storage,'one'),state);
  assert.equal(loadPanelState(storage,'two').files.collapsed,false);
  storage.setItem('codex.project-panel.old',JSON.stringify(complete,(key,value)=>['collapsed','listCollapsed','filesCollapsed','filesScroll'].includes(key)?undefined:value));
- assert.equal(loadPanelState(storage,'old').changes.collapsed,false);
+ assert.equal(loadPanelState(storage,'old').history.changes.collapsed,false);
  assert.equal(loadPanelState(storage,'old').history.listCollapsed,false);
 });

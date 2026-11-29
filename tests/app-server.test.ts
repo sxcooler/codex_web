@@ -137,6 +137,18 @@ test('process exit rejects all pending calls and future calls', async (t) => {
   await assert.rejects(server.request('ready', {}), /closed|exited/i);
 });
 
+test('a transport failure cannot substitute for its owned child close confirmation',async t=>{
+ const server=start(t);await server.initialize();
+ const child=(server as any).child,emit=child.emit.bind(child),arrived=Promise.withResolvers<void>();let confirmation:any[]|undefined,confirmed=false;
+ t.mock.method(child,'emit',(event:string,...args:any[])=>{if(event==='close'){confirmation=args;arrived.resolve();return true;}return emit(event,...args);});
+ const exited=server.whenExited();void exited.then(()=>{confirmed=true;});
+ try{
+  await assert.rejects(server.request('malformed',{}),/JSON|protocol/i);await arrived.promise;
+  assert.equal(confirmed,false,'failure and kill do not confirm the owned process exit');
+  assert.strictEqual(server.whenExited(),exited);emit('close',...confirmation!);await exited;assert.equal(confirmed,true);
+ }finally{if(confirmation)emit('close',...confirmation);}
+});
+
 for (const method of ['malformed', 'invalid', 'oversize', 'invalidUtf8', 'partial', 'duplicate']) {
   test(`${method} frame fails pending calls without EventEmitter error crash`, async (t) => {
     const server = start(t, { maxMessageBytes: 512 });
@@ -205,11 +217,12 @@ test('close rejects pending calls and prevents stale approval responses', async 
   assert.throws(() => server.respond(0, {}), /closed|pending|stale/i);
 });
 
-test('close kills only its unresponsive child after the graceful deadline', { timeout: 8000 }, async (t) => {
+test('close waits for its unresponsive owned child to exit after the graceful deadline', { timeout: 9000 }, async (t) => {
   const server = start(t);
   await server.request('hang', {});
-  await assert.rejects(server.close(), /5.*(second|000)|shutdown.*timed out/i);
-  await (server as any).ended;
+  await server.close();
+  const child=(server as any).child;
+  assert.ok(child.exitCode!==null||child.signalCode!==null,'close succeeds only after owned child exit confirmation');
   await server.close();
 });
 
@@ -237,7 +250,7 @@ test('close has a bounded deadline when process close confirmation never arrives
   try {
     await Promise.race([
       assert.rejects(server.close(), /shutdown.*timed out/i),
-      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('shutdown deadline did not settle close')), 6500); }),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('shutdown deadline did not settle close')), 8500); }),
     ]);
   } finally { clearTimeout(timer); confirmation.resolve(); }
 });

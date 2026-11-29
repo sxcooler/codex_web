@@ -5,7 +5,10 @@ import {extensionPlugin,extensionsFixture} from './extensions-fixture.ts';
 const account='a'.repeat(64);
 const field=(value:string|boolean|null,extra:Record<string,unknown>={})=>({userValue:value,effectiveValue:value,origin:{type:'user'},writable:true,reason:null,...extra});
 async function setup(page:Page){
- await page.addInitScript(()=>{window.EventSource=class extends EventTarget{constructor(){super();queueMicrotask(()=>this.dispatchEvent(new Event('ready')));}close(){}} as any;});
+ await page.addInitScript(()=>{window.EventSource=class extends EventTarget{
+  constructor(){super();(window as any).settingsEvents=this;queueMicrotask(()=>this.dispatchEvent(new MessageEvent('ready',{data:'{"instance":"settings-fixture","projectCatalog":0,"sessions":0,"usage":0}'})));}
+  close(){if((window as any).settingsEvents===this)delete (window as any).settingsEvents;}
+ } as any;});
  let version=1,fail=false,usage:any={accountId:account,updatedAt:Date.now(),rateLimits:{limitId:'codex',primary:{usedPercent:20,windowDurationMins:300,resetsAt:1800000000},secondary:{usedPercent:62,windowDurationMins:10080,resetsAt:1800000000},credits:{hasCredits:true,unlimited:false,balance:'62500'}},rateLimitsByLimitId:null,rateLimitResetCredits:{availableCount:'1',credits:[]},resetSupported:false};
  const fields:any={model:field('model-a'),model_reasoning_effort:field('high'),approval_policy:field('on-request'),approvals_reviewer:field('auto_review'),sandbox_mode:field('workspace-write'),workspaceNetworkAccess:field(false),web_search:field('cached'),service_tier:field('default'),memoriesEnabled:field(null,{defaultValue:false}),generateMemories:field(null,{defaultValue:true}),useMemories:field(null,{defaultValue:true}),allowExternalMemory:field(null,{defaultValue:true})};
  const posts:any[]=[],errors:string[]=[];page.on('pageerror',e=>errors.push(e.message));page.on('console',message=>{if(message.type()==='error'&&!(fail&&message.text().includes('504')))errors.push(message.text());});
@@ -28,6 +31,9 @@ async function setup(page:Page){
  return {posts,errors,fields,fail:()=>fail=true,usage:(value:any)=>usage={...usage,...value,updatedAt:Date.now()}};
 }
 async function screenshot(page:Page,name:string){await mkdir('.local/settings-ux',{recursive:true});await page.screenshot({path:'.local/settings-ux/'+name+'.png'});}
+async function publishSessions(page:Page){
+ await page.evaluate(()=>(window as any).settingsEvents.dispatchEvent(new MessageEvent('sessions',{data:'{"revision":1,"generation":1}'})));
+}
 
 for(const width of [1440,390])for(const locale of ['zh-CN','en'])test(`empty reasoning effort choices are disabled and skipped by keyboard at ${width}px in ${locale}`,async({page})=>{
  const state=await setup(page);await page.setViewportSize({width,height:900});
@@ -62,12 +68,11 @@ for(const width of [1440,390])test(`settings switch thumb fits both states and c
 
 for(const width of [1440,390])test(`global errors can be dismissed without resizing or scrolling the session at ${width}px`,async({page})=>{
  const state=await setup(page);let failed=false;await page.setViewportSize({width,height:width===390?844:900});
- await page.addInitScript(()=>{window.EventSource=class extends EventTarget{constructor(){super();queueMicrotask(()=>this.dispatchEvent(new Event('ready')));}close(){}} as any;});
  await page.route('**/api/sessions?*',route=>route.fulfill(failed?{status:503,json:{error:'同步失败，需要人工检查。'.repeat(150)}}:{json:{data:[],nextCursor:null}}));
  await page.route('**/api/sessions/geometry',route=>route.fulfill({json:{thread:{id:'geometry',name:'布局回归',turns:[]},phase:'IDLE',activeTurnId:null,pending:[],epoch:'test',syncCursor:'test:0'}}));
  await page.goto('/sessions/geometry');const composer=page.getByRole('textbox',{name:'继续这个会话',exact:true});await expect(composer).toBeVisible();await composer.focus();
  const layout=()=>page.evaluate(()=>[document.documentElement,document.querySelector('.workspace-content')!,document.querySelector('.session-layout')!].map(el=>({height:el.clientHeight,scroll:el.scrollHeight,top:el.scrollTop})));
- const before=await layout();failed=true;await page.evaluate(()=>{window.dispatchEvent(new Event('offline'));window.dispatchEvent(new Event('online'));});await expect(page.getByRole('alert').filter({hasText:'最近会话同步失败'})).toBeVisible();
+ await expect(page.locator('[aria-label="刷新最近会话"]')).toBeEnabled();const before=await layout();failed=true;await publishSessions(page);await expect(page.getByRole('alert').filter({hasText:'最近会话同步失败'})).toBeVisible();
  const shown=await layout();console.log('notice geometry',width,{before,shown});await screenshot(page,`regression-notice-${width}`);expect.soft(shown).toEqual(before);
  await page.route('**/api/auth/logout',route=>route.fulfill({status:503,json:{error:'退出失败，请检查连接。'.repeat(150)}}));
  if(width===390)await page.getByRole('button',{name:'展开左侧栏',exact:true}).click();const logout=page.locator('.sidebar').getByRole('button',{name:/退出/});await logout.focus();await logout.press('Enter');await expect(page.getByRole('alert').filter({hasText:'退出失败'})).toBeVisible();if(width===390)await page.getByRole('button',{name:'收起左侧栏',exact:true}).click();
@@ -87,7 +92,7 @@ test('mobile drawer Tab cycle includes notification scrolling and dismiss while 
  const state=await setup(page);let failed=false;await page.setViewportSize({width:390,height:844});
  await page.route('**/api/sessions?*',route=>route.fulfill(failed?{status:503,json:{error:'同步失败，需要人工检查。'.repeat(150)}}:{json:{data:[],nextCursor:null}}));
  await page.goto('/');await page.getByRole('button',{name:'展开左侧栏',exact:true}).click();const previous=page.getByRole('link',{name:'＋ 新任务',exact:true});await expect(previous).toBeFocused();
- failed=true;await page.evaluate(()=>{window.dispatchEvent(new Event('offline'));window.dispatchEvent(new Event('online'));});await expect(page.getByRole('alert').filter({hasText:'最近会话同步失败'})).toBeVisible();
+ await expect(page.getByRole('button',{name:'刷新最近会话',exact:true})).toBeEnabled();failed=true;await publishSessions(page);await expect(page.getByRole('alert').filter({hasText:'最近会话同步失败'})).toBeVisible();
  const text=page.locator('.app-notification-text'),close=page.getByRole('button',{name:'关闭会话同步提醒',exact:true});let textReached=false,closeReached=false;
  for(let index=0;index<20;index++){await page.keyboard.press('Tab');textReached||=await text.evaluate(el=>el===document.activeElement);closeReached||=await close.evaluate(el=>el===document.activeElement);}
  expect.soft(textReached).toBe(true);expect(closeReached).toBe(true);

@@ -7,7 +7,7 @@ type PaneState={layout:Layout;total:number;mobile:boolean;mobileInput:boolean;dr
 const Context=createContext<PaneState>(null!);
 const visibilityKey='codex-web:panels:v1';
 export const usePanes=()=>useContext(Context);
-export function PaneLayout({children,className}:{children:ReactNode;className:string}) {
+export function PaneLayout({children,className,viewKey}:{children:ReactNode;className:string;viewKey?:string}) {
   const {t}=useLocale();
   const [composerCollapsed,setComposerCollapsed]=useState(()=>{try{const v=JSON.parse(localStorage.getItem(visibilityKey)??'null');return v?.version===1&&v.composerCollapsed===true;}catch{return false;}});
   const [layout,setLayout]=useState(()=>{try{return parseLayout(localStorage.getItem(layoutKey))??defaultLayout;}catch{return defaultLayout;}});
@@ -26,7 +26,12 @@ export function PaneLayout({children,className}:{children:ReactNode;className:st
   useEffect(()=>{const close=()=>setDrawer(null);window.addEventListener('popstate',close);return()=>window.removeEventListener('popstate',close);},[]);
   useEffect(()=>{
     const previous=lastDrawer.current;lastDrawer.current=drawer;
-    const frame=requestAnimationFrame(()=>{if(drawer)root.current?.querySelector<HTMLElement>(drawer==='left'?'.sidebar a[href],.sidebar button':'.git-panel button')?.focus();else if(previous)root.current?.querySelector<HTMLElement>('[data-panel-toggle="'+previous+'"]')?.focus();});
+    const frame=requestAnimationFrame(()=>{
+      if(drawer){
+        const panel=root.current?.querySelector(drawer==='left'?'.sidebar':'.git-panel');
+        if(panel&&!panel.contains(document.activeElement))panel.querySelector<HTMLElement>(drawer==='left'?'a[href],button':'button')?.focus();
+      }else if(previous)root.current?.querySelector<HTMLElement>('[data-panel-toggle="'+previous+'"]')?.focus();
+    });
     if(!drawer)return()=>cancelAnimationFrame(frame);
     const keyboard=(event:KeyboardEvent)=>{if(event.defaultPrevented||document.querySelector('dialog:modal'))return;if(event.key==='Escape'){event.preventDefault();setDrawer(null);}else if(event.key==='Tab'){
       const panel=root.current?.querySelector(drawer==='left'?'.sidebar':'.git-panel');
@@ -39,7 +44,7 @@ export function PaneLayout({children,className}:{children:ReactNode;className:st
   const toggle=useCallback((side:Side)=>{if(mobile)setDrawer(value=>value===side?null:side);else setShown(value=>({...value,[side]:!value[side]}));},[mobile]);
   const adjust=(side:Side,delta:number,base=current.current)=>{const next=resizeLayout(base,total,side,delta,rightVisible,leftVisible);current.current=next;setLayout(next);};
   const reset=()=>{current.current=defaultLayout;setLayout(defaultLayout);setShown({left:true,right:true});setDrawer(null);try{localStorage.removeItem(layoutKey);}catch{}};
-  return <Context.Provider value={{layout,total,mobile,mobileInput,drawer,leftVisible,rightVisible,rightAvailable,setRightAvailable,toggle,adjust,save,reset,composerCollapsed,setComposerCollapsed}}><AccountUsageProvider><div ref={root} className={className} data-left-open={leftVisible} data-right-open={rightVisible} data-drawer={drawer??''} style={{'--left-width':`${left}px`,'--right-width':`${right}px`} as CSSProperties}>{children}{mobile&&drawer?<button className="drawer-backdrop" aria-label={t('app.pane.close')} onClick={()=>setDrawer(null)}/>:null}</div></AccountUsageProvider></Context.Provider>;
+  return <Context.Provider value={{layout,total,mobile,mobileInput,drawer,leftVisible,rightVisible,rightAvailable,setRightAvailable,toggle,adjust,save,reset,composerCollapsed,setComposerCollapsed}}><AccountUsageProvider viewKey={viewKey}><div ref={root} className={className} data-left-open={leftVisible} data-right-open={rightVisible} data-drawer={drawer??''} style={{'--left-width':`${left}px`,'--right-width':`${right}px`} as CSSProperties}>{children}{mobile&&drawer?<button className="drawer-backdrop" aria-label={t('app.pane.close')} onClick={()=>setDrawer(null)}/>:null}</div></AccountUsageProvider></Context.Provider>;
 }
 export function PaneToolbar({children}:{children?:ReactNode}){
   const panes=usePanes(),{t}=useLocale();

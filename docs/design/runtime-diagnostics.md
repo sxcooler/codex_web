@@ -38,7 +38,7 @@
 
 PowerShell 直接调用 `start-server.ps1` 同样支持 `--diagnostics`，后台再加 `-Background`。启动输出会提示诊断已启用，托管实例状态入口显示 `diagnostics: on/off`。出现本次 PID 对应的 `start` 记录且每约 10 秒出现 `sample`，才能确认这份诊断已启用；历史日志存在不代表当前已启用。
 
-Windows 安全重启可用 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows/restart-server.ps1 -RequireIdle -Diagnostics` 显式为新实例启用诊断；仍执行桌面会话预检、90 秒延迟及实际执行时的空闲检查。不指定 `-Diagnostics` 时继承当前实例状态。安排成功后立即结束当前回复，稍后核实结果文件为 `success` 以及新实例诊断日志。
+Windows 安全重启可用 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows/restart-server.ps1 -RequireIdle -Diagnostics` 显式为新实例启用诊断。桌面会话预检通过后默认等待 5 秒，实际执行时再检查任务是否空闲。不指定 `-Diagnostics` 时继承当前实例状态。安排成功后立即结束当前回复，稍后核实结果文件为 `success` 以及新实例诊断日志。
 
 再次遇到读取超时，记下时间，尽量先保留 `diagnostics.jsonl` 和 `diagnostics.jsonl.1`，再决定是否重启。这些文件位于忽略的本地数据目录，不上传 GitHub。`start.pid` 是 Web Node 进程；`native_start.nativePid` 是它启动的 Codex 子进程。CPU 字段表示本次采样间隔内累计消耗的毫秒，不是百分比；与 `intervalMs` 对照判断负载。
 

@@ -20,7 +20,7 @@ async function fixture(t:any){
   const runtime=new Runtime({executable:process.execPath,args:[fileURLToPath(new URL('./fixtures/runtime-server.mjs',import.meta.url))],cwd:dir,idleMs:60_000});
   const projects=new Projects(root),[project]=await projects.list(),app=Fastify({ajv:{customOptions:{removeAdditional:false,coerceTypes:false}}});
   app.setErrorHandler((error:any,_request,reply)=>reply.code(error.statusCode??500).send({error:error.message,code:error.code}));
-  registerApi(app,{dataDir:dir,runtime,projects,authenticated:()=>()=>true});
+  registerApi(app,{dataDir:dir,runtime,projects,authenticated:()=>()=>true});runtime.setViewerCount(1); // This HTTP fixture represents a visible client.
   t.after(async()=>{await app.close();const rel=relative(evidence,dir);assert.ok(rel&&!rel.startsWith('..')&&!isAbsolute(rel));await rm(dir,{recursive:true,force:true});});
   const rpc=async(method:string,params:any={})=>(await (runtime as any).getServer()).request(method,params);
   return {app,runtime,projects,project,root,outside,rpc};

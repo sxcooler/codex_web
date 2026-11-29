@@ -146,6 +146,7 @@ test('Windows stop script never terminates unmanaged servers or unrelated Node p
     await copyFile(new URL('../scripts/windows/stop-server.ps1', import.meta.url), join(root, 'scripts/windows/stop-server.ps1'));
     await copyFile(new URL('../scripts/windows/common.ps1', import.meta.url), join(root, 'scripts/windows/common.ps1'));
     await copyFile(new URL('../scripts/server-control.ts', import.meta.url), join(root, 'scripts/server-control.ts'));
+    await copyFile(new URL('../scripts/managed-instance.ts', import.meta.url), join(root, 'scripts/managed-instance.ts'));
     await copyFile(new URL('../src/server/lifecycle.ts', import.meta.url), join(root, 'src/server/lifecycle.ts'));
     await writeFile(join(root, 'src/server/main.ts'), `
       import { spawn } from 'node:child_process';

@@ -122,3 +122,11 @@ test('source failure remains visible and malformed CLI JSON is bounded',async()=
  await assert.rejects(()=>runExtensionCli({executable:process.execPath,args:['-e','process.stderr.write("secret");process.stdout.write("{\\"available\\":[],\\"installed\\":[]}")'],home:process.cwd(),cwd:process.cwd()},['plugin','list','--available','--json']),{code:'EXTENSION_CLI_FAILED'});
  await assert.rejects(()=>runExtensionCli({executable:process.execPath,args:['-e','setTimeout(()=>{},5000)'],home:process.cwd(),cwd:process.cwd(),timeoutMs:50},['plugin','add','test@local','--json']),{code:'EXTENSION_WRITE_UNKNOWN'});
 });
+
+test('items parsed before a primary source error cannot authorize a native write',async()=>{
+ const f=fixture(),request=f.peer.request;
+ f.peer.request=async(method,params)=>{const result=await request(method,params);if(method==='plugin/installed')result.marketplaces[0].plugins.push({installed:true,id:null});return result;};
+ const key=extensionKey('plugin',JSON.stringify(['local',null,'demo@local']));
+ await assert.rejects(changeExtension(f.peer,process.cwd(),{action:'enabled',key,enabled:false,expectedVersion:'v1'}),{code:'EXTENSION_READ_ONLY'});
+ assert.equal(f.calls.some(call=>call.method==='config/batchWrite'),false);assert.equal(f.cli.length,0);
+});

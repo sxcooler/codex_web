@@ -18,13 +18,14 @@ self.addEventListener('message',event=>{
   const pending=pendingClick;if(!pending||pending.readyResent||event.source.id!==pending.clientId)return;
   pending.readyResent=true;pending.deliver();
 });
-async function currentThreadClient(clients,threadId,deadline){
+async function currentThreadClient(clients,threadId,deadline,clickProbe=true){
   if(!clients.length||performance.now()>=deadline)return null;
+  const messageType=clickProbe?'codex-notification-route':'codex-notification-view';
   const channels=[],finished=new Set(),resent=new Set();let timer,pending;
   try{
     return await new Promise(resolve=>{
-      const send=client=>{if(performance.now()>=deadline){resolve(null);return;}const channel=new MessageChannel();channels.push(channel);channel.port1.onmessage=event=>{if(event.data?.type!=='codex-notification-route'||finished.has(client))return;finished.add(client);if(event.data.threadId===threadId)resolve(performance.now()<deadline?client:null);else if(finished.size===clients.length)resolve(null);};try{client.postMessage({type:'codex-notification-route'},[channel.port2]);}catch{finished.add(client);if(finished.size===clients.length)resolve(null);}};
-      pending={cancel:()=>resolve(null),resend:id=>{const client=clients.find(item=>item.id===id);if(client&&!finished.has(client)&&!resent.has(client)){resent.add(client);send(client);}}};pendingProbe=pending;
+      const send=client=>{if(performance.now()>=deadline){resolve(null);return;}const channel=new MessageChannel();channels.push(channel);channel.port1.onmessage=event=>{if(event.data?.type!==messageType||finished.has(client))return;finished.add(client);if(event.data.threadId===threadId)resolve(performance.now()<deadline?client:null);else if(finished.size===clients.length)resolve(null);};try{client.postMessage({type:messageType},[channel.port2]);}catch{finished.add(client);if(finished.size===clients.length)resolve(null);}};
+      pending={cancel:()=>resolve(null),resend:id=>{const client=clients.find(item=>item.id===id);if(client&&!finished.has(client)&&!resent.has(client)){resent.add(client);send(client);}}};if(clickProbe)pendingProbe=pending;
       timer=setTimeout(()=>resolve(null),deadline-performance.now());
       for(const client of clients)send(client);
     });
@@ -53,12 +54,26 @@ async function deliverNotificationTarget(client,target,deadline){
     return await accepted;
   }finally{clearTimeout(timer);for(const channel of channels){channel.port1.close();channel.port2.close();}if(pendingClick===pending)pendingClick=undefined;}
 }
+async function isViewingThread(threadId){
+  const deadline=performance.now()+1000;let timer;
+  const foreground=client=>{try{return client?.frameType==='top-level'&&client.focused===true&&client.visibilityState==='visible'&&new URL(client.url).origin===self.location.origin;}catch{return false;}};
+  try{
+    return await Promise.race([
+      (async()=>{
+        const clients=(await self.clients.matchAll({type:'window',includeUncontrolled:true})).filter(foreground);
+        const client=await currentThreadClient(clients,threadId,deadline,false);
+        return !!client&&performance.now()<deadline&&foreground(await self.clients.get(client.id))&&performance.now()<deadline;
+      })(),
+      new Promise(resolve=>{timer=setTimeout(()=>resolve(false),Math.max(0,deadline-performance.now()));})
+    ]);
+  }catch{return false;}finally{clearTimeout(timer);}
+}
 self.addEventListener('push',event=>{
   let data;try{data=event.data?.json();}catch{return;}
   const target=notificationTarget(data);if(!target)return;
   const title=['任务完成','任务失败','需要确认'].includes(data.title)?data.title:'Codex 通知';
   const body=target.kind==='failed'?'点击查看失败原因':target.kind==='approval'||target.kind==='input'?'点击查看待确认项':target.kind==='complete'?'点击查看本轮答复':'点击打开会话';
-  event.waitUntil(self.registration.showNotification(title,{body,requireInteraction:true,icon:'/icon.svg',tag:'codex-'+target.threadId,data:target}));
+  event.waitUntil(isViewingThread(target.threadId).then(viewing=>{if(!viewing)return self.registration.showNotification(title,{body,requireInteraction:true,icon:'/icon.svg',tag:'codex-'+target.threadId,data:target});}));
 });
 self.addEventListener('notificationclick',event=>{
   event.notification.close();const target=notificationTarget(event.notification.data);if(!target)return;

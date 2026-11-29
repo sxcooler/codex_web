@@ -6,7 +6,7 @@
 
 旧 HTTP 日志只保存状态和耗时，未保存异常 message/stack，因此无法从旧现场记录确定具体异常类型。只读检查 Web metadata 数据库的 `quick_check` 为 ok，已登记分支头部 JSON 有效。以下是已复现的代码缺陷，而非补造旧现场堆栈。
 
-用户随后提供 `dualview` 会话截图：取消订阅后等待其他运行时工作，页头却显示“已释放”。该截图直接证明 pending handoff 状态存在；它不证明 writer 锁已经释放。
+用户随后提供 `sample-view` 会话截图：取消订阅后等待其他运行时工作，页头却显示“已释放”。该截图直接证明 pending handoff 状态存在；它不证明 writer 锁已经释放。
 
 ## 本轮已授权修复
 

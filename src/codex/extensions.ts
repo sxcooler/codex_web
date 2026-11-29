@@ -7,6 +7,7 @@ import {baseUserLayer,settingsError} from './settings.ts';
 import {SkillFiles} from './skill-files.ts';
 import {createPluginIconReader,readAppIconUrl} from './extension-icons.ts';
 import {readRecommendedSkills} from './recommended-skills.ts';
+import {mergeExtensionItems} from './extension-cache.ts';
 import type {SkillTarget} from './skill-files.ts';
 
 export function classifyExtensionReadError(error:unknown):ExtensionReadError{
@@ -35,7 +36,7 @@ export type ExtensionSectionSnapshot=ExtensionsSnapshot&{section:ExtensionSectio
 export type ExtensionSearchPage={contextKey:string;query:string;items:ExtensionItem[];nextCursor:string|null;source:ExtensionSource;cache:ExtensionCacheInfo};
 export type ExtensionMutationOptions={contextKey?:string;searchTarget?:{contextKey:string;query:string;cursor?:string;key:string};targetKind?:ExtensionKind;assertCurrent?:()=>void};
 export type McpCatalog={tools:Array<{name:string;description:string|null}>;resources:Array<{name:string;description:string|null}>;templates:Array<{name:string;description:string|null}>;toolsKnown:boolean;resourcesKnown:boolean;templatesKnown:boolean;truncated:boolean;toolsError:boolean};
-export type ExtensionItem={key:string;kind:ExtensionKind;id:string;name:string;description:string|null;owner:string|null;ownerNames?:string[];scope:string;installed:boolean|null;enabled:boolean|null;connected:boolean|null;callable:boolean|null;connection:string|null;authorization:string|null;version:string|null;source:string|null;installPolicySource?:string|null;configured?:boolean|null;recommended?:boolean|null;iconUrl?:string|null;writable:boolean;reason:string|null;installUrl:string|null;config?:Record<string,unknown>;hasSecrets?:boolean;capabilities?:string[];policyWritable?:boolean;catalog?:McpCatalog};
+export type ExtensionItem={stale?:boolean;key:string;kind:ExtensionKind;id:string;name:string;description:string|null;owner:string|null;ownerNames?:string[];scope:string;installed:boolean|null;enabled:boolean|null;connected:boolean|null;callable:boolean|null;connection:string|null;authorization:string|null;version:string|null;source:string|null;installPolicySource?:string|null;configured?:boolean|null;recommended?:boolean|null;iconUrl?:string|null;writable:boolean;reason:string|null;installUrl:string|null;config?:Record<string,unknown>;hasSecrets?:boolean;capabilities?:string[];policyWritable?:boolean;catalog?:McpCatalog};
 export type ExtensionSource={id:string;status:'ok'|'partial'|'unsupported'|'error'|'notLoaded';count:number|null;reason:string|null;code?:ExtensionReadErrorCode;rpcCode?:number;httpStatus?:number;failedAt?:number;lastSuccessAt?:number};
 export type ExtensionMarketplace={key:string;name:string;writable:boolean;reason:string|null;installed:string[];impactVersion:string;sourceType:'local'|'git'|null;configured?:boolean|null};
 export type ExtensionsSnapshot={host:'native';scope:string;userVersion:string|null;writable:boolean;items:ExtensionItem[];available:ExtensionItem[];marketplaces:ExtensionMarketplace[];sources:ExtensionSource[];updatedAt:number;limitations:string[]};
@@ -101,14 +102,14 @@ export async function readExtensionSources(peer:ExtensionPeer,cwd:string,options
    const sourceType=p.source?.type??p.source?.source;const reason=p.availability==='DISABLED_BY_ADMIN'||p.installPolicy==='NOT_AVAILABLE'||p.installPolicySource==='WORKSPACE_SETTING'?'This plugin is controlled by policy.':config?readOnly(config.read,'plugins',p.id):'Configuration is unavailable.';
     const e=item('plugin',p.id,{key:key('plugin',JSON.stringify([market.name,market.path??null,p.id])),name:safe(p.interface?.displayName)??safe(p.name)??p.id,description:safe(p.interface?.shortDescription),iconUrl:market.name==='openai-bundled'?null:await readIcon(p.interface?.logoDark??p.interface?.logoUrlDark??p.interface?.logo??p.interface?.logoUrl,sourceType==='local'?p.source.path:undefined,sourceType==='remote'?{marketplace:market.name,name:p.name,version:p.localVersion??null}:undefined),enabled:bool(p.enabled),version:safe(p.localVersion),source:name(market.name)?market.name:null,installPolicySource:safe(p.installPolicySource),writable:!reason&&name(market.name)&&/^[\w.-]+@[\w.-]+$/.test(p.id)&&p.remotePluginId==null,reason:reason??(p.remotePluginId!=null?'Remote plugin management requires the native app.':null),capabilities:[]});
    add(e,{kind:'plugin',id:p.id,market:market.name,raw:p});}}
-  snapshot.sources.push({id:'plugin-directories',status:result.marketplaceLoadErrors.length?'partial':'ok',count:result.marketplaceLoadErrors.length,reason:result.marketplaceLoadErrors.length?'Some plugin directories failed to load. Their contents are unknown.':null});return snapshot.items.filter(entry=>entry.kind==='plugin').length;
+  snapshot.sources.push({id:'plugin-directories',status:result.marketplaceLoadErrors.length?'partial':'ok',count:result.marketplaceLoadErrors.length,reason:result.marketplaceLoadErrors.length?'Some plugin directories failed to load. Their contents are unknown.':null,...(result.marketplaceLoadErrors.length?{failedAt:Date.now()}:{lastSuccessAt:Date.now()})});return snapshot.items.filter(entry=>entry.kind==='plugin').length;
  }),
-  source('skills',async()=>{const result=await peer.request('skills/list',{cwds:[cwd],forceReload:options.refresh===true});if(!Array.isArray(result?.data))throw Error('Invalid skills');const recommended=await readRecommendedSkills(peer.home);snapshot.sources.push({id:'skill-recommendations',status:recommended.known?'ok':'partial',count:null,reason:recommended.known?null:'The recommended skill catalog could not be read; standalone skill membership is unknown.'});let count=0,directoryErrors=0;for(const group of result.data){if(!Array.isArray(group.skills)||!Array.isArray(group.errors))throw Error('Invalid skills');directoryErrors+=group.errors.length;for(const s of group.skills){if(!string(s.path)||!string(s.name))throw Error('Invalid skill');const reason=s.pluginId?'Manage this skill through its owning plugin.':!['user','repo'].includes(s.scope)?'System and administrator skills are read-only.':config?readOnly(config.read,'skills',s.path):'Configuration is unavailable.';add(item('skill',s.path,{key:key('skill',s.path),id:s.name,name:s.name,description:safe(s.description),enabled:bool(s.enabled),scope:s.scope,owner:safe(s.pluginId),recommended:recommended.known?recommended.matches(s):null,writable:!reason,reason}),{kind:'skill',id:s.path,raw:s});count++;}}snapshot.sources.push({id:'skill-directories',status:directoryErrors?'partial':'ok',count:directoryErrors,reason:directoryErrors?'Some skill directories failed to load.':null});return count;}),
+  source('skills',async()=>{const result=await peer.request('skills/list',{cwds:[cwd],forceReload:options.refresh===true});if(!Array.isArray(result?.data))throw Error('Invalid skills');const recommended=await readRecommendedSkills(peer.home);snapshot.sources.push({id:'skill-recommendations',status:recommended.known?'ok':'partial',count:null,reason:recommended.known?null:'The recommended skill catalog could not be read; standalone skill membership is unknown.'});let count=0,directoryErrors=0;for(const group of result.data){if(!Array.isArray(group.skills)||!Array.isArray(group.errors))throw Error('Invalid skills');directoryErrors+=group.errors.length;for(const s of group.skills){if(!string(s.path)||!string(s.name))throw Error('Invalid skill');const reason=s.pluginId?'Manage this skill through its owning plugin.':!['user','repo'].includes(s.scope)?'System and administrator skills are read-only.':config?readOnly(config.read,'skills',s.path):'Configuration is unavailable.';add(item('skill',s.path,{key:key('skill',s.path),id:s.name,name:s.name,description:safe(s.description),enabled:bool(s.enabled),scope:s.scope,owner:safe(s.pluginId),recommended:recommended.known?recommended.matches(s):null,writable:!reason,reason}),{kind:'skill',id:s.path,raw:s});count++;}}snapshot.sources.push({id:'skill-directories',status:directoryErrors?'partial':'ok',count:directoryErrors,reason:directoryErrors?'Some skill directories failed to load.':null,...(directoryErrors?{failedAt:Date.now()}:{lastSuccessAt:Date.now()})});return count;}),
  source('apps',async()=>{
   const reasonFor=(id:string)=>config?readOnly(config.read,'apps',id):'Configuration is unavailable.';let inventory:any;
   try{inventory=await peer.request('app/installed',options.refresh?{forceRefresh:true}:{});}catch(e){
    if(classifyExtensionReadError(e).code!=='UNSUPPORTED')throw e;
-    const data=await pages(peer,'app/list');for(const a of data){if(!string(a.id)||!string(a.name))throw Error('Invalid app');if(a.isAccessible!==true)continue;const reason=reasonFor(a.id);add(item('app',a.id,{name:a.name,description:safe(a.description),iconUrl:readAppIconUrl(a.logoUrlDark,a.logoUrl),enabled:bool(a.isEnabled),callable:bool(a.isAccessible),installed:null,authorization:'accessible',writable:!reason,reason,installUrl:trustedUrl(a.installUrl),ownerNames:Array.isArray(a.pluginDisplayNames)?a.pluginDisplayNames.filter(string):[]}),{kind:'app',id:a.id,raw:a});}return snapshot.items.filter(x=>x.kind==='app').length;
+    const data=await pages(peer,'app/list',options.refresh?{forceRefetch:true}:{});for(const a of data){if(!string(a.id)||!string(a.name))throw Error('Invalid app');if(a.isAccessible!==true)continue;const reason=reasonFor(a.id);add(item('app',a.id,{name:a.name,description:safe(a.description),iconUrl:readAppIconUrl(a.logoUrlDark,a.logoUrl),enabled:bool(a.isEnabled),callable:bool(a.isAccessible),installed:null,authorization:'accessible',writable:!reason,reason,installUrl:trustedUrl(a.installUrl),ownerNames:Array.isArray(a.pluginDisplayNames)?a.pluginDisplayNames.filter(string):[]}),{kind:'app',id:a.id,raw:a});}return snapshot.items.filter(x=>x.kind==='app').length;
   }
   if(!Array.isArray(inventory?.apps)||inventory.apps.length>5000)throw Error('Invalid app inventory');
   const installed=new Map<string,any>();for(const a of inventory.apps){if(!string(a.id))throw Error('Invalid app');installed.set(a.id,a);}
@@ -132,10 +133,15 @@ export async function readExtensionSources(peer:ExtensionPeer,cwd:string,options
  snapshot.sources.push({id:'mcp-definitions',status:definitionsIncluded&&config?'ok':'notLoaded',count:definitionsIncluded&&config?Object.keys(definitions).length:null,reason:null});
  // Join package capabilities without counting them as independent installations in the all view.
  for(const p of snapshot.items.filter(x=>x.kind==='plugin'))p.capabilities=snapshot.items.filter(x=>x.owner===p.id).map(x=>`${x.kind}: ${x.name}`);
+ snapshot.items=mergeExtensionItems([],snapshot.items,snapshot.sources,()=>true);
  return {snapshot,targets,config,pluginMarkets};
 }
 const load=readExtensionSources;
 export async function readExtensions(peer:ExtensionPeer,cwd:string){return (await load(peer,cwd,{sources:['configuration','plugins','skills','mcp-definitions']})).snapshot;}
+export const pluginInventorySources=['plugins','plugin-directories'];
+export function completeExtensionSources(sources:ExtensionSource[],...required:string[]){
+ return required.every(id=>sources.some(source=>source.id===id&&source.status==='ok'));
+}
 
 const policyFields=['enabled','enabled_tools','disabled_tools','default_tools_approval_mode','tools'];
 const fields=['command','args','cwd','env','env_vars','url','http_headers','env_http_headers','bearer_token_env_var','auth','enabled','startup_timeout_sec','tool_timeout_sec',...policyFields];
@@ -238,7 +244,17 @@ export async function changeExtension(peer:ExtensionPeer,cwd:string,input:Extens
   let document;
   if(input.action==='skill.remove')await files.remove(selected,input.expectedContentVersion!);
   else document=await files.save(selected,{expectedVersion:input.expectedContentVersion!,content:input.content!});
-  try{const reloaded=await peer.request('skills/list',{cwds:[cwd],forceReload:true});if(!Array.isArray(reloaded?.data))throw Error('Invalid reload');const nativeSkills=reloaded.data.flatMap((group:any)=>Array.isArray(group.skills)?group.skills:[]),equal=(path:string)=>process.platform==='win32'?path.toLowerCase()===files.path(selected).toLowerCase():path===files.path(selected),found=nativeSkills.some((s:any)=>typeof s.path==='string'&&equal(s.path));if(found!==(input.action!=='skill.remove'))throw Error('Native discovery differs');}catch{throw unknown();}
+  try{
+   const reloaded=await peer.request('skills/list',{cwds:[cwd],forceReload:true});
+   if(!Array.isArray(reloaded?.data))throw Error('Invalid reload');
+   const samePath=(a:string,b:string)=>process.platform==='win32'?resolve(a).toLowerCase()===resolve(b).toLowerCase():resolve(a)===resolve(b);
+   if(action==='skill.remove'){
+    const group=reloaded.data.find((value:any)=>typeof value?.cwd==='string'&&isAbsolute(value.cwd)&&samePath(value.cwd,cwd));
+    if(!Array.isArray(group?.skills)||!Array.isArray(group?.errors)||group.errors.length||group.skills.some((skill:any)=>typeof skill?.path!=='string'||!isAbsolute(skill.path)))throw Error('Incomplete skill inventory');
+   }
+   const nativeSkills=reloaded.data.flatMap((group:any)=>Array.isArray(group.skills)?group.skills:[]),found=nativeSkills.some((s:any)=>typeof s.path==='string'&&samePath(s.path,files.path(selected)));
+   if(found!==(action!=='skill.remove'))throw Error('Native discovery differs');
+  }catch{throw unknown();}
   return {status:'written' as const,document,snapshot:(await readAfter()).snapshot,effect:'future-sessions' as const,invalidatedSections};
  }else if(input.action==='enabled'){
   if(!target||!entry)throw err(409,'EXTENSION_STALE','扩展已变化，请刷新。');writable();
@@ -269,13 +285,13 @@ export async function changeExtension(peer:ExtensionPeer,cwd:string,input:Extens
   }else if(input.action==='marketplace.remove'||input.action==='marketplace.upgrade'){
    requireTarget('marketplace');if(!market?.writable)throw err(409,'EXTENSION_READ_ONLY','隐式或所有权未核实的市场只读。');
    if(input.action==='marketplace.upgrade'&&target.sourceType!=='git')throw err(409,'EXTENSION_READ_ONLY','本地市场不支持 Git 同步；请在来源目录中更新文件。');
-   if(input.action==='marketplace.remove'&&before.snapshot.sources.some(s=>['plugin-directories','plugins'].includes(s.id)&&s.status!=='ok'))throw err(409,'EXTENSION_CONFLICT','插件目录读取不完整，无法核实移除市场的全部影响。');
+   if(input.action==='marketplace.remove'&&!completeExtensionSources(before.snapshot.sources,...pluginInventorySources))throw err(409,'EXTENSION_CONFLICT','插件目录读取不完整，无法核实移除市场的全部影响。');
    if(input.action==='marketplace.remove'&&input.impactVersion!==market.impactVersion)throw err(409,'EXTENSION_CONFLICT','市场移除影响已变化，请重新查看确认。');
    args=['plugin','marketplace',input.action==='marketplace.remove'?'remove':'upgrade',target.id,'--json'];verify=input.action==='marketplace.remove'?s=>!s.marketplaces.some(m=>m.key===input.key):()=>true;
   }else if(input.action==='plugin.install'){
    requireTarget('available');if(!target.id||before.snapshot.available.find(x=>x.key===input.key)?.writable!==true)throw err(409,'EXTENSION_READ_ONLY','该目录项受管、不可安装或没有可核实的安装标识。');args=['plugin','add',target.id,'--json'];verify=s=>s.items.some(x=>x.kind==='plugin'&&x.key===input.key);
   }else if(input.action==='plugin.remove'){
-   requireTarget('plugin');writable();args=['plugin','remove',target.id,'--json'];verify=s=>!s.items.some(x=>x.key===input.key);
+   requireTarget('plugin');writable();args=['plugin','remove',target.id,'--json'];verify=s=>!s.items.some(x=>x.kind==='plugin'&&x.id===target.id);
   }else{
    requireTarget('mcp');writable();if(!name(target.id))throw invalid();args=['mcp',input.action==='mcp.remove'?'remove':'logout',target.id];verify=input.action==='mcp.remove'?s=>!s.items.some(x=>x.kind==='mcp'&&x.id===target.id):s=>s.items.find(x=>x.key===input.key)?.authorization==='notLoggedIn';
   }
@@ -287,6 +303,8 @@ export async function changeExtension(peer:ExtensionPeer,cwd:string,input:Extens
   if(Array.isArray(result?.errors)&&result.errors.length)return {status:'partial' as const,snapshot:(await readAfter()).snapshot,errorCount:result.errors.length,invalidatedSections};
  }
  let after:ExtensionsSnapshot;try{after=(await readAfter()).snapshot;}catch{throw unknown();}
+ const absenceSources=action==='plugin.remove'?pluginInventorySources:action==='marketplace.remove'?['marketplaces']:action==='mcp.remove'?['mcp','mcp-definitions']:null;
+ if(absenceSources&&(!after.userVersion||!completeExtensionSources(after.sources,'configuration',...absenceSources)))throw unknown();
  if(after.sources.some(s=>s.status==='error'&&['configuration',target?.kind==='plugin'?'plugins':target?.kind==='mcp'?'mcp':target?.kind==='skill'?'skills':target?.kind==='app'?'apps':'marketplaces'].includes(s.id))||!verify(after))throw unknown();
  return {status:'written' as const,snapshot:after,effect:'future-sessions' as const,invalidatedSections};
 }

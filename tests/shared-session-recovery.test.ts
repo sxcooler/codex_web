@@ -8,7 +8,7 @@ const query:SessionQuery={sortKey:'updated_at',archived:false,includeHidden:fals
 const flush=async()=>{for(let i=0;i<8;i++)await new Promise(resolve=>setImmediate(resolve));};
 const soft=(runtime:EventEmitter,kind='status')=>runtime.emit('change',{kind,threadId:'synthetic-thread',...(kind==='turn'?{patch:{turn:{id:'synthetic-turn',status:'completed'}}}:{})});
 function fixture(t:TestContext,load:(query:SessionQuery,signal:AbortSignal)=>Promise<any>,diagnostic?:(event:DiagnosticEvent)=>void){
- const runtime=new EventEmitter(),usage=Object.assign(new EventEmitter(),{snapshot:()=>({}),refreshBackground:async()=>({}),read:async()=>({})});
+ const runtime=Object.assign(new EventEmitter(),{isRunning:()=>true,background:async<T>(work:()=>Promise<T>)=>work()}),usage=Object.assign(new EventEmitter(),{snapshot:()=>({}),refreshBackground:async()=>({}),read:async()=>({})});
  const state=new SharedClientState(runtime as any,usage as any,load,diagnostic);t.after(()=>state.close());return {runtime,state};
 }
 

@@ -1,19 +1,21 @@
 import type {TurnSettings} from './TurnOptions.tsx';
 
 const key='codex-web:turn-settings:v2';
-const text=(value:unknown):value is string=>typeof value==='string'&&value.length>0&&value.length<=200;
+const localMode=(mode:unknown):mode is string=>mode==='ask'||mode==='auto-review'||mode==='full-access';
 
-export function loadTurnSettings():TurnSettings {
+export function loadLocalTaskPermission():Pick<TurnSettings,'permissionMode'> {
   try {
-    const value=JSON.parse(localStorage.getItem(key)??'null');
-    if(!text(value?.model))return {};
-    return {model:value.model,...(text(value.effort)?{effort:value.effort}:{}),...(['ask','auto-review','full-access'].includes(value.permissionMode)?{permissionMode:value.permissionMode}:{})};
+    const mode=JSON.parse(localStorage.getItem(key)??'null')?.permissionMode;
+    return localMode(mode)?{permissionMode:mode}:{};
   }catch{return {};}
 }
 
-export function rememberNewTaskSettings(value:TurnSettings):void {
-  const {model,effort,permissionMode}=value;
-  if(!text(model))return;
-  const next=JSON.stringify({model,...(text(effort)?{effort}:{}),...(permissionMode&&['ask','auto-review','full-access'].includes(permissionMode)?{permissionMode}:{})});
+export function rememberTaskPermission(permissionMode?:string):void {
+  const next=JSON.stringify(localMode(permissionMode)?{permissionMode}:{});
   try{if(localStorage.getItem(key)!==next)localStorage.setItem(key,next);}catch{}
+}
+
+export function followsLastTask(settings:TurnSettings):boolean {
+  // An explicit choice to inherit is stored as an own property with value undefined.
+  return !Object.hasOwn(settings,'model')&&!Object.hasOwn(settings,'effort');
 }

@@ -8,10 +8,12 @@ import { registerApi } from './api.ts';
 import {registerCodexSettingsRoutes} from './codex-settings.ts';
 import {Instructions} from './instructions.ts';
 import type { Runtime } from '../codex/runtime.ts';
+import {turnNotStartedErrors} from '../codex/runtime-errors.ts';
 import type { Projects } from '../projects.ts';
 import { registerStatic } from './static.ts';
 import { registerResponseHooks } from './response.ts';
 import { createUploadService, registerUploadRoutes } from './uploads.ts';
+import { UPLOAD_VALIDATION_CODES } from './upload-formats.ts';
 import { createPushService, registerPushRoutes } from './push.ts';
 import { configuredOrigins } from './origins.ts';
 import type {Diagnostics} from './diagnostics.ts';
@@ -154,11 +156,14 @@ export async function buildServer(options: { dataDir: string; origin: string; al
   });
 
   app.setErrorHandler((error: FastifyError, request, reply) => {
-    if (error.code === 'FST_REQ_FILE_TOO_LARGE') return reply.code(413).send({ error: 'File too large' });
-    if (error.validation || error.code === 'FST_ERR_CTP_BODY_TOO_LARGE' || error.statusCode === 400) {
+    if (error.code === 'FST_ERR_CTP_BODY_TOO_LARGE' && request.routeOptions.url?.endsWith('/files/save')) {
+      return reply.code(413).send({ error: 'Editable text is limited to 1 MiB and 20,000 lines.', code: 'FILE_TOO_LARGE' });
+    }
+    const uploadValidation = UPLOAD_VALIDATION_CODES.has(error.code ?? '');
+    if (error.validation || error.code === 'FST_ERR_CTP_BODY_TOO_LARGE' || (error.statusCode === 400 && !turnNotStartedErrors.has(error.code ?? '') && !uploadValidation)) {
       return reply.code(400).send({ error: 'Invalid request', code: 'REQUEST_VALIDATION_FAILED' });
     }
-    const known = ['PROJECT_ERROR', 'RUNTIME_ERROR', 'UPLOAD_ERROR', 'PUSH_ERROR', 'REPORT_ERROR'].includes(error.code ?? '') || ['RUNTIME_', 'ACCOUNT_', 'SETTINGS_', 'INSTRUCTIONS_', 'PLUGINS_', 'EXTENSION_', 'SHARED_', 'RICH_'].some(prefix => error.code?.startsWith(prefix));
+    const known = uploadValidation || ['PROJECT_ERROR', 'RUNTIME_ERROR', 'UPLOAD_ERROR', 'PUSH_ERROR', 'REPORT_ERROR', 'WORKSPACE_CHANGED'].includes(error.code ?? '') || ['RUNTIME_', 'ACCOUNT_', 'SETTINGS_', 'INSTRUCTIONS_', 'PLUGINS_', 'EXTENSION_', 'SHARED_', 'RICH_', 'FILE_'].some(prefix => error.code?.startsWith(prefix));
     if (request.routeOptions.url?.startsWith('/api/') && (!known || (error.statusCode ?? 500) >= 500)) {
       try {
         const event = {event:'api_error',time:new Date().toISOString(),pid:process.pid,requestId:request.id,method:request.method,route:request.routeOptions.url,name:error.name,code:error.code,message:error.message,stack:error.stack};
@@ -167,7 +172,7 @@ export async function buildServer(options: { dataDir: string; origin: string; al
       } catch { /* An unreadable exception must still receive the safe error response. */ }
     }
     if (known) {
-      return reply.code(error.statusCode ?? 500).send({ error: error.message, code: error.code, partial: (error as any).partial,...((error as any).inspection?{inspection:(error as any).inspection}:{}) });
+      return reply.code(error.statusCode ?? 500).send({ error: error.message, code: error.code, partial: (error as any).partial, nativeReason:(error as any).nativeReason,...((error as any).inspection?{inspection:(error as any).inspection}:{}) });
     }
     return reply.code(500).send({ error: 'Internal server error', code: 'INTERNAL_ERROR' });
   });
@@ -237,6 +242,15 @@ export async function buildServer(options: { dataDir: string; origin: string; al
     },
   );
 
+  app.addHook('onRoute',route=>{
+    if(!options.runtime||!route.url.startsWith('/api/')||route.url.endsWith('/events')||!(Array.isArray(route.method)?route.method.includes('GET'):route.method==='GET'))return;
+    const handler=route.handler;
+    route.handler=async function(request,reply){
+      if(request.headers['x-codex-read-mode']!=='passive'){options.runtime!.touch();return handler.call(this,request,reply);}
+      try{return await options.runtime!.background(async()=>handler.call(this,request,reply));}
+      catch(error){if((error as any)?.code==='RUNTIME_BACKGROUND_DEFERRED')return {deferred:true};throw error;}
+    };
+  });
   app.get('/api/settings', async request => ({ origin: requestOrigin(request).origin, appVersion: packageInfo.version, nodeVersion: process.version,
     workRoot: options.projects?.root, runtime: options.runtime ? await options.runtime.diagnostics({currentOnly:true}) : undefined,modelSource:options.runtime?.modelInfo?.(),
     diagnostics:options.diagnostics?.status()??{enabled:false,lastWriteAt:null,dropped:0,writeFailures:0},

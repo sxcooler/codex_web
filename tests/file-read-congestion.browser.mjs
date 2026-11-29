@@ -24,12 +24,12 @@ try{
   await page.evaluate(()=>window.renderPanel(false));await page.waitForTimeout(150);
   assert.equal(await page.locator('.preview-content [role="alert"]').count(),0,'cleanup abort must not leave a timeout error');
   await page.evaluate(()=>{window.mode='ok';window.renderPanel(true)});await page.waitForFunction(()=>!document.querySelector('.preview-content [role="alert"]'));
-  await page.getByRole('button',{name:'变更',exact:true}).click();await page.locator('.file-list button').first().click();
+  await page.getByRole('button',{name:'Git 日志',exact:true}).click();await page.locator('.git-change-group .git-file-diff').first().click();
   await page.evaluate(()=>window.mode='hang');await page.getByRole('button',{name:'↻ 刷新',exact:true}).click();
-  await page.locator('.preview-content [role="alert"]').waitFor();
+  await page.locator('.change-details .preview-content [role="alert"]').waitFor();
   await page.evaluate(()=>window.mode='ok');await page.getByRole('button',{name:'↻ 刷新',exact:true}).click();
-  await page.waitForFunction(()=>!document.querySelector('.preview-content [role="alert"]'));
-  assert.match(await page.locator('.preview-content').innerText(),/diff retry succeeded/);
+  await page.waitForFunction(()=>!document.querySelector('.change-details .preview-content [role="alert"]'));
+  assert.match(await page.locator('.change-details .preview-content').innerText(),/diff retry succeeded/);
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
   assert.deepEqual(errors,[]);await page.screenshot({path:`.local/task2-file-timeout-${width}.png`});console.log(`${width}: hung list/content/diff, deadline, retry, retained content PASS`);await page.close();
  }

@@ -141,6 +141,7 @@ export async function writeSettings(peer:Peer,cwd:string,input:SettingsWriteInpu
  let response:any;
  try{response=await peer.request('config/batchWrite',{filePath:layer.name.file,expectedVersion:input.expectedVersion,edits});}
  catch(error:any){
+  if(error.code==='SETTINGS_LAST_TASK_SUPERSEDED')throw error;
   // Verified with CLI 0.159.2 in an isolated CODEX_HOME; never classify by error text.
   if(error.code===-32600&&error.data?.config_write_error_code==='configVersionConflict')throw settingsError(409,'SETTINGS_CONFLICT','配置已被其他程序修改，请重新读取并比较后保存。');
   if(Number.isSafeInteger(error.code))throw settingsError(503,'SETTINGS_WRITE_FAILED','原生配置写入被拒绝，请重新读取并核对。');

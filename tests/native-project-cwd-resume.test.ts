@@ -43,7 +43,7 @@ for(const changed of ['cwd','project'])test(`verified settings identity remains 
 test('external cwd notifications revoke old grants until authoritative open verifies new identity and permissions',async t=>{
  const runtime=new Runtime({executable:'unused',cwd}),internal=runtime as any;t.after(()=>runtime.close());const state=internal.state('one');let turns=0,resumes=0;
  Object.assign(state,{cwd,loaded:true,nativeStatus:{type:'idle'},permissions:policy('dangerFullAccess',cwd)});
- t.mock.method(internal,'validateTurnOptions',async()=>{});t.mock.method(internal,'getServer',async()=>({}));t.mock.method(internal,'loadThread',async()=>native('readOnly').thread);
+ t.mock.method(internal,'getServer',async()=>({}));t.mock.method(internal,'loadThread',async()=>native('readOnly').thread);
  t.mock.method(internal,'call',async(method:string)=>method==='thread/read'?{thread:native('readOnly').thread}:{data:[],nextCursor:null});
  t.mock.method(internal,'resolvePermissions',async(_mode:any,directory:string,previous:any)=>{assert.equal(directory,target);if(previous)assert.deepEqual(previous,policy('readOnly',target),'only newly verified grants may be reused');return policy('readOnly',target);});
  t.mock.method(internal,'mutation',async()=>{resumes++;return native('readOnly');});

@@ -6,7 +6,7 @@ final result: passed
 
 The official screenshots are visual direction, not a pixel-identical clone: this Web app retains its outer workspace/sidebar, supported native capabilities, and explicit save contract. Source images are cropped content or full desktop captures with unknown CSS density; no exact pixel-fidelity claim is made. Implementation captures use Chrome, 1440 × 900 and 390 × 844 CSS pixels at device scale 1, dark theme, isolated API fixtures.
 
-Source: main checkout `.local/web/uploads/00000000-0000-4000-8000-000000000100.png` (configuration); `00000000-0000-4000-8000-000000000101.png` (memory); `00000000-0000-4000-8000-000000000102.png` (credits); `00000000-0000-4000-8000-000000000103.png` (plugins); `00000000-0000-4000-8000-000000000104.png` (reported instruction comparison).
+Reference screens covered configuration, memory, credits, plugins and instructions.
 
 Implementation: `.local/settings-ux/{general,configuration,personalization,usage,plugins,web}-{1440,390}.png`, configuration readonly, memory unknown-write, and scrolled Web/plugins captures. Root opened actual images; configuration source and implementation were emitted in the same comparison input. Further source/implementation comparisons and final instruction evidence pending.
 

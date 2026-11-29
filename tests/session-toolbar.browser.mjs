@@ -130,8 +130,9 @@ try{
   await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/tests/session-toolbar.html?deferModels`);
   await page.waitForFunction(()=>testState.failModels&&document.querySelector('.session-project')?.textContent==='项目：demo-workspace');
   await expand.waitFor();await page.evaluate(()=>testState.failModels());
-  await page.waitForFunction(()=>document.querySelector('.composer-notice')?.textContent.includes('演示模型读取失败'));
-  await page.getByRole('button',{name:'查看详情'}).click();assert.equal(await page.locator('.option-error').isVisible(),true);
+  await page.waitForFunction(()=>document.querySelector('.option-error')?.textContent.includes('演示模型读取失败'));
+  assert.equal(await page.locator('.connection').textContent(),'空闲','Model catalog failure must not replace session state');
+  await expand.click();assert.equal(await page.locator('.option-error').isVisible(),true);
   await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/tests/session-toolbar.html`);
   await page.waitForFunction(()=>document.querySelector('.connection')?.textContent==='空闲');await collapse.click();
   await page.locator('#message').fill('紧凑发送');

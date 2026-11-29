@@ -109,7 +109,8 @@ test('history cursor cannot be replayed in another project or repository and sca
 });
 
 test('Git repository API uses bound project and propagates repository through history, images and fetch',async t=>{
-  const root=await mkdtemp(join(tmpdir(),'git-repository-api-'));const runtime=new Runtime({executable:process.execPath,cwd:root});const app=Fastify();
+  const root=await mkdtemp(join(tmpdir(),'git-repository-api-'));const runtime=new Runtime({executable:process.execPath,cwd:root});
+  const app=Fastify({ajv:{customOptions:{removeAdditional:false,coerceTypes:false}}});
   t.mock.method(runtime,'close',async()=>{});let cwd='';t.mock.method(runtime,'threadCwd',async()=>cwd);
   t.mock.method(runtime,'configurationHome',async()=>null);
   try{
@@ -125,8 +126,89 @@ test('Git repository API uses bound project and propagates repository through hi
     await mkdir(join(repo,'broken'));await writeFile(join(repo,'broken','.git'),'gitdir: ../missing-metadata\n');
     const broken=await app.inject(base+'/git/log?repository=broken');assert.equal(broken.statusCode,409,broken.body);assert.ok(!broken.body.includes(root));
     for(const value of ['../outside','/outside','ordinary'])assert.ok((await app.inject(base+'/git/log?repository='+encodeURIComponent(value))).statusCode>=400);
-    assert.equal((await app.inject(base+'/git/files?repository=nested')).statusCode,400,'changes cannot accept history selection');
+    const clean=await app.inject(base+'/git/files?repository=nested');
+    assert.equal(clean.statusCode,200,clean.body);
+    assert.deepEqual(clean.json().files,[]);
     cwd=root;assert.equal((await app.inject(base+'/git/repositories')).statusCode,404);
+  }finally{await app.close();await rm(root,{recursive:true,force:true});}
+});
+
+test('Git change groups, diffs, and patches use the selected repository, including an unborn HEAD',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'git-change-groups-')),work=join(root,'work'),repo=join(work,'project'),nested=join(repo,'sdk'),unborn=join(repo,'unborn');
+  const runtime=new Runtime({executable:process.execPath,cwd:root}),app=Fastify();
+  t.mock.method(runtime,'close',async()=>{});t.mock.method(runtime,'threadCwd',async()=>repo);
+  try{
+    await init(repo,'main baseline');await init(nested,'nested baseline');git(nested,'branch','other');
+    await mkdir(unborn);git(unborn,'init','-b','first');
+    await writeFile(join(unborn,'added.txt'),'unborn stage\n');git(unborn,'add','added.txt');
+    await writeFile(join(unborn,'draft.txt'),'unborn work\n');
+    await writeFile(join(nested,'file.txt'),'nested stage\n');git(nested,'add','file.txt');
+    await writeFile(join(nested,'file.txt'),'nested work\n');
+    await writeFile(join(nested,'draft.txt'),'nested draft\n');
+    registerApi(app,{dataDir:root,runtime,projects:new Projects(work),authenticated:()=>()=>true});
+    const get=async(route:string)=>{const response=await app.inject('/api/sessions/thread-1/git/'+route);assert.equal(response.statusCode,200,response.body);return response;};
+    assert.deepEqual((await get('files')).json().files,[]);
+    assert.deepEqual((await get('files?repository=sdk')).json().files.map(({path,status}:any)=>[path,status]),[['file.txt','M'],['draft.txt','untracked']]);
+    assert.deepEqual((await get('files?repository=sdk&staged=true')).json().files.map(({path,status}:any)=>[path,status]),[['file.txt','M']]);
+    for(const [staged,removed,added] of [[false,'nested stage','nested work'],[true,'nested baseline','nested stage']] as const){
+      const query='?repository=sdk&path=file.txt&staged='+staged;
+      assert.deepEqual((await get('diff'+query)).json().hunks[0].lines.map(({kind,text}:any)=>[kind,text]),[['delete',removed],['add',added]]);
+      assert.ok((await get('diff/patch'+query)).body.includes('-'+removed+'\n+'+added));
+    }
+    assert.match((await get('diff/patch?repository=sdk&path=draft.txt')).body,/\+nested draft/);
+    assert.deepEqual((await get('log?repository=unborn')).json().commits,[]);
+    assert.match((await get('diff/patch?repository=unborn&path=added.txt&staged=true')).body,/\+unborn stage/);
+    assert.deepEqual((await get('files?repository=unborn')).json().files.map(({path}:any)=>path),['draft.txt']);
+    assert.equal((await get('files?repository=unborn&staged=true')).json().revision,null);
+    assert.equal((await get('log?repository=sdk&ref=refs%2Fheads%2Fother')).json().branches.find((x:any)=>x.current).name,'main');
+    await mkdir(join(nested,'gone'));await writeFile(join(nested,'gone','only.txt'),'deleted text\n');
+    await writeFile(join(nested,'photo.png'),await sharp({create:{width:4,height:4,channels:3,background:'red'}}).png().toBuffer());
+    git(nested,'add','--','gone/only.txt','photo.png');git(nested,'commit','--only','-m','extra files','gone/only.txt','photo.png');
+    await rm(join(nested,'gone','only.txt'));await rm(join(nested,'gone'),{recursive:true});
+    assert.match((await get('diff/patch?repository=sdk&path=gone%2Fonly.txt')).body,/-deleted text/);
+    await writeFile(join(nested,'photo.png'),await sharp({create:{width:8,height:8,channels:3,background:'blue'}}).png().toBuffer());
+    assert.deepEqual((await get('diff?repository=sdk&path=photo.png')).json().images,{before:{path:'photo.png',revision:'index'},after:{path:'sdk/photo.png'}});
+    for(const route of ['files','diff','diff/patch']){
+      const invalid=await app.inject('/api/sessions/thread-1/git/'+route+'?repository=..%2Foutside'+(route==='files'?'':'&path=file.txt'));
+      assert.ok(invalid.statusCode>=400,invalid.body);
+    }
+  }finally{await app.close();await rm(root,{recursive:true,force:true});}
+});
+
+test('Git change lists omit untracked repository directories while keeping ordinary files and tracked gitlinks',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'git-untracked-repository-')),work=join(root,'work'),repo=join(work,'project');
+  const runtime=new Runtime({executable:process.execPath,cwd:root}),app=Fastify();
+  t.mock.method(runtime,'close',async()=>{});t.mock.method(runtime,'threadCwd',async()=>repo);
+  try{
+    await init(repo,'main');
+    const changed='work #draft.txt',ordinary='notes/new.txt',nested='packages/ui',linked='modules/linked';
+    await writeFile(join(repo,changed),'base\n');git(repo,'add','--',changed);git(repo,'commit','-m','base file');
+    await writeFile(join(repo,changed),'staged\n');git(repo,'add','--',changed);
+    await writeFile(join(repo,changed),'worktree\n');
+    await mkdir(join(repo,'notes'));await writeFile(join(repo,ordinary),'new file\n');
+    const nestedHead=await init(join(repo,nested),'independent repository');
+    const linkedHead=await init(join(repo,linked),'tracked repository');
+    git(repo,'update-index','--add','--cacheinfo',`160000,${linkedHead},${linked}`);
+    git(join(repo,linked),'commit','--allow-empty','-m','updated tracked repository');
+    const porcelain=git(repo,'status','--porcelain=v1','-z','--untracked-files=all').split('\0');
+    assert.ok(porcelain.includes(`?? ${nested}/`));
+    assert.ok(porcelain.includes(`?? ${ordinary}`));
+    assert.ok(porcelain.includes(`MM ${changed}`));
+    assert.ok(porcelain.includes(`AM ${linked}`));
+
+    registerApi(app,{dataDir:root,runtime,projects:new Projects(work),authenticated:()=>()=>true});
+    const base='/api/sessions/thread-1';
+    const working=await app.inject(base+'/git/files?staged=false');assert.equal(working.statusCode,200,working.body);
+    assert.deepEqual(Object.fromEntries(working.json().files.map(({path,status}:any)=>[path,status])),{[linked]:'M',[changed]:'M',[ordinary]:'untracked'});
+    const staged=await app.inject(base+'/git/files?staged=true');assert.equal(staged.statusCode,200,staged.body);
+    assert.deepEqual(Object.fromEntries(staged.json().files.map(({path,status}:any)=>[path,status])),{[linked]:'A',[changed]:'M'});
+    const repositories=await app.inject(base+'/git/repositories');assert.equal(repositories.statusCode,200,repositories.body);
+    assert.ok(repositories.json().repositories.some((entry:any)=>entry.path===nested&&entry.kind==='nested'&&entry.available));
+    const history=await app.inject(base+'/git/log?repository='+encodeURIComponent(nested));assert.equal(history.statusCode,200,history.body);
+    assert.equal(history.json().commits[0].id,nestedHead);
+    const directory=await app.inject(base+'/files/content?path='+encodeURIComponent(nested));assert.equal(directory.statusCode,400,directory.body);
+    const content=await app.inject(base+'/files/content?path='+encodeURIComponent(changed));assert.equal(content.statusCode,200,content.body);
+    assert.equal(content.json().text,'worktree\n');
   }finally{await app.close();await rm(root,{recursive:true,force:true});}
 });
 

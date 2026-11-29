@@ -8,7 +8,9 @@ function setup(t:any, title='原生标题',source='appServer') {
   const calls:any[]=[], changes:any[]=[], threads=new Map<string,any>();
   let next=0;
   const permission={approvalPolicy:'never',approvalsReviewer:'user',sandbox:{type:'dangerFullAccess'}};
-  server.close=async()=>{};
+  const exited=Promise.withResolvers<void>();
+  server.whenExited=()=>exited.promise;
+  server.close=async()=>{exited.resolve();};
   server.request=async(method:string,params:any)=>{
     calls.push({method,params});
     if(method==='thread/start') {
@@ -29,6 +31,8 @@ function setup(t:any, title='原生标题',source='appServer') {
       return {turn};
     }
     if(method==='thread/read')return {thread:threads.get(params.threadId)};
+    if(method==='thread/loaded/list')return {data:[...threads.keys()],nextCursor:null};
+    if(method==='thread/turns/list')return {data:threads.get(params.threadId)?.turns??[],nextCursor:null};
     if(method==='thread/name/set') {threads.get(params.threadId).name=params.name;return {};}
     if(method==='thread/unsubscribe')return {status:'unsubscribed'};
     if(method==='turn/interrupt')return {};
@@ -38,12 +42,11 @@ function setup(t:any, title='原生标题',source='appServer') {
   (runtime as any).server=server;
   t.mock.method(runtime as any,'getServer',async()=>server);
   t.mock.method(runtime as any,'resolvePermissions',async()=>permission);
-  t.mock.method(runtime as any,'validateTurnOptions',async()=>{});
   t.mock.method(runtime as any,'readThread',async(id:string)=>threads.get(id));
   server.on('notification',(message:any)=>(runtime as any).onNotification(message));
   runtime.on('change',change=>changes.push(change));
   t.after(()=>runtime.close());
-  return {runtime,server,calls,threads,changes};
+  return {runtime,server,calls,threads,changes,exited};
 }
 async function settle(runtime:Runtime,id:string){await (runtime as any).state(id).titleGeneration?.promise;}
 
@@ -208,11 +211,11 @@ test('abort cancels title generation even when primary turn has already complete
 });
 
 test('close waits for an already-sent name write before stopping native server',async t=>{
-  const {runtime,server}=setup(t),entered=Promise.withResolvers<void>(),gate=Promise.withResolvers<void>();
+  const {runtime,server,exited}=setup(t),entered=Promise.withResolvers<void>(),gate=Promise.withResolvers<void>();
   const {threadId}=await runtime.create({cwd:process.cwd(),clientRequestId:'create'});
   const request=server.request;let stopped=false;
   server.request=async(method:string,params:any)=>{if(method==='thread/name/set'){entered.resolve();await gate.promise;}return request(method,params);};
-  server.close=async()=>{stopped=true;};
+  server.close=async()=>{stopped=true;exited.resolve();};
   const rename=runtime.rename(threadId,'手动名称');await entered.promise;
   const closing=runtime.close();await new Promise(resolve=>setImmediate(resolve));assert.equal(stopped,false);
   gate.resolve();await rename;await closing;assert.equal(stopped,true);
@@ -311,7 +314,7 @@ function delayedUnknownStart(t:any) {
     if(method==='thread/start'&&params.ephemeral&&++starts===1){env.calls.push({method,params});env.threads.set(thread.id,thread);late=onLateOutcome??(()=>{});throw Object.assign(Error('RPC thread/start timed out; outcome is uncertain'),{outcomeUnknown:true});}
     return request(method,params);
   };
-  env.server.close=async()=>late({error:Error('App-server closed')});
+  env.server.close=async()=>{late({error:Error('App-server closed')});env.exited.resolve();};
   return {...env,thread,result,starts:()=>starts,reply:(outcome:any={result})=>late(outcome),started:()=>env.server.emit('notification',{method:'thread/started',params:{thread}})};
 }
 
@@ -363,11 +366,13 @@ test('failure ends an unknown start cleanup owner and does not write a title',as
   assert.equal(env.calls.filter(c=>c.method==='thread/name/set').length,0);
 });
 
-test('release closes an otherwise idle owned server to settle unknown temporary cleanup',async t=>{
+test('release retains the process while temporary cleanup is unknown and final close settles it',async t=>{
   const env=delayedUnknownStart(t);
   const first=await env.runtime.create({cwd:process.cwd(),clientRequestId:'first',prompt:'first task'});await settle(env.runtime,first.threadId);
   const released=await env.runtime.release(first.threadId);
-  assert.equal(released.handoffReady,true);assert.equal(env.server.listenerCount('notification'),1);
+  assert.equal(released.handoffReady,false);assert.equal(released.runtimeStopped,false);
+  assert.equal(env.server.listenerCount('notification'),2);
+  await env.runtime.close();assert.equal(env.server.listenerCount('notification'),1);
   assert.equal(env.calls.filter(c=>c.method==='thread/name/set').length,0);
 });
 
@@ -379,14 +384,15 @@ for(const stage of ['thread/start','turn/start'])test(`release does not wait for
     if(method===stage&&(params.ephemeral||params.outputSchema)){result=value;entered.resolve();return gate.promise;}
     return value;
   };
-  env.server.close=async()=>gate.reject(Error('App-server closed'));
+  env.server.close=async()=>{gate.reject(Error('App-server closed'));env.exited.resolve();};
   const first=await env.runtime.create({cwd:process.cwd(),clientRequestId:'first',prompt:'first task'});await entered.promise;
   let released=false;const operation=env.runtime.release(first.threadId).then(value=>{released=true;return value;});
   try {
     await new Promise(resolve=>setImmediate(resolve));assert.equal(released,true,'Release must not wait for the 120-second RPC budget');
-    assert.equal((await operation).handoffReady,true);
+    assert.equal((await operation).handoffReady,false);
     assert.equal(env.calls.filter(c=>c.method==='thread/name/set').length,0);
-    assert.equal(env.server.listenerCount('notification'),1);
+    assert.equal(env.server.listenerCount('notification'),2);
+    await env.runtime.close();assert.equal(env.server.listenerCount('notification'),1);
   } finally {gate.resolve(result);await operation;}
 });
 
@@ -420,7 +426,7 @@ test('late turn metadata interrupts after the initial unsubscribe but keeps unkn
     if(method==='turn/start'&&params.outputSchema){tempId=params.threadId;entered.resolve();return gate.promise;}
     return value;
   };
-  env.server.close=async()=>gate.reject(Error('App-server closed'));
+  env.server.close=async()=>{gate.reject(Error('App-server closed'));env.exited.resolve();};
   const first=await env.runtime.create({cwd:process.cwd(),clientRequestId:'first',prompt:'first task'});await entered.promise;
   const second=await env.runtime.create({cwd:process.cwd(),clientRequestId:'second'}),other=(env.runtime as any).state(second.threadId);
   other.activeTurnId='other-active-turn';await env.runtime.release(first.threadId);

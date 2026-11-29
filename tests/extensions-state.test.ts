@@ -111,3 +111,26 @@ test('fresh section failures preserve successful sibling inventories and stale e
  current=mergeExtensionSection(current,section('mcp',[],{sources:[{id:'mcp',status:'error',count:null,reason:null}]}));assert.equal(current.items.some(x=>x.key==='mcp'),true);
  const app=extensionPlugin({key:'app',kind:'app'}),remount=mergeExtensionSection(null,section('apps',[app],{cache:{stale:true,fetchedAt:3,lastSuccessAt:1},sources:[{id:'apps',status:'error',count:null,reason:null}]}));assert.equal(remount.items[0].key,'app');
 });
+
+for(const kind of ['plugin','skill'] as const)test(`${kind} partial membership retains stale A, updates B, adds C until complete`,()=>{
+ const rows=(ids:string[])=>ids.map(key=>extensionPlugin({key,id:key,kind,writable:true,name:key}));
+ const primary=kind==='plugin'?'plugins':'skills',directories=kind==='plugin'?'plugin-directories':'skill-directories';
+ const sources=(partial=false)=>[{id:primary,status:'ok',count:2,reason:null,lastSuccessAt:partial?20:10},{id:directories,status:partial?'partial':'ok',count:partial?1:0,reason:null,lastSuccessAt:partial?undefined:10}];
+ let current=mergeExtensionSection(null,section('installed',rows(['A','B']),{sources:sources()}));
+ current=mergeExtensionSection(current,section('installed',rows(['B','C']).map(row=>({...row,name:row.name+' new'})),{sources:sources(true)}));
+ assert.deepEqual(current.items.map(row=>row.key).sort(),['A','B','C']);
+ const a=current.items.find(row=>row.key==='A')!;assert.equal(a.stale,true);assert.equal(a.writable,false);assert.equal(current.items.find(row=>row.key==='B')?.name,'B new');
+ assert.equal(current.sources.find(source=>source.id===primary)?.lastSuccessAt,10);
+ current=mergeExtensionSection(current,section('installed',rows(['B','C']),{sources:sources()}));assert.deepEqual(current.items.map(row=>row.key).sort(),['B','C']);assert.ok(current.items.every(row=>!row.stale));
+});
+
+test('complete Apps inventory drops absent IDs even with partial metadata',()=>{
+ let current=mergeExtensionSection(null,section('apps',[extensionPlugin({kind:'app',key:'A'})],{sources:[{id:'apps',status:'ok',count:1,reason:null}]}));
+ current=mergeExtensionSection(current,section('apps',[extensionPlugin({kind:'app',key:'B'})],{sources:[{id:'apps',status:'ok',count:1,reason:null},{id:'apps-metadata',status:'partial',count:0,reason:null}]}));
+ assert.deepEqual(current.items.map(row=>row.key),['B']);
+});
+
+test('rows emitted before a primary source failure remain unverified and cannot be managed',()=>{
+ const incoming=section('installed',[extensionPlugin({key:'A',writable:true})],{sources:[{id:'plugins',status:'error',count:null,reason:null}]});
+ const row=mergeExtensionSection(null,incoming).items[0];assert.equal(row.stale,true);assert.equal(row.writable,false);
+});

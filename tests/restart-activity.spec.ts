@@ -65,6 +65,23 @@ test('changed activity updates the same dialog and needs a new explicit click',a
  expect(fixture.writes.at(-1).body.mode).toBe('force');expect(fixture.errors).toEqual([]);
 });
 
+for(const width of [1280,390])for(const locale of ['zh-CN','en'])test(`owned exit and cleanup have actionable restart blockers ${locale} ${width}`,async({page},info)=>{
+ const en=locale==='en',fixture=await setup(page,{width,locale});
+ const pending=(code:string)=>({...report(),complete:false,canRestart:false,blockers:[code],issues:[{stage:'runtime',message:'fixture diagnostic'}]});
+ fixture.set(pending('runtimeExit'));const opener=page.getByRole('button',{name:en?'Restart Codex':'重启Codex',exact:true});
+ await opener.click();const dialog=page.getByRole('dialog');
+ await expect(dialog.locator('.restart-blockers')).toContainText(en?'process to exit':'进程退出');
+ await expect(dialog.locator('.restart-execute')).toBeDisabled();
+ await dialog.screenshot({path:info.outputPath('waiting.png')});
+ fixture.set(pending('runtimeCleanup'));const recheck=dialog.getByRole('button',{name:en?'Check again':'重新检查',exact:true});
+ await recheck.focus();await page.keyboard.press('Enter');
+ await expect(dialog.locator('.restart-blockers')).toContainText(en?'retry cleanup':'重试清理');
+ await expect(recheck).toBeFocused();await expect(dialog.locator('.restart-execute')).toBeDisabled();
+ await dialog.screenshot({path:info.outputPath('cleanup.png')});
+ fixture.set(report());await recheck.click();await expect(dialog.locator('.restart-execute')).toBeEnabled();
+ await page.keyboard.press('Escape');await expect(opener).toBeFocused();expect(fixture.writes).toHaveLength(0);
+});
+
 test('incomplete checks retain known sessions and details without authorizing force',async({page},info)=>{
  const fixture=await setup(page,{width:360,active:true});fixture.set({...report(true),complete:false,canForce:false,issues:[{threadId:'unverified',stage:'thread/read',message:'Demo status read failed: <script>never run</script> '+ 'long diagnostic '.repeat(20)}]});
  await page.getByRole('button',{name:'重启Codex',exact:true}).click();const dialog=page.getByRole('dialog');

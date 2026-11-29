@@ -50,7 +50,7 @@ test('Web fork API persists native numbered names, retries once and flattens des
   let app:any;
   try{
     await initializeAuth(dir,'fork-api-password-long');
-    app=await buildServer({dataDir:dir,origin:'http://localhost:3000',projects:new Projects(dir),runtime});
+    app=await buildServer({dataDir:dir,origin:'http://localhost:3000',projects:new Projects(dir),runtime});runtime.setViewerCount(1); // This HTTP fixture represents a visible client.
     await (runtime as any).call('fixture/native-thread',{threadId:'source',status:{type:'notLoaded'},thread:{cwd:dir,name:'Navigation',turns}});
     const csrf=await app.inject({url:'/api/auth/session',headers:{host:'localhost:3000'}});
     const headers:any={host:'localhost:3000',origin:'http://localhost:3000','x-csrf-token':csrf.json().csrfToken,cookie:csrf.headers['set-cookie'].split(';')[0]};

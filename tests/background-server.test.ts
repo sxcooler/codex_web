@@ -13,6 +13,7 @@ test('managed worker close failure releases HTTP, control and its record while p
  try{
   for(const dir of ['scripts','src/server','.local/web'])await mkdir(join(root,dir),{recursive:true});
   await copyFile(new URL('../scripts/server-control.ts',import.meta.url),join(root,'scripts/server-control.ts'));
+  await copyFile(new URL('../scripts/managed-instance.ts',import.meta.url),join(root,'scripts/managed-instance.ts'));
   await copyFile(new URL('../src/server/lifecycle.ts',import.meta.url),join(root,'src/server/lifecycle.ts'));
   await writeFile(join(root,'src/server/main.ts'),`import {createServer} from 'node:http';import {writeFile} from 'node:fs/promises';export async function startServer(){const server=createServer((req,res)=>res.end('fixture'));await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));await writeFile(new URL('../../.local/web/fixture-port.json',import.meta.url),JSON.stringify(server.address().port));return {prepareRestart:async()=>{},close:async()=>{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));throw Error('native-close-failure');}};}`);
   worker=spawn(process.execPath,[join(root,'scripts/server-control.ts'),'--worker'],{cwd:root,windowsHide:true});
@@ -100,6 +101,7 @@ test('background startup survives launcher exit, authenticates control, reuses a
   try {
     await mkdir(join(root,'scripts'),{recursive:true}); await mkdir(join(root,'src/server'),{recursive:true}); await mkdir(join(root,'.local/web'),{recursive:true});
     await copyFile(new URL('../scripts/server-control.ts',import.meta.url),join(root,'scripts/server-control.ts'));
+    await copyFile(new URL('../scripts/managed-instance.ts',import.meta.url),join(root,'scripts/managed-instance.ts'));
     await copyFile(new URL('../src/server/lifecycle.ts',import.meta.url),join(root,'src/server/lifecycle.ts'));
     await mkdir(join(root,'scripts/windows'),{recursive:true});
     await copyFile(new URL('../scripts/windows/background-host.ps1',import.meta.url),join(root,'scripts/windows/background-host.ps1'));
@@ -112,7 +114,7 @@ test('background startup survives launcher exit, authenticates control, reuses a
     const forbidden=await fetch(`http://127.0.0.1:${state.port}/stop`,{method:'POST'}); assert.equal(forbidden.status,403);
     const crossOrigin=await fetch(`http://127.0.0.1:${state.port}/stop`,{method:'POST',headers:{Authorization:`Bearer ${state.token}`,Origin:'https://example.invalid'}}); assert.equal(crossOrigin.status,403);
     await writeFile(join(root,'.local/web/server-control.json'),JSON.stringify({...state,token:'0'.repeat(64)}));
-    assert.equal((await run('--stop')).code,0);
+    const unverified=await run('--stop');assert.notEqual(unverified.code,0,unverified.output);assert.match(unverified.output,/identity|verify|403/i);
     assert.equal((await fetch(`http://127.0.0.1:${port}`)).status,200,'stale identity cannot stop live server');
     await writeFile(join(root,'.local/web/server-control.json'),JSON.stringify(state));
     const again=await run('--background'); assert.equal(again.code,0,again.output); assert.match(again.output,/Already running/);

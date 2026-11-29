@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { EventEmitter } from 'node:events';
 import { isDeepStrictEqual } from 'node:util';
 import {setTimeout as wait} from 'node:timers/promises';
@@ -14,9 +15,16 @@ import {runExtensionCli,type ExtensionMutation,type ExtensionSection} from './ex
 import {ExtensionService} from './extension-service.ts';
 import { itemWithTimes } from './itemTimes.ts';
 import {diagnosticId,type DiagnosticEvent} from '../server/diagnostics.ts';
+import type {ModelCatalog,ModelList} from './model-catalog.ts';
+import {modelReadBlockers,runtimeAdmissionErrors} from './runtime-errors.ts';
+import type {LastTaskSettings} from './last-task-settings.ts';
 
 export type NativeInput = { type: 'text'; text: string; text_elements: [] } | { type: 'localImage'; path: string };
 export type TurnOptions = { model?: string; effort?: string; permissionMode?: PermissionMode; nativeInput?: NativeInput[] };
+type CreatePreferences={
+  read?:()=>LastTaskSettings['lastUsed'];
+  record:(pair:NonNullable<LastTaskSettings['lastUsed']>)=>LastTaskSettings|undefined;
+};
 export type NativeProjectContext={home:string;epoch:string};
 const directoryKey=(path:string)=>process.platform==='win32'?resolve(path.replaceAll('/','\\').replace(/^\\\\\?\\UNC\\/i,'\\\\').replace(/^\\\\\?\\/,'')).toLowerCase():resolve(path);
 export type NativeProject={id:string;name:string;roots:Array<{path:string}>};
@@ -25,6 +33,7 @@ export type RestartIssue={stage:string;threadId?:string;message:string;code?:str
 export type RestartInspection={checkedAt:string;complete:boolean;sessions:RestartSession[];blockers:string[];issues:RestartIssue[];canRestart:boolean;canForce:boolean;version:string};
 export type RestartSelection={mode?:'normal'|'force';version?:string};
 export type RestartScope={epoch:string;sessions:Array<{threadId:string;turnId?:string}>};
+export type ReclaimResult={outcome:'alreadyStopped'|'stopped'|'blocked'|'unverified';inspection?:RestartInspection};
 type Id = string | number;
 type Options = {
   executable: string;
@@ -40,6 +49,7 @@ type Change = { id: string; threadId: string; kind: string; revision: number; pa
 type Waiter = { promise: Promise<'started' | 'completed' | 'failed'>; resolve: (value: 'started' | 'completed' | 'failed') => void };
 type PendingRequest = { requestId: string; nativeId: Id; method: string; params: Record<string, any>; epoch: string; threadId: string; turnId: string; answered: boolean };
 type ThreadState = {
+  lastEvictedSequence?: number;
   titleGeneration?: {controller:AbortController;promise:Promise<void>};
   nameWrite?: Promise<any>;
   nameRevision?: number;
@@ -72,6 +82,7 @@ type ThreadState = {
   // History/status reconciliation cannot validate effective cwd and permission grants.
   contextUnknown?: boolean;
   pendingCwdIdentity?: {cwd:string;projectId:string};
+  unconfirmedStart?:{clientId:string;turnId?:string;conflict?:boolean};
   error?: string;
   liveTurns: Map<string, any>;
   loaded: boolean;
@@ -96,6 +107,7 @@ type ThreadState = {
   waiter?: Waiter;
 };
 type Idempotent = { signature: string; promise: Promise<any> };
+type NativeShutdown = {server:AppServer;epoch:string;force:boolean;exited:boolean;cleanup?:Promise<void>;error?:unknown};
 
 const HISTORY_SIZE = 20;
 // ponytail: bound first-paint native reads; a single oversized turn still needs native item pagination.
@@ -183,8 +195,19 @@ export class Runtime extends EventEmitter {
   private server?: AppServer;
   private starting?: Promise<AppServer>;
   private stopping?: Promise<void>;
+  private shutdownState?:NativeShutdown;
+  private reloadStop?:AppServer;
   private releaseQueued = false;
   private idleTimer?: ReturnType<typeof setTimeout>;
+  private idleDeadline?:number;
+  private idleRetryAt=0;
+  private viewerCount?:number;
+  private viewerHandoffUntil=0;
+  private activityRevision=0;
+  private reclaiming?:Promise<ReclaimResult>;
+  private idleWaitingForReads=false;
+  private lastReclaim?:{reason:string;outcome:ReclaimResult['outcome'];checkedAt:string};
+  private backgroundContext=new AsyncLocalStorage<{server?:AppServer;epoch:string}>();
   private closed = false;
   private updating=false;
   private reloading?:Promise<any>;
@@ -204,8 +227,14 @@ export class Runtime extends EventEmitter {
   private failures = 0;
   private diagnosticsSeen = 0;
   private initializeInfo?: any;
-  private modelCatalog?: { epoch: string; expiresAt: number; data: any[] };
-  private modelLoading?: { epoch: string; promise: Promise<{ data: any[]; nextCursor: null }> };
+  private readonly modelInstance=this.epoch;
+  private modelRevision=0;
+  private modelVersion=0;
+  private modelCatalog?: { epoch:string; readAt:number; data:any[] };
+  private modelFailure?: ModelCatalog['error'];
+  private modelLoading?: { epoch:string; revision:number; refresh:boolean; promise:Promise<ModelList>; followup?:Promise<ModelList> };
+  private modelConfigSequence=0;
+  private modelConfigs=new Map<string,{sequence:number;fingerprint:string}>();
   private forkHeaders=new Map<string,{thread:any;expiresAt:number}>();
   private listReads=new Map<string,{epoch:string;promise:Promise<any>}>();
   private headerReads=new Map<string,{epoch:string;promise:Promise<any>}>();
@@ -218,7 +247,58 @@ export class Runtime extends EventEmitter {
     this.idleMs = options.idleMs ?? 10 * 60_000;
     this.sandbox = options.sandbox ?? 'danger-full-access';
     if (!options.executable || !options.cwd || !Number.isSafeInteger(this.idleMs) || this.idleMs < 1) throw runtimeError(400, 'RUNTIME_INVALID_INPUT', 'Invalid runtime options');
-    this.on('accountChanged',(event?:{method?:string})=>this.extensionCatalog.invalidate(event?.method));
+    this.on('accountChanged',(event?:{method?:string})=>{this.extensionCatalog.invalidate(event?.method);if(event?.method==='account/updated')this.invalidateModels();});
+  }
+
+  isRunning():boolean{return !!this.server&&!this.starting&&!this.stopping&&!this.shutdownState&&!this.closed&&!this.updating&&!this.reloadStop;}
+
+  touch():void{if(this.isRunning()&&!this.backgroundContext.getStore())this.noteActivity();}
+
+  background<T>(work:()=>Promise<T>):Promise<T>{
+    return this.backgroundContext.run(this.backgroundContext.getStore()??{server:this.server,epoch:this.epoch},work);
+  }
+
+  setViewerCount(count:number):void{
+    if(!Number.isSafeInteger(count)||count<0)throw runtimeError(400,'RUNTIME_INVALID_INPUT','Invalid viewer count');
+    if(this.viewerCount===count)return;
+    // A route change closes the old event stream before the new one subscribes.
+    this.viewerHandoffUntil=count===0&&this.viewerCount?performance.now()+2000:0;
+    this.viewerCount=count;this.activityRevision++;this.idleRetryAt=0;this.scheduleIdle();
+  }
+
+  private assertBackground(server=this.server):void{
+    const context=this.backgroundContext.getStore();
+    if(context&&(!context.server||context.server!==server||server!==this.server||context.epoch!==this.epoch||this.stopping||this.shutdownState||this.closed||this.updating||this.reloadStop))throw runtimeError(503,'RUNTIME_BACKGROUND_DEFERRED','Native background read deferred while runtime is sleeping or changed');
+  }
+
+  private noteActivity():void{
+    try{this.assertBackground();}catch{return;}
+    this.activityRevision++;this.idleDeadline=undefined;this.idleRetryAt=0;
+    this.scheduleIdle();
+  }
+
+  reclaim(reason:'manual'|'automatic'='automatic'):Promise<ReclaimResult>{
+    if(this.reclaiming)return this.reclaiming;
+    if(!this.server)return Promise.resolve({outcome:this.starting?'blocked':'alreadyStopped'});
+    const server=this.server,epoch=this.epoch,revision=this.activityRevision;
+    const operation=async():Promise<ReclaimResult>=>{
+      const inspection=await this.inspectRestart();
+      if(!inspection.complete)return {outcome:'unverified',inspection};
+      if(!inspection.canRestart)return {outcome:'blocked',inspection};
+      if(server!==this.server||epoch!==this.epoch||revision!==this.activityRevision)return {outcome:'blocked',inspection};
+      try{this.assertIdle();}catch{this.idleWaitingForReads=!!(this.inFlight||this.reads);return {outcome:'blocked',inspection};}
+      // No await between the final admission fence and closeIdleServer setting stopping.
+      try{return {outcome:await this.closeIdleServer(false,false,{server,epoch,revision})?'stopped':'blocked',inspection};}
+      catch(error){return {outcome:'unverified',inspection:{...inspection,complete:false,canRestart:false,canForce:false,issues:[...inspection.issues,{stage:'shutdown',message:String((error as any)?.message??error)}]}};}
+    };
+    this.reclaiming=operation().then(result=>{
+      this.lastReclaim={reason,outcome:result.outcome,checkedAt:new Date().toISOString()};return result;
+    }).finally(()=>{
+      this.reclaiming=undefined;
+      if(this.server&&!this.idleWaitingForReads&&revision===this.activityRevision)this.idleRetryAt=performance.now()+30_000;
+      this.scheduleIdle();
+    });
+    return this.reclaiming;
   }
 
   async list(cursor?: string, archived = false, sortKey:'updated_at'|'created_at'='updated_at', searchTerm?:string, projectId?:null): Promise<{ data: any[]; nextCursor: string | null }> {
@@ -305,7 +385,7 @@ export class Runtime extends EventEmitter {
   private async updateThreadIdentity<T>(threadId:string,operation:(before:any)=>Promise<T>):Promise<T>{
     this.requireString(threadId,'threadId');const state=this.state(threadId);
     if(state.releasePromise||state.reserved||state.activeTurnId||state.pending.size||state.contextUnknown||state.error||state.externalWriter||['active','systemError'].includes(state.nativeStatus?.type))throw runtimeError(409,'RUNTIME_THREAD_BUSY','Thread already has active or unresolved work');
-    state.reserved=true;
+    this.noteActivity();state.reserved=true;
     try{
       const revision=state.activityRevision,identity=state.identityRevision;
       this.headerReads.delete(threadId);const before=await this.threadHeaderRead(threadId);
@@ -321,7 +401,8 @@ export class Runtime extends EventEmitter {
     if(state.subagent)return Promise.reject(runtimeError(404,'RUNTIME_SUBAGENT_THREAD','子 Agent 会话不单独展示，请返回主会话。'));
     if(state.openPromise)return state.openPromise;
     if(state.reserved||state.activeTurnId||state.pending.size||(state.loaded&&!state.contextUnknown&&!state.released&&!state.error&&!state.externalWriter&&state.nativeStatus?.type==='idle'))return Promise.resolve({phase:this.phase(state),epoch:this.epoch});
-    state.reserved=true;
+    if(state.unconfirmedStart)return this.snapshot(threadId,{window:true}).then(()=>state.unconfirmedStart?{phase:this.phase(state),epoch:this.epoch}:this.open(threadId));
+    this.noteActivity();state.reserved=true;
     const operation=async()=>{
       try {
         const owned=state.loaded&&!state.contextUnknown&&!state.released&&!state.externalWriter;
@@ -453,10 +534,11 @@ export class Runtime extends EventEmitter {
         if(index>=0)mergedThread.turns[index]=structuredClone(recovered);
       }
       if (!state.syncConflict&&state.activityRevision===activityRevision&&thread.status?.type === 'notLoaded') state.loaded = false;
-      if (!state.contextUnknown && state.error && state.recoverOnIdle && ['idle', 'notLoaded'].includes(thread.status?.type)
-        && !state.activeTurnId && !state.pending.size && !thread.turns.some((turn: any) => turn.status === 'inProgress')) {
-        state.error = undefined;
-        state.recoverOnIdle = false;
+      if (!state.contextUnknown && ['idle', 'notLoaded'].includes(thread.status?.type)
+        && !state.activeTurnId && !state.pending.size && !thread.turns.some((turn: any) => turn.status === 'inProgress')
+        && (!state.unconfirmedStart||thread.turns.some((turn:any)=>(!state.unconfirmedStart!.conflict&&turn.id===state.unconfirmedStart!.turnId)||turn.items?.some((item:any)=>item.type==='userMessage'&&item.clientId===state.unconfirmedStart!.clientId)))) {
+        if(state.recoverOnIdle){state.error=undefined;state.recoverOnIdle=false;}
+        state.unconfirmedStart=undefined;
       }
       if (this.phase(state) !== previousPhase || state.error !== previousError) this.change(threadId, 'status');
       this.scheduleIdle();
@@ -671,14 +753,18 @@ export class Runtime extends EventEmitter {
     }
   }
 
-  create(input: { cwd: string; clientRequestId: string; prompt?: string; nativeProjectId?:string|null } & TurnOptions): Promise<any> {
+  create(input: { cwd: string; clientRequestId: string; prompt?: string; nativeProjectId?:string|null } & TurnOptions, preferences?:CreatePreferences): Promise<any> {
     this.requireString(input?.cwd, 'cwd');
     this.requireRequestId(input?.clientRequestId);
     if (input.prompt !== undefined && typeof input.prompt !== 'string') throw runtimeError(400, 'RUNTIME_INVALID_INPUT', 'prompt must be a string');
-    if (input.model !== undefined && typeof input.model !== 'string') throw runtimeError(400, 'RUNTIME_INVALID_INPUT', 'model must be a string');
+    this.validateTurnInput(input);
     if(input.nativeProjectId!==undefined&&input.nativeProjectId!==null)this.requireString(input.nativeProjectId,'nativeProjectId');
-    return this.idempotent(input.clientRequestId, JSON.stringify(['create', input.cwd, input.prompt ?? null, input.model ?? null, input.effort ?? null, input.permissionMode ?? null, input.nativeInput ?? null,input.nativeProjectId??null]), async () => {
-      if (input.model) await this.validateTurnOptions(input, input.cwd);
+    return this.idempotent(input.clientRequestId, JSON.stringify(['create', input.cwd, input.prompt ?? null, input.model ?? null, input.effort ?? null, input.permissionMode ?? null, input.nativeInput ?? null,input.nativeProjectId??null,!!preferences?.read]), async () => {
+      const hasTask=!!(input.prompt?.trim()||input.nativeInput?.length);
+      if(hasTask&&preferences?.read&&input.model===undefined&&input.effort===undefined){
+        const remembered=preferences.read();
+        if(remembered)input={...input,model:remembered.model,effort:remembered.effort??undefined};
+      }
       const policy = await this.resolvePermissions(input.permissionMode, input.cwd);
       const result = await this.mutation<any>('thread/start', { cwd: input.cwd, ...(input.nativeProjectId?{projectId:input.nativeProjectId}:{}), ...(input.model ? { model: input.model } : {}), ...(policy ? threadPermissionOptions(policy) : {}) });
       const threadId = result?.thread?.id;
@@ -686,7 +772,7 @@ export class Runtime extends EventEmitter {
       const state = this.state(threadId);
       state.loaded = true;
       state.released = false;
-      state.emptyThreadEpoch = input.prompt ? undefined : this.epoch;
+      state.emptyThreadEpoch = this.epoch;
       try {
         if(input.nativeProjectId&&result.thread.projectId!==input.nativeProjectId)throw runtimeError(503,'RUNTIME_UNAVAILABLE','Native thread project identity was not confirmed; no task was sent');
         if(typeof result.thread.cwd!=='string'||typeof result.cwd!=='string'||directoryKey(result.thread.cwd)!==directoryKey(input.cwd)||directoryKey(result.cwd)!==directoryKey(input.cwd)){state.contextUnknown=true;state.error='Native working directory was not confirmed';throw runtimeError(503,'RUNTIME_UNAVAILABLE','Native thread working directory was not confirmed; no task was sent');}
@@ -697,14 +783,16 @@ export class Runtime extends EventEmitter {
         state.reasoningEffort = result.reasoningEffort;
         state.nativeName = result.thread.name;
         this.change(threadId, 'thread', { thread: this.threadHeader(result.thread) });
-        await this.validateTurnOptions(input, input.cwd, state.model);
-        if (!input.prompt && !input.nativeInput?.length) return { threadId, status: 'idle' };
+        if (!hasTask) return { threadId, status: 'idle' };
         const accepted=await this.startTurn(threadId, input.prompt ?? '', input, state, state.permissions);
+        const lastTaskSettings=typeof state.model==='string'&&state.model.trim()
+          ?preferences?.record({model:state.model,effort:typeof state.reasoningEffort==='string'&&state.reasoningEffort.trim()?state.reasoningEffort:null})
+          :undefined;
         state.initialHistory={epoch:this.epoch,turnId:accepted.turnId};
         if(input.prompt?.trim()&&!state.nativeName&&!state.nameRevision)this.startTitleGeneration(threadId,input.prompt,result.modelProvider,result.thread.source,state);
         const initialThread=this.mergeThread({...result.thread,turns:result.thread.turns??[]},state);
         this.rememberSync(state,initialThread);
-        return {...accepted,initialSnapshot:this.browserSnapshot(initialThread,state,true)};
+        return {...accepted,initialSnapshot:this.browserSnapshot(initialThread,state,true),...(lastTaskSettings?{lastTaskSettings}:{})};
       } catch (error) {
         throw Object.assign(this.mapError(error), { partial: { threadId } });
       }
@@ -767,7 +855,7 @@ export class Runtime extends EventEmitter {
     this.requireString(threadId, 'threadId');
     if (typeof input?.text !== 'string' || (!input.text && !input.nativeInput?.length)) throw runtimeError(400, 'RUNTIME_INVALID_INPUT', 'text or attachments are required');
     this.requireRequestId(input?.clientRequestId);
-    if (input.model !== undefined && typeof input.model !== 'string') throw runtimeError(400, 'RUNTIME_INVALID_INPUT', 'model must be a string');
+    this.validateTurnInput(input);
     if (input.expectedTurnId !== undefined) this.requireString(input.expectedTurnId, 'expectedTurnId');
     return this.idempotent(input.clientRequestId, JSON.stringify(['send', threadId, input.text, input.model ?? null, input.effort ?? null, input.permissionMode ?? null, input.nativeInput ?? null, input.expectedTurnId ?? null]), async () => {
       const state = this.state(threadId);
@@ -775,7 +863,6 @@ export class Runtime extends EventEmitter {
       this.requireUserThread({id:threadId});
       if (input.expectedTurnId !== undefined) {
         if (input.model !== undefined || input.effort !== undefined || input.permissionMode !== undefined) throw runtimeError(400, 'RUNTIME_INVALID_INPUT', '插话沿用当前轮次的模型、推理强度和权限');
-        await this.validateTurnOptions(input, state.cwd ?? this.options.cwd, state.model);
         if (!state.loaded || state.released || state.releasePromise || state.reserved || state.pending.size || state.contextUnknown || state.error || state.syncConflict || state.activeTurnId !== input.expectedTurnId) throw runtimeError(409, 'RUNTIME_STEER_CONFLICT', '当前轮次已变化或无法插话，请刷新后重新发送');
         const result = await this.mutation<any>('turn/steer', {
           threadId, expectedTurnId: input.expectedTurnId, clientUserMessageId: input.clientRequestId,
@@ -790,14 +877,15 @@ export class Runtime extends EventEmitter {
         } catch { this.change(threadId, 'resync'); }
         return { threadId, turnId: result.turnId, status: 'steered' };
       }
-      if (state.releasePromise || state.reserved || state.activeTurnId || state.pending.size || state.contextUnknown || state.error || state.syncConflict || state.externalWriter || ['active', 'systemError'].includes(state.nativeStatus?.type)) throw runtimeError(409, 'RUNTIME_THREAD_BUSY', 'Thread already has active or unresolved work');
+      if (state.releasePromise || state.reserved || state.activeTurnId || state.pending.size || state.contextUnknown || state.error || state.unconfirmedStart || state.syncConflict || state.externalWriter || ['active', 'systemError'].includes(state.nativeStatus?.type)) throw runtimeError(409, 'RUNTIME_THREAD_BUSY', 'Thread already has active or unresolved work');
       state.releaseRequested = false;
       state.handoffReady = false;
-      state.reserved = true;
+      this.noteActivity();state.reserved = true;
       await this.discardWriterLease(state);
       state.waiter = this.waiter();
       state.completion = this.completion();
       this.change(threadId, 'phase');
+      let starting=false;
       try {
         if (!state.cwd) {
           const read = await this.call<any>('thread/read', { threadId, includeTurns: false });
@@ -816,23 +904,35 @@ export class Runtime extends EventEmitter {
           state.released = false;
           state.nativeStatus = resumed.thread.status;
         }
-        await this.validateTurnOptions(input, state.cwd!, state.model);
+        starting=true;
         return await this.startTurn(threadId, input.text, input, state, policy ?? state.permissions);
       } catch (error) {
         const mapped = this.mapError(error);
-        state.error = mapped.message;
-        state.recoverOnIdle = true;
+        if(starting)throw mapped;
         state.reserved = false;
         state.waiter?.resolve('failed');
-        this.change(threadId, 'error');
+        if (runtimeAdmissionErrors.has(mapped.code)) {
+          state.completion?.resolve();
+          state.waiter = undefined;
+          state.completion = undefined;
+          this.change(threadId, 'phase');
+        } else {
+          state.error = mapped.message;
+          state.recoverOnIdle = true;
+          this.change(threadId, 'error');
+        }
         throw mapped;
       }
     });
   }
 
-  async abort(threadId: string): Promise<any> {
+  async abort(threadId: string, expectedTurnId?: string): Promise<any> {
     this.requireString(threadId, 'threadId');
     const state = this.state(threadId);
+    if(expectedTurnId!==undefined){
+      this.requireString(expectedTurnId,'expectedTurnId');
+      if(state.activeTurnId!==expectedTurnId)throw runtimeError(409,'RUNTIME_ABORT_CONFLICT','画面中的轮次已结束或已更换。');
+    }
     const generation=state.titleGeneration;
     generation?.controller.abort();
     try {
@@ -841,8 +941,8 @@ export class Runtime extends EventEmitter {
       const turnId = state.activeTurnId;
       if (!turnId) return { threadId, status: state.error ? 'unknown' : 'idle' };
       await this.mutation('turn/interrupt', { threadId, turnId });
-      if (state.activeTurnId && state.completion) await state.completion.promise;
-      return { threadId, turnId, status: state.activeTurnId ? 'interrupting' : 'idle' };
+      if (state.activeTurnId === turnId && state.completion) await state.completion.promise;
+      return { threadId, turnId, status: state.activeTurnId===turnId ? 'interrupting' : state.activeTurnId ? 'running' : 'idle' };
     } finally {await generation?.promise;}
   }
 
@@ -854,7 +954,7 @@ export class Runtime extends EventEmitter {
       return result;
     });
     if (state.reserved) return Promise.reject(runtimeError(409, 'RUNTIME_THREAD_BUSY', 'Thread operation is in progress'));
-    state.reserved = true;
+    this.noteActivity();state.reserved = true;
     state.releaseError = undefined;
     this.change(threadId, 'release');
     const operation = async () => {
@@ -896,7 +996,7 @@ export class Runtime extends EventEmitter {
           if(!state.nativeUnloaded)this.options.diagnostic?.({event:'writer_release_check',threadId:diagnosticId(threadId),outcome:'unconfirmed',reason:'unload_timeout'});
         }
         await this.finishThreadHandoff(threadId,state);
-        const runtimeStopped = state.handoffReady ? !this.server&&!this.stopping : await this.closeIdleServer();
+          const runtimeStopped = state.handoffReady ? !this.server&&!this.stopping : await this.closeIdleServer(false,false,undefined,state,automatic);
         state.handoffReady ||= !!runtimeStopped;
         return { threadId, status: 'released', nativeStatus: state.nativeReleaseStatus ?? null, runtimeStopped: !!runtimeStopped,
           handoffReady:!!state.handoffReady,...(!state.handoffReady ? { warning: 'Subscription cancelled; waiting for ownership release confirmation' } : {}) };
@@ -943,7 +1043,7 @@ export class Runtime extends EventEmitter {
   }
 
   private canUnload(state: ThreadState, thread: any): boolean {
-    if(state.syncConflict||state.activeTurnId||state.pending.size||thread.turns.some((turn:any)=>turn.status==='inProgress'))return false;
+    if(state.syncConflict||state.unconfirmedStart||state.activeTurnId||state.pending.size||thread.turns.some((turn:any)=>turn.status==='inProgress'))return false;
     if(['idle','notLoaded'].includes(thread.status?.type))return true;
     return thread.status?.type==='systemError'&&state.loaded&&!state.released&&!state.externalWriter&&thread.turns.length>0&&thread.turns.every((turn:any)=>['completed','interrupted','failed'].includes(turn.status));
   }
@@ -952,7 +1052,7 @@ export class Runtime extends EventEmitter {
     const state = this.state(threadId);
     if(this.terminalConflict(thread,state,activityRevision))state.syncConflict=true;
     if(state.syncConflict)return;
-    if(state.activityRevision===activityRevision&&!state.syncConflict)state.nativeStatus = thread.status;
+    if(state.activityRevision===activityRevision)state.nativeStatus = thread.status;
     for (const turn of thread.turns) {
       if (!['completed', 'interrupted', 'failed'].includes(turn.status)) continue;
       if(!state.completedTurns.has(turn.id)&&(state.activeTurnId===turn.id||state.liveTurns.get(turn.id)?.status==='inProgress')&&(state.activityRevision!==activityRevision||state.syncConflict))continue;
@@ -1070,7 +1170,7 @@ export class Runtime extends EventEmitter {
   // No RPC or filesystem access: sampling must not wake or wait for the native process.
   diagnosticState(){
     const native=this.server?.diagnosticState(),waiting=new Set(native?.pending.map(request=>request.threadId));
-    return {epoch:this.epoch,starting:!!this.starting,stopping:!!this.stopping,inFlight:this.inFlight,reads:this.reads,failures:this.failures,diagnosticsSeen:this.diagnosticsSeen,
+    return {idle:{viewerCount:this.viewerCount??null,deadline:this.idleDeadline??null,remainingMs:this.idleDeadline===undefined?null:Math.max(0,this.idleDeadline-performance.now()),retryAt:this.idleRetryAt||null,lastReclaim:this.lastReclaim??null},epoch:this.epoch,starting:!!this.starting,stopping:!!this.stopping,inFlight:this.inFlight,reads:this.reads,failures:this.failures,diagnosticsSeen:this.diagnosticsSeen,
       native,threads:[...this.states.entries()].filter(([id,state])=>state.loaded||state.activeTurnId||state.reserved||waiting.has(id)||((state.releaseRequested||state.released)&&!state.handoffReady)).sort(([left],[right])=>Number(waiting.has(right))-Number(waiting.has(left))).slice(0,20).map(([id,state])=>({threadId:diagnosticId(id),phase:this.phase(state),projectKey:state.diagnosticProjectKey??(state.cwd?createHash('sha256').update(process.platform==='win32'?state.cwd.toLowerCase():state.cwd).digest('hex').slice(0,24):undefined),release:{requested:!!state.releaseRequested,released:!!state.released,handoffReady:!!state.handoffReady}}))};
   }
 
@@ -1079,9 +1179,10 @@ export class Runtime extends EventEmitter {
     if (!lastId) return { reset: true, events: [] };
     const split = lastId.lastIndexOf(':');
     const epoch = split < 0 ? '' : lastId.slice(0, split);
-    const sequence = Number(split < 0 ? NaN : lastId.slice(split + 1));
-    const oldest = this.events[0]?.sequence ?? this.sequence + 1;
-    if (epoch !== this.epoch || !Number.isSafeInteger(sequence) || sequence < oldest - 1 || sequence > this.sequence) return { reset: true, events: [] };
+    const suffix = lastId.slice(split + 1);
+    const sequence = /^\d+$/.test(suffix) ? Number(suffix) : NaN;
+    const lastEvicted = this.states.get(threadId)?.lastEvictedSequence ?? 0;
+    if (epoch !== this.epoch || !Number.isSafeInteger(sequence) || sequence < lastEvicted || sequence > this.sequence) return { reset: true, events: [] };
     return { reset: false, events: this.events.filter((event) => event.sequence > sequence && event.change.threadId === threadId).map((event) => event.change) };
   }
 
@@ -1095,8 +1196,8 @@ export class Runtime extends EventEmitter {
     if (this.idleTimer) clearTimeout(this.idleTimer);
     const server = this.server;
     this.starting = undefined;
-    try{if (server){await server.close();await settleNativeTitleCleanup(server);if(this.server===server)this.server=undefined;}}
-    finally{await Promise.all([...this.states.values()].map(state=>this.discardWriterLease(state)));}
+    if(server)await this.shutdownServer(server);
+    else await Promise.all([...this.states.values()].map(state=>this.discardWriterLease(state)));
   }
 
   private state(threadId: string): ThreadState {
@@ -1121,10 +1222,13 @@ export class Runtime extends EventEmitter {
   }
 
   private async startTurn(threadId: string, text: string, input: TurnOptions & { clientRequestId: string }, state: ThreadState, policy: PermissionPolicy): Promise<any> {
+    const emptyThreadEpoch=state.emptyThreadEpoch,attempt:{clientId:string;turnId?:string;conflict?:boolean}={clientId:input.clientRequestId};
+    state.unconfirmedStart=attempt;
     state.emptyThreadEpoch = undefined;
     if (!state.waiter) state.waiter = this.waiter();
     if (!state.completion) state.completion = this.completion();
-    state.reserved = true;
+    this.noteActivity();state.reserved = true;
+    try{
     const result = await this.mutation<any>('turn/start', {
       threadId,
       clientUserMessageId: input.clientRequestId,
@@ -1138,34 +1242,69 @@ export class Runtime extends EventEmitter {
     state.permissions = structuredClone(policy);
     if (input.permissionMode !== undefined) state.selectedPermissionMode = input.permissionMode;
     const turnId = result?.turn?.id;
-    if (typeof turnId !== 'string') throw runtimeError(503, 'RUNTIME_UNAVAILABLE', 'Native turn start returned an invalid result');
+    if(typeof turnId==='string'&&turnId){if(attempt.turnId&&attempt.turnId!==turnId)attempt.conflict=true;else attempt.turnId=turnId;}
+    if (typeof turnId !== 'string'||!turnId||attempt.conflict||!['inProgress','completed','failed','interrupted'].includes(result.turn.status)) throw runtimeError(504, 'RUNTIME_RESULT_UNKNOWN', 'Native turn start returned an incomplete or conflicting result; synchronize the session before sending again');
     // A model-only change does not confirm which effort the new model resolved.
     if (input.effort !== undefined || (input.model && input.model !== state.model)) state.reasoningEffort = input.effort ?? null;
     state.model = input.model ?? state.model;
     this.mergeLiveTurn(state, result.turn);
     if (!state.completedTurns.has(turnId) && result.turn.status === 'inProgress') state.activeTurnId ??= turnId;
     state.reserved = false;
+    if(state.unconfirmedStart===attempt)state.unconfirmedStart=undefined;
     this.change(threadId, 'turn', { turn: state.liveTurns.get(turnId) ?? result.turn });
     return { threadId, turnId, status: state.completedTurns.has(turnId) ? 'completed' : result.turn.status };
+    }catch(error){
+      let mapped=this.mapError(error);
+      if(state.activeTurnId||state.pending.size||attempt.turnId)mapped=runtimeError(504,'RUNTIME_RESULT_UNKNOWN','Native activity was observed but the turn receipt was not confirmed; synchronize the session');
+      state.reserved=false;state.waiter?.resolve('failed');
+      if(mapped.code==='RUNTIME_RESULT_UNKNOWN'){
+        state.error=mapped.message;state.recoverOnIdle=true;this.change(threadId,'error');
+      }else{
+        if(state.unconfirmedStart===attempt)state.unconfirmedStart=undefined;
+        state.emptyThreadEpoch=emptyThreadEpoch;state.completion?.resolve();state.waiter=undefined;state.completion=undefined;
+        this.change(threadId,'phase');
+      }
+      throw mapped;
+    }
   }
 
-  modelInfo(){return {executable:this.options.executable,version:this.initializeInfo?.userAgent??null,readAt:this.modelCatalog?this.modelCatalog.expiresAt-5*60_000:null};}
+  modelInfo():ModelCatalog['source']{return {executable:this.options.executable,version:this.initializeInfo?.userAgent??null,readAt:this.modelCatalog?.epoch===this.epoch?this.modelCatalog.readAt:null,remote:'unknown'};}
+
+  modelSnapshot():ModelCatalog{
+    const catalog=this.modelCatalog?.epoch===this.epoch?this.modelCatalog:undefined;
+    return {data:structuredClone(catalog?.data??[]),nextCursor:null,instance:this.modelInstance,revision:this.modelVersion,source:this.modelInfo(),...(this.modelFailure?{error:{...this.modelFailure},...(catalog?{stale:true}:{})}:{})};
+  }
+
+  private publishModels(invalidated=false){this.modelVersion++;this.emit('modelsChanged',this.modelSnapshot(),invalidated);}
+
+  private invalidateModels(){this.modelRevision++;this.modelCatalog=undefined;this.modelFailure=undefined;this.modelLoading=undefined;this.publishModels(true);}
+
+  private modelReadFailed(error:unknown){
+    const nativeCode=isObject(error)?error.code:undefined;
+    const code=nativeCode==='RUNTIME_MODEL_PROVIDER_RESTART'?nativeCode:nativeCode==='RUNTIME_RESULT_UNKNOWN'?'RUNTIME_MODEL_READ_TIMEOUT':'RUNTIME_MODEL_READ_FAILED';
+    this.modelFailure={code,failedAt:Date.now()};this.publishModels();
+  }
 
   assertIdle(allowReads=false){
-    if(this.starting||this.stopping||this.writes||(!allowReads&&(this.inFlight||this.reads))||(this.server&&nativeTitleCleanupPending(this.server))||[...this.states.values()].some(s=>s.reserved||s.activeTurnId||s.pending.size||s.recoverOnIdle||s.releasePromise||s.titleGeneration||s.nameWrite||['active','systemError'].includes(s.nativeStatus?.type)))throw runtimeError(409,'RUNTIME_THREAD_BUSY',allowReads?'仍有活动任务或正在提交写入。请等待所有任务、审批和输入处理完毕后再操作。':'仍有活动会话、待处理请求或读取操作。请等待所有任务、审批和输入处理完毕后再操作。');
+    if(this.starting||this.stopping||this.shutdownState||this.writes||(!allowReads&&(this.inFlight||this.reads))||(this.server&&nativeTitleCleanupPending(this.server))||[...this.states.values()].some(s=>s.reserved||s.activeTurnId||s.pending.size||s.recoverOnIdle||s.releasePromise||s.titleGeneration||s.nameWrite||['active','systemError'].includes(s.nativeStatus?.type)))throw runtimeError(409,'RUNTIME_THREAD_BUSY',allowReads?'仍有活动任务或正在提交写入。请等待所有任务、审批和输入处理完毕后再操作。':'仍有活动会话、待处理请求或读取操作。请等待所有任务、审批和输入处理完毕后再操作。');
   }
 
-  async inspectRestart():Promise<RestartInspection>{
+  inspectRestart():Promise<RestartInspection>{return this.inspectRestartForClose();}
+
+  private async inspectRestartForClose(settlingRelease?:ThreadState):Promise<RestartInspection>{
     const server=this.server,epoch=this.epoch,deadline=Date.now()+20_000;
     const sessions=new Map<string,RestartSession>(),issues:RestartIssue[]=[],blockers:string[]=[];
     const issue=(stage:string,error:any,threadId?:string)=>{
+      if(error?.code==='RUNTIME_BACKGROUND_DEFERRED')throw error;
       const value:RestartIssue={stage,...(threadId?{threadId}:{}),message:String(error?.message??error).slice(0,2000),...(['string','number'].includes(typeof error?.code)?{code:error.code}:{})};
       issues.push(value);this.options.diagnostic?.({event:'restart_inspection',stage,threadId,outcome:'unverified',errorCode:value.code});
     };
     const request=async(method:string,params:any)=>{
+      this.assertBackground(server);
       if(!server||server!==this.server||epoch!==this.epoch)throw Error('Native runtime changed during activity check');
       if(Date.now()>=deadline)throw Error('Activity check timed out');
       const result=await server.request<any>(method,params,Math.max(1,deadline-Date.now()));
+      this.assertBackground(server);
       if(server!==this.server||epoch!==this.epoch)throw Error('Native runtime changed during activity check');
       if(Date.now()>=deadline)throw Error('Activity check timed out');
       return result;
@@ -1174,7 +1313,14 @@ export class Runtime extends EventEmitter {
     const checked=new Map<string,any>();
     this.reads++;
     try{
-      if(server){
+      const shutdown=this.shutdownState;
+      if(shutdown){
+        blockers.push(shutdown.exited?'runtimeCleanup':'runtimeExit');
+        const error=this.shutdownError(shutdown);
+        if(shutdown.exited&&shutdown.error!==undefined){const detail=shutdown.error instanceof Error?`${shutdown.error.name}: ${shutdown.error.message}`:String(shutdown.error);error.message+=' '+detail.slice(0,1500);}
+        issue('runtime',error);
+      }
+      if(server&&!shutdown){
         let cursor:string|null=null;const cursors=new Set<string>(),ids=new Set<string>();
         do{
           let page:any;
@@ -1226,14 +1372,15 @@ export class Runtime extends EventEmitter {
       }
       for(const [id,state] of this.states){
         const pending=[...state.pending.values()],thread=checked.get(id),previous=sessions.get(id);
-        const kind:RestartSession['kind']|undefined=pending.length?pending.some(request=>['item/tool/requestUserInput','mcpServer/elicitation/request'].includes(request.method))?'input':'approval':state.reserved||state.nameWrite?'writing':state.releasePromise?'ending':state.activeTurnId||state.titleGeneration?'running':state.recoverOnIdle||(!checked.has(id)&&['active','systemError'].includes(state.nativeStatus?.type))?'unknown':undefined;
+        const ending=state.releasePromise&&!(state===settlingRelease&&state.released);
+        const kind:RestartSession['kind']|undefined=pending.length?pending.some(request=>['item/tool/requestUserInput','mcpServer/elicitation/request'].includes(request.method))?'input':'approval':state.reserved||state.nameWrite?'writing':ending?'ending':state.activeTurnId||state.titleGeneration?'running':state.unconfirmedStart||state.recoverOnIdle||(!checked.has(id)&&['active','systemError'].includes(state.nativeStatus?.type))?'unknown':undefined;
         if(kind)sessions.set(id,{...describe(id,thread??{name:state.nativeName,cwd:state.cwd},kind,state.activeTurnId??undefined),...previous,kind,...(state.activeTurnId?{turnId:state.activeTurnId}:{})});
-        if(state.reserved||state.nameWrite||state.releasePromise)blockers.push('thread-write');
+        if(state.reserved||state.nameWrite||ending)blockers.push('thread-write');
         if(state.externalWriter&&(kind||previous)){blockers.push('external-writer');issue('ownership',Error('Native writer ownership is external'),id);}
         if(kind==='unknown')issue('state',Error('Local activity has not been reconciled'),id);
       }
       if(this.starting||this.stopping)blockers.push('lifecycle');
-      if(this.updating)blockers.push('maintenance');
+      if(this.updating||this.reloadStop&&!shutdown)blockers.push('maintenance');
       if(this.writes)blockers.push('write');
       if(server&&nativeTitleCleanupPending(server))blockers.push('native-cleanup');
       const values=[...sessions.values()].sort((a,b)=>a.threadId.localeCompare(b.threadId)),unique=[...new Set(blockers)].sort();
@@ -1262,28 +1409,22 @@ export class Runtime extends EventEmitter {
     return selection.mode==='force'?{epoch:this.epoch,sessions:report.sessions.map(({threadId,turnId})=>({threadId,...(turnId?{turnId}:{})}))}:undefined;
   }
 
-  async prepareRestart(scope?:RestartScope){
+  async prepareRestart(scope?:RestartScope,reload=false){
     if(scope===undefined){await this.assertNativeIdle();this.assertIdle(true);this.updating=true;return;}
     if(!isObject(scope)||!exactKeys(scope,['epoch','sessions'])||typeof scope.epoch!=='string'||scope.epoch.length>100||!Array.isArray(scope.sessions)||scope.sessions.length>1000||!scope.sessions.every((value:any)=>isObject(value)&&exactKeys(value,['threadId','turnId'])&&typeof value.threadId==='string'&&value.threadId.length>0&&value.threadId.length<=1024&&(value.turnId===undefined||typeof value.turnId==='string'&&value.turnId.length>0&&value.turnId.length<=1024)))throw runtimeError(400,'RUNTIME_INVALID_INPUT','Invalid restart authorization scope');
     const report=await this.inspectRestart();
     if(scope.epoch!==this.epoch||report.sessions.some(session=>!scope.sessions.some(approved=>approved.threadId===session.threadId&&approved.turnId===session.turnId)))throw Object.assign(runtimeError(409,'RUNTIME_RESTART_CHANGED','活动会话或后台实例已变化，已取消重启。'),{inspection:report});
     this.requireRestartReport(report,true);
     if(this.starting||this.stopping||this.updating||this.writes||[...this.states.values()].some(state=>state.reserved||state.nameWrite||state.releasePromise))throw runtimeError(409,'RUNTIME_THREAD_BUSY','仍有正在提交的写入，暂不能强制重启。');
-    const server=this.server;this.updating=true;
-    try{
-      for(const state of this.states.values())state.titleGeneration?.controller.abort();
-      if(server){
-        await Promise.all(report.sessions.filter(session=>session.turnId).map(async session=>{
-          try{await server.request('turn/interrupt',{threadId:session.threadId,turnId:session.turnId},1000);}
-          catch{this.options.diagnostic?.({event:'restart_interrupt',threadId:session.threadId,outcome:'unconfirmed'});}
-        }));
-        if(this.server===server)await this.closeIdleServer(true,true);
-        else await server.close(true);
-      }
-    }catch(error){
-      // An unconfirmed exit must retain ownership and keep new work closed.
-      if(server)this.server??=server;else this.updating=false;
-      throw error;
+    const server=this.server;if(reload)this.reloadStop=server;else this.updating=true;
+    for(const state of this.states.values())state.titleGeneration?.controller.abort();
+    if(server){
+      await Promise.all(report.sessions.filter(session=>session.turnId).map(async session=>{
+        try{await server.request('turn/interrupt',{threadId:session.threadId,turnId:session.turnId},1000);}
+        catch{this.options.diagnostic?.({event:'restart_interrupt',threadId:session.threadId,outcome:'unconfirmed'});}
+      }));
+      if(this.server===server)await this.closeIdleServer(true,true);
+      else await this.shutdownServer(server,true);
     }
   }
 
@@ -1296,7 +1437,7 @@ export class Runtime extends EventEmitter {
     if(this.reloading)return this.reloading;
     const operation=async()=>{
       const scope=await this.authorizeRestart(selection);
-      if(scope){await this.prepareRestart(scope);this.updating=false;}
+      if(scope)await this.prepareRestart(scope,true);
       else{
         this.assertIdle(true);
         if(this.server&&!await this.closeIdleServer(true))throw runtimeError(409,'RUNTIME_THREAD_BUSY','仍有活动任务或正在提交写入，请稍后重启。');
@@ -1306,47 +1447,83 @@ export class Runtime extends EventEmitter {
     return this.reloading=operation().finally(()=>{this.reloading=undefined;});
   }
 
-  async models(refresh=false,allowStale=false): Promise<{ data: any[]; nextCursor: null; stale?: boolean }> {
-    try{
-    await this.getServer();
-    const epoch = this.epoch;
-    if (!refresh && this.modelCatalog?.epoch === epoch && this.modelCatalog.expiresAt > Date.now()) return { data: structuredClone(this.modelCatalog.data), nextCursor: null };
-    if (this.modelLoading?.epoch === epoch) return structuredClone(await this.modelLoading.promise);
-    this.reads++;
-    const promise = this.loadModels().then(result => {
-      if (this.epoch === epoch) this.modelCatalog = { epoch, expiresAt: Date.now() + 5 * 60_000, data: structuredClone(result.data) };
-      return result;
-    }).finally(() => { this.reads--;this.scheduleIdle();if (this.modelLoading?.promise === promise) this.modelLoading = undefined; });
-    this.modelLoading = { epoch, promise };
-    return structuredClone(await promise);
-    }catch(error){
-      if(allowStale&&!refresh&&this.modelCatalog)return {data:structuredClone(this.modelCatalog.data),nextCursor:null,stale:true};
+  async models(refresh=false,allowStale=false):Promise<ModelList&{stale?:boolean}>{
+    const ready=this.getServer(),startingRevision=this.modelRevision,passive=!!this.backgroundContext.getStore();
+    let server:AppServer;
+    try{server=await ready;}catch(error){
+      if(startingRevision===this.modelRevision&&!this.closed&&isObject(error)&&!modelReadBlockers.has(error.code))this.modelReadFailed(error);
       throw error;
     }
+    const epoch=this.epoch,revision=this.modelRevision;
+    const fence=()=>{
+      if(epoch!==this.epoch||revision!==this.modelRevision||server!==this.server||this.stopping||this.closed)throw runtimeError(409,'RUNTIME_MODEL_CONTEXT_CHANGED','The native model context changed during the read');
+    };
+    fence();
+    const cached=this.modelCatalog?.epoch===epoch?this.modelCatalog:undefined;
+    if(!refresh&&cached&&!this.modelFailure&&Date.now()-cached.readAt<5*60_000)return {data:structuredClone(cached.data),nextCursor:null};
+    const active=this.modelLoading;
+    let loading:Promise<ModelList>;
+    if(active?.epoch===epoch&&active.revision===revision){
+      if(!refresh||active.refresh||passive)loading=active.promise;
+      else loading=active.followup??=active.promise.catch(()=>{}).then(()=>{fence();return this.models(true);});
+    }else{
+      this.reads++;
+      const promise=this.loadModels(fence).then(result=>{
+        fence();this.modelCatalog={epoch,readAt:Date.now(),data:structuredClone(result.data)};this.modelFailure=undefined;this.publishModels();return result;
+      },error=>{
+        fence();if(!isObject(error)||error.code!=='RUNTIME_BACKGROUND_DEFERRED')this.modelReadFailed(error);throw error;
+      }).finally(()=>{this.reads--;this.scheduleIdle();if(this.modelLoading?.promise===promise)this.modelLoading=undefined;});
+      this.modelLoading={epoch,revision,refresh,promise};loading=promise;
+    }
+    try{const result=await loading;fence();return structuredClone(result);}
+    catch(error){fence();if(allowStale&&!refresh&&cached)return {data:structuredClone(cached.data),nextCursor:null,stale:true};throw error;}
   }
 
-  private async loadModels(): Promise<{ data: any[]; nextCursor: null }> {
+  private async loadModels(guard?:()=>void): Promise<ModelList> {
     const data: any[] = [];
     const cursors = new Set<string>();
     let cursor: string | null = null;
     do {
-      const result: any = await this.call('model/list', { cursor, includeHidden: true });
-      if (!Array.isArray(result?.data)) throw runtimeError(503, 'RUNTIME_UNAVAILABLE', 'Native model catalog is unavailable');
+      const result: any = await this.call('model/list', { cursor, includeHidden: true },false,false,undefined,undefined,guard);
+      guard?.();
+      if (!Array.isArray(result?.data) || !result.data.every(m => isObject(m) && typeof m.model === 'string' && m.model.trim()))
+        throw runtimeError(503, 'RUNTIME_UNAVAILABLE', 'Native model catalog is unavailable');
       data.push(...result.data.map((m: any) => {
         const serviceTiers=Array.isArray(m.serviceTiers)?m.serviceTiers.filter((t:any)=>isObject(t)&&typeof t.id==='string'&&t.id.length>0&&t.id.length<=120&&typeof t.name==='string'&&typeof t.description==='string').map((t:any)=>({id:t.id,name:t.name,description:t.description})):[];
         const defaultServiceTier=typeof m.defaultServiceTier==='string'&&(m.defaultServiceTier==='default'||serviceTiers.some((t:any)=>t.id===m.defaultServiceTier))?m.defaultServiceTier:null;
         return { id: m.id, model: m.model, displayName: m.displayName, description: m.description, hidden: m.hidden, supportedReasoningEfforts: m.supportedReasoningEfforts, defaultReasoningEffort: m.defaultReasoningEffort, inputModalities: m.inputModalities, isDefault: m.isDefault,serviceTiers,defaultServiceTier };
       }));
-      cursor = result.nextCursor;
-      if (cursor !== null && (typeof cursor !== 'string' || cursors.has(cursor))) throw runtimeError(503, 'RUNTIME_UNAVAILABLE', 'Invalid model pagination');
+      cursor = result.nextCursor ?? null;
+      if (cursor !== null && (typeof cursor !== 'string' || !cursor || cursors.has(cursor))) throw runtimeError(503, 'RUNTIME_UNAVAILABLE', 'Invalid model pagination');
       if (cursor) cursors.add(cursor);
     } while (cursor);
     return { data, nextCursor: null };
   }
 
+  private async readModelConfig(cwd:string,includeLayers:boolean){
+    const pending=this.call<any>('config/read',{cwd,includeLayers},false,true);
+    const epoch=this.epoch,revision=this.modelRevision,sequence=++this.modelConfigSequence;
+    const read=await pending;
+    if(isObject(read?.config)&&epoch===this.epoch&&revision===this.modelRevision){
+      const fingerprint=(config:any)=>createHash('sha256').update(JSON.stringify([config.model_provider,config.model_providers?.[config.model_provider],config.model_catalog_json,config.profile,config.model,config.model_reasoning_effort,config.service_tier])).digest('hex');
+      const user=includeLayers?baseUserLayer(read):null;
+      const contexts:Array<[string,string]>=[['cwd:'+directoryKey(cwd),fingerprint(read.config)]];
+      if(user)contexts.push(['user:'+directoryKey(user.name.file),fingerprint(user.config)]);
+      let changed=false;
+      for(const [key,value] of contexts){
+        const previous=this.modelConfigs.get(key);if(previous&&previous.sequence>sequence)continue;
+        changed||=!!previous&&previous.fingerprint!==value;
+        this.modelConfigs.delete(key);this.modelConfigs.set(key,{sequence,fingerprint:value});
+      }
+      while(this.modelConfigs.size>32)this.modelConfigs.delete(this.modelConfigs.keys().next().value!);
+      if(changed)this.invalidateModels();
+    }
+    return read;
+  }
+
   private async permissionCatalog(cwd: string,includeLayers=false) {
     this.requireString(cwd, 'cwd');
-    const [read, requirements] = await Promise.all([this.call<any>('config/read', { cwd, includeLayers }), this.call<any>('configRequirements/read', {})]);
+    const [read, requirements] = await Promise.all([this.readModelConfig(cwd,includeLayers), this.call<any>('configRequirements/read', {})]);
     if (!isObject(read?.config) || !isObject(requirements) || !hasOwn(requirements, 'requirements')) throw runtimeError(503, 'RUNTIME_PERMISSION_UNAVAILABLE', 'Native permission configuration is unavailable');
     const layer=includeLayers?baseUserLayer(read):null;
     return { ...permissionChoices(cwd, read.config, requirements.requirements, this.initializeInfo?.platformFamily),
@@ -1360,7 +1537,16 @@ export class Runtime extends EventEmitter {
     return { modes, current, model, effort,userVersion };
   }
 
-  private settingsPeer(){return {request:(method:string,params:any)=>this.call<any>(method,params,false,true),models:()=>this.models(),platform:()=>this.initializeInfo?.platformFamily};}
+  private settingsPeer(beforeWrite?:()=>void){
+    return {
+      request:(method:string,params:any)=>{
+        if(method==='config/read')return this.readModelConfig(params.cwd,params.includeLayers);
+        return this.call<any>(method,params,false,true,undefined,undefined,method==='config/batchWrite'?beforeWrite:undefined);
+      },
+      models:()=>this.models(),
+      platform:()=>this.initializeInfo?.platformFamily,
+    };
+  }
 
   async configurationHome():Promise<string|null>{
     this.reads++;
@@ -1408,26 +1594,26 @@ export class Runtime extends EventEmitter {
   async changeExtension(cwd:string,input:ExtensionMutation){
     this.requireString(cwd,'cwd');
     if(this.extensionWriting)throw runtimeError(409,'EXTENSION_BUSY','另一项扩展操作仍在进行，请等待并刷新。');
-    this.extensionWriting=true;this.reads++;this.writes++;
+    this.extensionWriting=true;this.reads++;this.noteActivity();this.writes++;
     try{return await this.extensionCatalog.change(cwd,input);}finally{this.extensionWriting=false;this.reads--;this.writes--;this.scheduleIdle();}
   }
 
-  async writeSettings(cwd:string,input:SettingsWriteInput){
-    this.requireString(cwd,'cwd');this.reads++;this.writes++;
-    try{return await writeSettings(this.settingsPeer(),cwd,input);}finally{this.reads--;this.writes--;this.scheduleIdle();}
+  async writeSettings(cwd:string,input:SettingsWriteInput,guard?:()=>void){
+    this.requireString(cwd,'cwd');this.reads++;this.noteActivity();this.writes++;
+    try{return await writeSettings(this.settingsPeer(guard),cwd,input);}finally{this.reads--;this.writes--;this.scheduleIdle();}
   }
 
-  async saveModelDefaults(cwd: string, selectedModel: string, selectedEffort?: string, expectedVersion?:string) {
+  async saveModelDefaults(cwd: string, selectedModel: string, selectedEffort?: string, expectedVersion?:string,guard?:()=>void) {
     this.requireString(cwd, 'cwd');
     this.requireString(selectedModel, 'model');
-    this.writes++;
+    this.noteActivity();this.writes++;
     try{
     const model = (await this.models()).data.find(entry => entry.model === selectedModel);
     if (!model) throw runtimeError(400, 'RUNTIME_INVALID_MODEL', 'Selected model is unavailable');
     const effort = selectedEffort ?? model.defaultReasoningEffort;
     if (typeof effort !== 'string' || !model.supportedReasoningEfforts?.some((entry: any) => entry.reasoningEffort === effort))
       throw runtimeError(400, 'RUNTIME_INVALID_EFFORT', 'Reasoning effort is not supported by this model');
-    const result=await this.writeSettings(cwd,{expectedVersion:expectedVersion!,values:{model:selectedModel,model_reasoning_effort:effort}});
+    const result=await this.writeSettings(cwd,{expectedVersion:expectedVersion!,values:{model:selectedModel,model_reasoning_effort:effort}},guard);
     return { model: selectedModel, effort, effectiveModel: result.snapshot.fields.model.effectiveValue, effectiveEffort: result.snapshot.fields.model_reasoning_effort.effectiveValue };
     }finally{this.writes--;this.scheduleIdle();}
   }
@@ -1441,16 +1627,10 @@ export class Runtime extends EventEmitter {
     return { ...catalog.policies[mode], mode };
   }
 
-  private async validateTurnOptions(input: TurnOptions, cwd: string, currentModel?: string): Promise<void> {
+  private validateTurnInput(input: TurnOptions): void {
+    if (input.model !== undefined) this.requireString(input.model,'model');
     if (input.effort !== undefined && (typeof input.effort !== 'string' || !input.effort)) throw runtimeError(400, 'RUNTIME_INVALID_EFFORT', 'Invalid reasoning effort');
     if (input.nativeInput !== undefined && (!Array.isArray(input.nativeInput) || input.nativeInput.some(item => !isObject(item) || (item.type !== 'localImage' && item.type !== 'text') || (item.type === 'localImage' ? typeof item.path !== 'string' || !item.path : typeof item.text !== 'string' || !Array.isArray(item.text_elements) || item.text_elements.length)))) throw runtimeError(400, 'RUNTIME_INVALID_INPUT', 'Invalid controlled attachment input');
-    if (!input.model && !input.effort && !input.nativeInput?.some(item => item.type === 'localImage')) return;
-    const { data } = await this.models();
-    const selected = input.model ?? currentModel ?? (await this.call<any>('config/read', { cwd, includeLayers: false })).config?.model;
-    const model = selected ? data.find(m => m.model === selected) : data.find(m => m.isDefault);
-    if (!model) throw runtimeError(400, 'RUNTIME_INVALID_MODEL', 'Selected model is unavailable; select another model');
-    if (input.effort && !model.supportedReasoningEfforts?.some((e: any) => e.reasoningEffort === input.effort)) throw runtimeError(400, 'RUNTIME_INVALID_EFFORT', 'Reasoning effort is not supported by this model');
-    if (input.nativeInput?.some(item => item.type === 'localImage') && !model.inputModalities?.includes('image')) throw runtimeError(400, 'RUNTIME_MODEL_INPUT_UNSUPPORTED', 'Selected model does not support images');
   }
 
   async rename(threadId: string, name: string): Promise<any> {
@@ -1505,15 +1685,22 @@ export class Runtime extends EventEmitter {
     });
   }
 
-  async accountIdentity(): Promise<{identity:string;resetProtocol:boolean}> {
+  async accountIdentity(): Promise<{identity:string;quotaAccountId?:string;resetProtocol:boolean}> {
     const result=await this.call<any>('account/read',{refreshToken:false});
-    return {identity:createHash('sha256').update(JSON.stringify(result?.account??null)+'|'+this.epoch).digest('hex'),resetProtocol:result?.account?.type==='chatgpt'};
+    const account=result?.account, routing=result?.workspaceRouting;
+    const resetProtocol=account?.type==='chatgpt';
+    if(resetProtocol && [account.email,routing?.chatgptAccountId,routing?.backendOrigin].every(value=>typeof value==='string'&&value.trim())){
+      const scope=[account.type,account.email,routing.chatgptAccountId,routing.backendOrigin,account.planType];
+      return {identity:createHash('sha256').update(JSON.stringify(scope)).digest('hex'),
+        quotaAccountId:createHash('sha256').update(routing.chatgptAccountId).digest('hex'),resetProtocol};
+    }
+    return {identity:createHash('sha256').update(JSON.stringify(account??null)+'|'+this.epoch).digest('hex'),resetProtocol};
   }
 
   readAccountUsage():Promise<any>{return this.call('account/rateLimits/read',{});}
 
   async consumeAccountReset(input:{creditId:string;idempotencyKey:string},accountId:string):Promise<any>{
-    this.inFlight++;this.writes++;
+    this.inFlight++;this.noteActivity();this.writes++;
     try {
       const server=await this.getServer();
       const usage=await server.request<any>('account/rateLimits/read',{});
@@ -1533,7 +1720,7 @@ export class Runtime extends EventEmitter {
     const state=this.state(threadId);
     state.maintenanceOnly=false;
     if(state.reserved||state.activeTurnId||state.pending.size||state.releasePromise||(archived&&this.phase(state)!=='IDLE'))throw runtimeError(409,'RUNTIME_THREAD_BUSY','会话仍被占用，请先结束任务或在其他应用中关闭。');
-    state.reserved=true;
+    this.noteActivity();state.reserved=true;
     try{
       await this.mutation(archived?'thread/archive':'thread/unarchive',{threadId});
       this.invalidateForkHeader(threadId);
@@ -1572,21 +1759,20 @@ export class Runtime extends EventEmitter {
       return old.promise;
     }
     if (this.requests.size >= REQUEST_LIMIT) return Promise.reject(runtimeError(503, 'RUNTIME_REQUEST_CAPACITY', 'Runtime request capacity is full'));
-    const promise = (async()=>{this.writes++;this.listReads.clear();this.headerReads.clear();try{return await operation();}finally{this.writes--;this.listReads.clear();this.headerReads.clear();this.scheduleIdle();}})();
+    const promise = (async()=>{this.noteActivity();this.writes++;this.listReads.clear();this.headerReads.clear();try{return await operation();}finally{this.writes--;this.listReads.clear();this.headerReads.clear();this.scheduleIdle();}})();
     this.requests.set(clientRequestId, { signature, promise });
     return promise;
   }
 
   private async mutation<T = unknown>(method: string, params: unknown,context?:NativeProjectContext,guard?:()=>void): Promise<T> {
-    this.writes++;this.listReads.clear();this.headerReads.clear();
+    this.noteActivity();this.writes++;this.listReads.clear();this.headerReads.clear();
     try{return await this.call<T>(method, params, true,false,undefined,context,guard);}
-    finally{this.writes--;this.listReads.clear();this.headerReads.clear();}
+    finally{this.writes--;this.listReads.clear();this.headerReads.clear();this.scheduleIdle();}
   }
 
   private async call<T = unknown>(method: string, params: unknown, uncertain = false, rawErrors = false,timeoutMs?:number,context?:NativeProjectContext,guard?:()=>void): Promise<T> {
     const deadline=timeoutMs===undefined?undefined:Date.now()+timeoutMs;
     this.inFlight++;
-    if (this.idleTimer) clearTimeout(this.idleTimer);
     try {
       let server: AppServer;
       try {
@@ -1600,6 +1786,7 @@ export class Runtime extends EventEmitter {
       catch (error) { throw this.mapError(error); }
       for (let attempt = 0; ; attempt++) {
         try {
+          this.assertBackground(server);
           if(deadline!==undefined&&Date.now()>=deadline)throw runtimeError(503,'RUNTIME_UNAVAILABLE','Native header read budget expired');
           if(context)this.assertProjectContext(context);
           guard?.();
@@ -1618,7 +1805,7 @@ export class Runtime extends EventEmitter {
             await new Promise(resolve => setTimeout(resolve, 50 * 2 ** attempt));
             continue;
           }
-          if (uncertain && mapped.statusCode === 503) throw runtimeError(504, 'RUNTIME_RESULT_UNKNOWN', 'Codex did not confirm the operation; its result is unknown');
+          if (uncertain && mapped.statusCode === 503 && mapped.code!=='RUNTIME_BACKGROUND_DEFERRED') throw runtimeError(504, 'RUNTIME_RESULT_UNKNOWN', 'Codex did not confirm the operation; its result is unknown');
           throw mapped;
         }
       }
@@ -1632,14 +1819,27 @@ export class Runtime extends EventEmitter {
   }
 
   private getServer(): Promise<AppServer> {
-    if(this.updating)return Promise.reject(runtimeError(503,'RUNTIME_UPDATING','正在更新应用，请稍后重试。'));
+    try{this.assertBackground();}catch(error){return Promise.reject(error);}
+    if(!this.backgroundContext.getStore())this.noteActivity();
+    if(this.updating||this.reloadStop&&!this.shutdownState)return Promise.reject(runtimeError(503,'RUNTIME_UPDATING','正在更新应用，请稍后重试。'));
     if (this.closed) return Promise.reject(runtimeError(503, 'RUNTIME_UNAVAILABLE', 'Runtime is closed'));
-    if (this.stopping) return this.stopping.then(() => this.getServer());
+    if(this.stopping)return this.stopping.then(()=>this.getServer(),()=>{if(this.shutdownState)throw this.shutdownError(this.shutdownState);return this.getServer();});
+    const shutdown=this.shutdownState;
+    if(shutdown){
+      if(!shutdown.exited)return Promise.reject(this.shutdownError(shutdown));
+      return this.finishServerExit(shutdown,true).then(()=>this.getServer(),()=>{throw this.shutdownError(shutdown);});
+    }
     if (this.starting) return this.starting;
     if (this.server) return Promise.resolve(this.server);
     this.epoch = randomUUID();
+    this.emit('nativeAccountContextStarted');
+    this.modelConfigs.clear();this.invalidateModels();
+    this.idleDeadline=undefined;this.idleRetryAt=0;
     this.extensionCatalog.invalidate();
-    for(const state of this.states.values())state.historyRead?.controller.abort(runtimeError(503,'RUNTIME_SYNC_RESTARTED','会话运行时已切换，请重新读取历史。'));
+    for(const state of this.states.values()){
+      state.lastEvictedSequence=undefined;
+      state.historyRead?.controller.abort(runtimeError(503,'RUNTIME_SYNC_RESTARTED','会话运行时已切换，请重新读取历史。'));
+    }
     this.listReads.clear();this.headerReads.clear();
     this.forkHeaders.clear();
     this.sequence = 0;
@@ -1647,15 +1847,20 @@ export class Runtime extends EventEmitter {
     this.eventBytes = 0;
     const server = new AppServer({ executable: this.options.executable, cwd: this.options.cwd, args: this.options.args??(process.platform==='win32'?['-c','thread_unload_delay_secs=0','app-server']:undefined),diagnostic:this.options.diagnostic });
     this.server = server;
-    server.on('notification', (message) => { if (this.server === server) this.onNotification(message); });
-    server.on('request', (message) => { if (this.server === server) this.onRequest(message); });
-    server.on('diagnostic', () => { this.diagnosticsSeen++; });
+    server.on('notification', (message) => { if (this.server === server) void this.background(async()=>this.onNotification(message)); });
+    server.on('request', (message) => { if (this.server === server){this.noteActivity();this.onRequest(message);} });
+    server.on('diagnostic',(chunk:string)=>{
+      this.diagnosticsSeen++;
+      if(this.server!==server)return;
+      const failure=/\bcodex_models_manager::manager: failed to refresh available models: ([^\r\n]*)/.exec(chunk);
+      if(failure)try{this.options.diagnostic?.({event:'native_model_refresh_error',epoch:this.epoch,errorClass:/timed? ?out|timeout/i.test(failure[1])?'timeout':'refresh-failed',time:new Date().toISOString()});}catch{}
+    });
     server.on('failure', () => this.onFailure(server));
-    this.starting = server.initialize().then((result) => {
+    this.starting = Promise.resolve().then(()=>server.initialize()).then((result) => {
       this.initializeInfo = structuredClone(result);
       return server;
     }).catch(async (error) => {
-      try { await server.close();await settleNativeTitleCleanup(server);if(this.server===server)this.server=undefined; } catch {this.updating=true;}
+      try { await this.shutdownServer(server); } catch {}
       throw this.mapError(error);
     }).finally(() => { this.starting = undefined; });
     return this.starting;
@@ -1663,20 +1868,22 @@ export class Runtime extends EventEmitter {
 
   private onFailure(server: AppServer): void {
     if (this.server !== server) return;
+    if(this.shutdownState?.server===server)return;
+    this.registerShutdown(server);
+    this.invalidateModels();
     this.extensionCatalog.invalidate();
     this.failures++;
     this.listReads.clear();this.headerReads.clear();
-    if(!this.stopping&&!this.closed&&!this.starting)this.server=undefined;
     for (const [threadId, state] of this.states) {
       const maintenanceOnly=state.maintenanceOnly&&!state.loaded&&state.cwd===undefined&&!state.error&&!state.contextUnknown&&!state.externalWriter&&!state.activeTurnId&&!state.pending.size&&!state.liveTurns.size&&!state.openPromise&&!state.nameWrite&&!state.waiter&&!state.completion&&!state.writerLease&&!state.pendingCwdIdentity&&!['active','systemError'].includes(state.nativeStatus?.type);
       state.historyRead?.controller.abort(runtimeError(503,'RUNTIME_UNAVAILABLE','Native Codex runtime is unavailable'));
-      void this.discardWriterLease(state);
+      const uncertain=state.error||state.contextUnknown||state.openPromise||state.reserved||state.activeTurnId||state.pending.size||state.nameWrite||state.titleGeneration||state.externalWriter||['active','systemError'].includes(state.nativeStatus?.type);
       state.loaded = false;
       state.waiter?.resolve('failed');
       state.completion?.resolve();
       this.clearLiveState(state);
       if (state.released) continue;
-      if(maintenanceOnly){state.reserved=false;continue;}
+      if(maintenanceOnly||!uncertain){state.reserved=false;continue;}
       state.error = 'Native runtime stopped; the last operation may have an unknown result';
       state.recoverOnIdle = true;
       state.activeTurnId = null;
@@ -1685,6 +1892,7 @@ export class Runtime extends EventEmitter {
       state.pending.clear();
       this.change(threadId, 'error');
     }
+    if(!this.starting)void this.shutdownServer(server).catch(()=>{});
   }
 
   private onNotification(message: any): void {
@@ -1694,9 +1902,9 @@ export class Runtime extends EventEmitter {
     if(method==='project/changed'){this.emit('projectCatalogChanged');return;}
     if(params.thread?.ephemeral===true){if(typeof params.thread.id==='string')this.temporaryThreads.add(params.thread.id);return;}
     if(this.temporaryThreads.has(params.threadId))return;
-    if(method==='thread/started'&&isObject(params.thread)){this.rememberThreadSource(params.thread);return;}
+    if(method==='thread/started'&&isObject(params.thread)){this.noteActivity();this.rememberThreadSource(params.thread);return;}
     if(method==='app/list/updated')this.extensionCatalog.invalidate(method);
-    if(method==='account/updated'||method==='account/rateLimits/updated')this.emit('accountChanged',{method});
+    if(method==='account/updated'||method==='account/rateLimits/updated')this.emit('accountChanged',{method,...(method==='account/updated'&&params?.authMode===null?{signedOut:true}:{})});
     if (method === 'serverRequest/resolved') {
       const pending = this.nativeRequests.get(nativeKey(params.requestId));
       if (pending) this.clearPending(pending, 'request');
@@ -1724,6 +1932,7 @@ export class Runtime extends EventEmitter {
       state.nativeName=params.threadName??null;state.nameRevision=(state.nameRevision??0)+1;
       this.change(params.threadId,'name',{thread:{name:state.nativeName}});return;
     }
+    if(method==='turn/started'||method==='turn/completed'||method==='thread/closed'||method==='thread/status/changed'&&params.status?.type!=='idle'||typeof method==='string'&&method.startsWith('item/')&&typeof params.turnId==='string'&&!state.completedTurns.has(params.turnId))this.noteActivity();
     if(['thread/status/changed','thread/closed','turn/started','turn/completed'].includes(method)||typeof method==='string'&&method.startsWith('item/')&&typeof params.turnId==='string'&&!state.completedTurns.has(params.turnId)){state.activityRevision++;if(method==='turn/started'||params.status?.type==='active')state.maintenanceOnly=false;}
     if (method === 'thread/status/changed' || method === 'thread/closed') {
       if(method==='thread/closed'){state.nativeUnloaded=true;state.unloadReceipt?.resolve();}
@@ -1735,6 +1944,7 @@ export class Runtime extends EventEmitter {
     }
     if (method === 'turn/started' && isObject(params.turn)) {
       if (state.completedTurns.has(params.turn.id)) return;
+      if(state.unconfirmedStart){if(state.unconfirmedStart.turnId&&state.unconfirmedStart.turnId!==params.turn.id)state.unconfirmedStart.conflict=true;else state.unconfirmedStart.turnId=params.turn.id;}
       const turn = this.mergeLiveTurn(state, params.turn);
       state.activeTurnId = params.turn.id;
       state.nativeStatus = { type: 'active', activeFlags: [] };
@@ -2193,7 +2403,7 @@ export class Runtime extends EventEmitter {
     if (state.reserved || state.activeTurnId) return 'RUNNING';
     if (state.externalWriter) return 'EXTERNAL';
     if (state.nativeStatus?.type === 'active') return state.loaded && !state.released ? 'UNKNOWN' : 'EXTERNAL';
-    if (state.contextUnknown || state.error || state.syncConflict || state.nativeStatus?.type === 'systemError') return 'UNKNOWN';
+    if (state.contextUnknown || state.error || state.unconfirmedStart || state.syncConflict || state.nativeStatus?.type === 'systemError') return 'UNKNOWN';
     if (state.released) return 'RELEASED';
     return 'IDLE';
   }
@@ -2243,66 +2453,131 @@ export class Runtime extends EventEmitter {
     if (bytes > EVENT_BYTES) { change = { ...change, kind: 'resync', patch: {} }; bytes = Buffer.byteLength(JSON.stringify(change)); }
     this.events.push({ change, bytes, sequence });
     this.eventBytes += bytes;
-    while (this.eventBytes > EVENT_BYTES && this.events.length) this.eventBytes -= this.events.shift()!.bytes;
+    while (this.eventBytes > EVENT_BYTES) {
+      const evicted = this.events.shift()!;
+      this.eventBytes -= evicted.bytes;
+      this.state(evicted.change.threadId).lastEvictedSequence = evicted.sequence;
+    }
     this.emit('change', change);
   }
 
   private scheduleIdle(): void {
+    try{this.assertBackground();}catch{return;}
     if (!this.releaseQueued && !this.closed && [...this.states.values()].some(state => state.releaseRequested && !state.handoffReady && !state.releaseError && !state.releasePromise && !state.reserved && !state.activeTurnId && !state.pending.size)) {
       this.releaseQueued = true;
-      setImmediate(async () => {
+      void this.background(async()=>{setImmediate(async () => {
         try {
           for (const [id, state] of this.states) if (state.releaseRequested && !state.handoffReady && !state.releaseError && !state.releasePromise && !state.reserved && !state.activeTurnId && !state.pending.size) {
-            try { if(state.released){if(!await this.finishThreadHandoff(id,state))await this.closeIdleServer();}else await this.release(id, true); } catch {}
+            try { if(state.released){if(!await this.finishThreadHandoff(id,state))await this.closeIdleServer(false,false,undefined,state,true);}else await this.release(id, true); } catch {}
           }
         } finally { this.releaseQueued = false; }
-      });
+      });});
     }
-    if (this.closed || !this.server || this.inFlight || this.reads || [...this.states.values()].some((state) => state.reserved || state.activeTurnId || state.pending.size || state.recoverOnIdle || state.titleGeneration || state.nameWrite)) return;
-    if (this.idleTimer) clearTimeout(this.idleTimer);
-    const server = this.server;
+    const busy=this.writes||[...this.states.values()].some(state=>state.reserved||state.activeTurnId||state.pending.size||state.recoverOnIdle||state.titleGeneration||state.nameWrite||state.releasePromise||['active','systemError'].includes(state.nativeStatus?.type));
+    if(busy){this.idleDeadline=undefined;if(this.viewerCount!==0){if(this.idleTimer)clearTimeout(this.idleTimer);this.idleTimer=undefined;return;}}
+    if(this.closed||!this.server||this.starting||this.stopping||this.shutdownState||this.updating||this.reclaiming)return;
+    if(this.idleWaitingForReads&&(this.inFlight||this.reads))return;
+    this.idleWaitingForReads=false;
+    const now=performance.now();
+    this.idleDeadline??=now+this.idleMs;
+    if(this.idleTimer)clearTimeout(this.idleTimer);
+    const idleAt=this.viewerCount===0?Math.max(now,this.viewerHandoffUntil):this.idleDeadline;
+    const deadline=Math.max(busy?now+30_000:idleAt,this.idleRetryAt);
     this.idleTimer = setTimeout(() => {
-      if (this.server !== server) return;
-      this.closeIdleServer().catch(() => {});
-    }, this.idleMs);
+      this.idleTimer=undefined;
+      void this.reclaim('automatic').catch(()=>{});
+    }, Math.max(1,deadline-performance.now()));
     this.idleTimer.unref?.();
   }
 
-  private async closeIdleServer(allowReads=false,force=false): Promise<boolean> {
-    // An uncertain temporary start never blocks stopping our otherwise idle child;
-    // AppServer.close settles its retained outcome and the process owns the remaining resource.
+  private async closeIdleServer(allowReads=false,force=false,checked?:{server:AppServer;epoch:string;revision:number},settlingRelease?:ThreadState,automaticRelease=false): Promise<boolean> {
     if (this.stopping) { await this.stopping; return true; }
     const busy = () => this.writes>0 || [...this.states.values()].some(state => state.reserved || state.activeTurnId || state.pending.size || state.recoverOnIdle || state.titleGeneration || state.nameWrite || ['active', 'systemError'].includes(state.nativeStatus?.type));
     const deadline = Date.now() + 2000;
     while (!allowReads && (this.inFlight || this.reads) && !busy() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
     const server = this.server;
-    if (!server || (!allowReads&&(this.inFlight||this.reads)) || (!force&&busy())) return false;
+    if (!server || (automaticRelease&&(this.viewerCount||performance.now()<this.viewerHandoffUntil)) || (!allowReads&&(this.inFlight||this.reads)) || (!force&&busy())) return false;
+    const epoch=this.epoch,revision=this.activityRevision;
+    if(!force&&!checked){
+      const inspection=await this.inspectRestartForClose(settlingRelease);
+      if(!inspection.canRestart)return false;
+    }
+    // Every ordinary whole-process close shares the same native check and final admission fence.
+    if(server!==this.server||epoch!==this.epoch||revision!==this.activityRevision||checked&&(checked.server!==server||checked.epoch!==epoch||checked.revision!==revision)||(!allowReads&&(this.inFlight||this.reads))||!force&&busy())return false;
+    if(this.stopping){await this.stopping;return true;}
     if (this.idleTimer) clearTimeout(this.idleTimer);
-    this.stopping = Promise.resolve().then(async()=>{await server.close(force);await settleNativeTitleCleanup(server);if(this.server===server)this.server=undefined;});
-    try {
-      await this.stopping;
-      for (const [id, state] of this.states) {
-        state.loaded = false;
-        if(force){
+    this.stopping = this.shutdownServer(server,force);
+    try { await this.stopping; } finally { this.stopping = undefined; }
+    return true;
+  }
+
+  private shutdownError(shutdown:NativeShutdown):Error&{statusCode:number;code:string}{
+    return runtimeError(503,shutdown.exited?'RUNTIME_CLEANUP_PENDING':'RUNTIME_EXIT_UNCONFIRMED',shutdown.exited?'Native Codex exited; its cleanup is incomplete. Retry to finish cleanup.':'Waiting for the owned native Codex process to confirm exit. Retry after it exits.');
+  }
+
+  private registerShutdown(server:AppServer,force=false):NativeShutdown{
+    if(this.shutdownState?.server===server){this.shutdownState.force||=force;return this.shutdownState;}
+    const shutdown:NativeShutdown={server,epoch:this.epoch,force,exited:false};
+    this.shutdownState=shutdown;
+    void server.whenExited().then(()=>{
+      shutdown.exited=true;
+      if(this.shutdownState===shutdown&&this.server===server&&this.epoch===shutdown.epoch)void this.finishServerExit(shutdown).catch(()=>{});
+    });
+    return shutdown;
+  }
+
+  private async shutdownServer(server:AppServer,force=false):Promise<void>{
+    if(this.server!==server){await server.close(force);await settleNativeTitleCleanup(server);return;}
+    const shutdown=this.registerShutdown(server,force);
+    const retry=shutdown.exited&&!!shutdown.error;
+    await server.close(force);
+    await server.whenExited();
+    shutdown.exited=true;
+    await this.finishServerExit(shutdown,retry);
+  }
+
+  private finishServerExit(shutdown:NativeShutdown,retry=false):Promise<void>{
+    if(retry&&shutdown.error){shutdown.cleanup=undefined;shutdown.error=undefined;}
+    if(shutdown.cleanup)return shutdown.cleanup;
+    const current=()=>this.shutdownState===shutdown&&this.server===shutdown.server&&this.epoch===shutdown.epoch;
+    if(!shutdown.exited||!current())return Promise.resolve();
+    const operation=async()=>{
+      await settleNativeTitleCleanup(shutdown.server);
+      if(!current())return;
+      const releases:Array<[string,ThreadState]>=[],resync:string[]=[];
+      for(const [id,state] of this.states){
+        if(!current())return;
+        state.loaded=false;
+        if(shutdown.force){
           const interrupted=!!state.activeTurnId||!!state.pending.size;
-          state.waiter?.resolve('failed');state.completion?.resolve();
-          state.activeTurnId=null;state.recoverOnIdle=false;
+          state.waiter?.resolve('failed');state.completion?.resolve();state.activeTurnId=null;state.recoverOnIdle=false;
           for(const pending of state.pending.values())this.nativeRequests.delete(nativeKey(pending.nativeId));
           state.pending.clear();
           if(interrupted)state.error='Native runtime restarted; the last operation may have an unknown result';
         }
         this.clearLiveState(state);
-        await this.discardWriterLease(state);
-        if(force)this.change(id,'resync');
-        if (state.released&&!state.handoffReady) { state.handoffReady = true; this.change(id, 'release'); }
+        if(!state.writerLeaseServer||state.writerLeaseServer===shutdown.server)await this.discardWriterLease(state,true);
+        if(!current())return;
+        if(shutdown.force)resync.push(id);
+        if(!this.closed&&state.released&&!state.handoffReady)releases.push([id,state]);
       }
-    } catch(error){this.updating=true;throw error;} finally { this.stopping = undefined; }
-    return true;
+      if(!current())return;
+      for(const [,state] of releases)state.handoffReady=true;
+      this.server=undefined;this.shutdownState=undefined;
+      if(this.reloadStop===shutdown.server)this.reloadStop=undefined;
+      for(const id of resync)this.change(id,'resync');
+      for(const [id] of releases)this.change(id,'release');
+    };
+    const cleanup=operation().catch(error=>{shutdown.error=error;throw error;});
+    shutdown.cleanup=cleanup;
+    return cleanup;
   }
 
-  private async discardWriterLease(state:ThreadState):Promise<boolean>{
-    const lease=state.writerLease;state.writerLease=undefined;state.writerLeaseServer=undefined;state.nativeUnloaded=false;state.unloadReceipt?.resolve();state.unloadReceipt=undefined;
-    try{await lease?.close();return true;}catch(error){this.writerCheckFailure([...this.states].find(([,value])=>value===state)?.[0]??'','helper_cleanup_failed',error);return false;}
+  private async discardWriterLease(state:ThreadState,retainOnFailure=false):Promise<boolean>{
+    const lease=state.writerLease;
+    const clear=()=>{if(state.writerLease!==lease)return;state.writerLease=undefined;state.writerLeaseServer=undefined;state.nativeUnloaded=false;state.unloadReceipt?.resolve();state.unloadReceipt=undefined;};
+    if(!retainOnFailure)clear();
+    try{await lease?.close();if(retainOnFailure)clear();return true;}catch(error){this.writerCheckFailure([...this.states].find(([,value])=>value===state)?.[0]??'','helper_cleanup_failed',error);if(retainOnFailure)throw error;return false;}
   }
 
   private finishThreadHandoff(threadId:string,state:ThreadState):Promise<boolean>{
@@ -2348,6 +2623,7 @@ export class Runtime extends EventEmitter {
       return runtimeError(503, 'RUNTIME_UNAVAILABLE', `无法启动 Codex：${this.options.executable}。请检查文件、执行权限以及 CODEX_BIN 或 codexBin 配置。`);
     }
     const message = error instanceof Error ? error.message : '';
+    if(method==='model/list'&&isObject(error)&&error.code===-32600&&message==='Model provider settings changed. Restart Codex to apply them, then retry fetching the model list')return runtimeError(409,'RUNTIME_MODEL_PROVIDER_RESTART','Native Codex requires a restart to apply the changed model provider');
     if (method === 'thread/fork' && isObject(error) && error.code === -32601) return runtimeError(409, 'RUNTIME_FORK_UNSUPPORTED', 'Native Codex does not support thread fork; upgrade the CLI');
     if (method === 'thread/read' && /^failed to read thread: thread-store internal error: failed to read session metadata .+: rollout at .+ is empty$/.test(message)) {
       return runtimeError(503, 'RUNTIME_HISTORY_NOT_READY', '会话历史暂不可读，原生记录仍为空，请稍后重试');
@@ -2362,6 +2638,11 @@ export class Runtime extends EventEmitter {
     }
     if (method === 'thread/read' && /^thread not loaded(?::|$)/i.test(message.trim())) return runtimeError(404, 'RUNTIME_THREAD_NOT_LOADED', 'Thread is not loaded in the native runtime');
     if (method?.startsWith('thread/') && /(?:record|thread) not found/i.test(message)) return runtimeError(404, 'RUNTIME_NOT_FOUND', 'Thread was not found');
+    if ((method==='thread/start'||method==='turn/start'||method==='turn/steer')&&isObject(error)&&error.code===-32602) {
+      const rejected=runtimeError(400,'RUNTIME_TURN_REJECTED','Native Codex rejected the request parameters; edit the message or settings and retry');
+      if (error.data?.input_error_code==='input_too_large') return Object.assign(rejected,{nativeReason:'inputTooLarge'});
+      return rejected;
+    }
     if (/timed out|uncertain/i.test(message)) return runtimeError(504, 'RUNTIME_RESULT_UNKNOWN', 'Codex did not confirm the operation; its result is unknown');
     if (/active writer|already.*active|in use/i.test(message)) return runtimeError(409, 'RUNTIME_THREAD_CONFLICT', 'Thread is active in another client; release it there before continuing');
     return runtimeError(503, 'RUNTIME_UNAVAILABLE', 'Native Codex runtime is unavailable');

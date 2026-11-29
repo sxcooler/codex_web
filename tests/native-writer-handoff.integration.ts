@@ -1,24 +1,25 @@
 // Opt-in Windows native storage test. No auth, turn/start, prompt or model request.
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
-import {mkdtemp,mkdir,writeFile} from 'node:fs/promises';
-import {join,resolve} from 'node:path';
+import {mkdir,writeFile} from 'node:fs/promises';
+import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {Runtime} from '../src/codex/runtime.ts';
 import {retainWriterLease} from '../src/codex/writer-lease.ts';
 import {defaultCodexExecutable} from '../src/codex/executable.ts';
+import {nativeQaPaths,openNativeQaRuntime} from '../scripts/native-qa.ts';
 assert.equal(process.platform,'win32');
-const home=await mkdtemp(join(resolve('.local'),'native-handoff-home-')),cwd=join(home,'workspace');
-await mkdir(cwd);await writeFile(join(home,'config.toml'),'');process.env.CODEX_HOME=home;
-const timestamp=new Date().toISOString(),day=timestamp.slice(0,10),ids={a:randomUUID(),b:randomUUID()},sessions=join(home,'sessions',...day.split('-'));
-await mkdir(sessions,{recursive:true});
-for(const id of Object.values(ids))await writeFile(join(sessions,`rollout-${day}T00-00-00-${id}.jsonl`),JSON.stringify({timestamp,type:'session_meta',payload:{session_id:id,id,timestamp,cwd,originator:'codex_remote_web',cli_version:'0.160.1',source:'appServer',model_provider:null,base_instructions:null}})+'\n');
+const timestamp=new Date().toISOString(),day=timestamp.slice(0,10),ids={a:randomUUID(),b:randomUUID()};
 const executable=defaultCodexExecutable(),events:any[]=[],diagnostics:any[]=[];
-const report:any={startedAt:timestamp,version:execFileSync(executable,['--version'],{env:{...process.env},encoding:'utf8',windowsHide:true}).trim(),homeClass:'isolated-worktree-local',modelRequests:0,threads:ids,events,diagnostics};
-const runtime=new Runtime({executable,cwd,diagnostic:event=>diagnostics.push(event)}),internal=runtime as any;
+const paths=await nativeQaPaths(),{codexHome:home,workRoot}=paths;
+const sessions=join(home,'sessions',...day.split('-'));
+await mkdir(sessions,{recursive:true});
+for(const id of Object.values(ids))await writeFile(join(sessions,`rollout-${day}T00-00-00-${id}.jsonl`),JSON.stringify({timestamp,type:'session_meta',payload:{session_id:id,id,timestamp,cwd:workRoot,originator:'codex_remote_web',cli_version:'0.160.1',source:'appServer',model_provider:null,base_instructions:null}})+'\n');
+const {runtime}=await openNativeQaRuntime({executable,diagnostic:event=>diagnostics.push(event)}),internal=runtime as any;
+const report:any={startedAt:timestamp,homeClass:'isolated-worktree-local',modelRequests:0,threads:ids,events,diagnostics};
 runtime.on('change',event=>{if(event.kind==='release')events.push({threadId:event.threadId,elapsedMs:Date.now()-start,ready:event.patch.state.release.handoffReady});});
 const start=Date.now();let bLease:Awaited<ReturnType<typeof retainWriterLease>>|undefined;
 try{
+ report.version=execFileSync(executable,['--version'],{cwd:workRoot,encoding:'utf8',windowsHide:true}).trim();
  await runtime.open(ids.a);await runtime.open(ids.b);
  const server=internal.server,pid=runtime.diagnosticState().native?.nativePid;report.nativePid=pid;
  bLease=await retainWriterLease(home,ids.b);assert.equal(await bLease.released(),false);
@@ -33,4 +34,4 @@ try{
  await assert.rejects(newA.released(),/WRITER_CHECK_STOPPED/);report.closedHelperFailsClosed=true;
  report.passed=true;
 }catch(error:any){report.passed=false;report.failure={name:error.name,code:error.code};process.exitCode=1;}
-finally{await bLease?.close();await runtime.close();report.completedAt=new Date().toISOString();await writeFile(resolve('.local/native-writer-handoff-runtime.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));}
+finally{await bLease?.close();await runtime.close();report.completedAt=new Date().toISOString();await writeFile(join(paths.runDir,'native-writer-handoff-runtime.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));}

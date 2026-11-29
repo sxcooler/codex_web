@@ -1,10 +1,13 @@
 import { createInterface } from 'node:readline';
+import {appendFileSync,existsSync,readFileSync,writeFileSync} from 'node:fs';
+import {join} from 'node:path';
 
 const threads = new Map();
 const projects = new Map(),projectKeys=new Map();let projectCreates=0,projectLists=0,lastMetadata,lastSettings,initializeParams;
 const archivedThreads = new Set();
 const approvals = new Map();
-const mode = process.argv[2] ?? 'normal';
+const recovery = process.argv[2] === 'recovery-browser';
+const mode = recovery ? 'steering' : process.argv[2] ?? 'normal';
 let initialized = false;
 let nextThread = 1;
 let nextTurn = 1;
@@ -167,8 +170,38 @@ function startTurn(id, params) {
   finish(params.threadId, activeTurn);
 }
 
-createInterface({ input: process.stdin }).on('line', (line) => {
+const input = createInterface({ input: process.stdin });
+if (recovery) {
+  const store = join(process.cwd(), 'fixture-threads.json');
+  if (existsSync(store)) {
+    const previous = JSON.parse(readFileSync(store, 'utf8'));
+    for (const [id, value] of previous.threads) threads.set(id, value);
+    nextThread = previous.nextThread;
+    nextTurn = previous.nextTurn;
+  }
+  input.on('close', () => writeFileSync(store, JSON.stringify({threads:[...threads],nextThread,nextTurn})));
+}
+input.on('line', (line) => {
   const message = JSON.parse(line);
+  if (recovery) {
+    const {method,params} = message;
+    appendFileSync(join(process.cwd(),'rpc.jsonl'), JSON.stringify({method:method??'approval-response',pid:process.pid,threadId:params?.threadId,clientId:params?.clientUserMessageId})+'\n');
+    if (method==='turn/start' && params.input?.[0]?.text==='fixture:reject-first') return send({id:message.id,error:{code:-32602,message:'Fixture rejected the first turn'}});
+    if (method==='fixture/complete') {
+      const active=threads.get(params.threadId).turns.find(turn=>turn.status==='inProgress');
+      if(params.answer){
+        const item={id:'answer-'+active.id,type:'agentMessage',phase:'final_answer',text:''};
+        const target={threadId:params.threadId,turnId:active.id};
+        send({method:'item/started',params:{...target,item,startedAtMs:Date.now()}});
+        for(const delta of params.answer)send({method:'item/agentMessage/delta',params:{...target,itemId:item.id,delta}});
+        const completed={...item,text:params.answer};
+        active.items.push(completed);
+        send({method:'item/completed',params:{...target,item:completed,completedAtMs:Date.now()}});
+      }
+      finish(params.threadId,active);return send({id:message.id,result:{}});
+    }
+    if (method==='account/rateLimits/read') return send({id:message.id,result:{rateLimits:{limitId:'codex',primary:{usedPercent:10,windowDurationMins:300,resetsAt:null}},rateLimitsByLimitId:null}});
+  }
   if (!('method' in message)) {
     const pending = approvals.get(message.id);
     if (pending) {
@@ -213,7 +246,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   if (method === 'configRequirements/read') return send({ id, result: { requirements: mode === 'managed' ? { allowedSandboxModes: ['read-only'], allowedApprovalPolicies: ['on-request'] } : null } });
   if (method === 'thread/name/set') { if(mode==='fork-name-fail')return send({id,error:{code:-32600,message:'name write failed'}});threads.get(params.threadId).name = params.name; return send({id,result:{}}); }
   if (method === 'account/read') return send({ id, result: { account: { type: 'chatgpt', email: 'fixture@example.test', planType: 'plus' }, requiresOpenaiAuth: true } });
-  if (method === 'thread/list') return send({ id, result: { data: [...threads.values()].filter(value=>archivedThreads.has(value.id)===!!params.archived&&(params.projectId!==null||value.projectId===null)).map((value) => ({ ...value, turns: [] })), nextCursor: null, backwardsCursor: null } });
+  if (method === 'thread/list') return send({ id, result: { data: [...threads.values()].filter(value=>archivedThreads.has(value.id)===!!params.archived&&(!recovery||value.id!=='known-fork')&&(params.projectId!==null||value.projectId===null)).map((value) => ({ ...value, turns: [] })), nextCursor: null, backwardsCursor: null } });
   if (method === 'fixture/native-thread') { const value={...thread(params.threadId),...params.thread};for(const key of params.omit??[])delete value[key];value.status=params.status;threads.set(value.id,value);return send({id,result:{}}); }
   if (method === 'thread/loaded/list') {
     if(mode==='loaded-error')return send({id,error:{code:-32601,message:'unsupported'}});
@@ -340,6 +373,11 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       : send({ id, result: { data: [first], nextCursor: 'item-page-2', backwardsCursor: null } });
   }
   if (method === 'turn/start') {
+    if (params.input?.[0]?.text==='fixture:reject-input') {
+      turnStarts++;
+      lastTurn=params;
+      return send({id,error:{code:-32602,message:'Input exceeds the maximum length.',data:{input_error_code:'input_too_large'}}});
+    }
     if (mode === 'metadata-write-error') { turnStarts++; return send({ id, error: { code: -32603, message: emptyRolloutError } }); }
     if (mode === 'active-resume') return send({ id, error: { code: -32000, message: 'turn/start must not follow active resume' } });
     return startTurn(id, params);

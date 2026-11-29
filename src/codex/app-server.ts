@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { spawn } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { WEB_CLIENT_NAME } from './client-info.ts';
 import {diagnosticCode,diagnosticId,type DiagnosticEvent} from '../server/diagnostics.ts';
 
 type Id = string | number;
@@ -67,7 +68,7 @@ export class AppServer extends EventEmitter {
 
   initialize(): Promise<unknown> {
     return this.initialization ??= this.request('initialize', {
-      clientInfo: { name: 'codex_remote_web', title: 'Codex Web', version: '0.1.0' },
+      clientInfo: { name: WEB_CLIENT_NAME, title: 'Codex Web', version: '0.1.0' },
       capabilities: { experimentalApi: true },
     }).then((result) => { this.notify('initialized', {}); return result; });
   }
@@ -204,6 +205,8 @@ export class AppServer extends EventEmitter {
     return this.closePromise ??= this.shutdown(force).catch(error=>{this.closePromise=undefined;throw error;});
   }
 
+  whenExited(): Promise<void> { return this.ended; }
+
   private async shutdown(force:boolean): Promise<void> {
     this.closing = true;
     this.stop(new Error('App-server closed'));
@@ -211,15 +214,14 @@ export class AppServer extends EventEmitter {
     let timer!: ReturnType<typeof setTimeout>,forcedTimer:ReturnType<typeof setTimeout>|undefined;
     const timeout = new Promise<void>((resolve, reject) => {
       timer = setTimeout(() => {
-        const error = new Error('App-server shutdown timed out after 5000 ms; attempted to stop owned child');
+        const error = Object.assign(new Error('App-server shutdown timed out after 5000 ms; attempted to stop owned child'),{code:'APP_SERVER_EXIT_UNCONFIRMED'});
         if(this.child.exitCode===null&&this.child.signalCode===null)this.child.kill(force?'SIGKILL':undefined);
         this.child.stdin.destroy();
         this.child.stdout.destroy();
         this.child.stderr.destroy();
-        if(force){
-          this.ended.then(resolve);
-          forcedTimer=setTimeout(()=>reject(error),2000);
-        }else{this.emit('failure', error);reject(error);}
+        // Terminating a child is asynchronous; retain ownership until its exit is confirmed.
+        this.ended.then(resolve);
+        forcedTimer=setTimeout(()=>{this.emit('failure',error);reject(error);},2000);
       }, 5000);
     });
     try { await Promise.race([this.ended, timeout]); }

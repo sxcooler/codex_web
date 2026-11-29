@@ -4,7 +4,7 @@
 
 ## 通知来源
 
-`C:/Users/Developer/work/sample-project/AGENTS.md:21` 和 dualview-navigation 工作树 `AGENTS.md:15` 要求 Codex 在每次运行结束时执行 `tools/notify_desktop.ps1`。两处脚本内容相同，使用 WinForms `NotifyIcon`，只接收 Title/Message，调用 `ShowBalloonTip(12000)`，维持消息泵约 12 秒后 Dispose。脚本没有会话地址、threadId、`BalloonTipClicked` 或打开浏览器的处理器。主工作区脚本第 1、6、11、13–22 行可核验。这套通知不能实现点击后定位会话。
+`C:/Users/Developer/work/sample-project/AGENTS.md:21` 和 sample-view-navigation 工作树 `AGENTS.md:15` 要求 Codex 在每次运行结束时执行 `tools/notify_desktop.ps1`。两处脚本内容相同，使用 WinForms `NotifyIcon`，只接收 Title/Message，调用 `ShowBalloonTip(12000)`，维持消息泵约 12 秒后 Dispose。脚本没有会话地址、threadId、`BalloonTipClicked` 或打开浏览器的处理器。主工作区脚本第 1、6、11、13–22 行可核验。这套通知不能实现点击后定位会话。
 
 Web 路径独立：`src/server/app.ts:270` 的 runtime notification → `src/server/push.ts:45` 的 Web Push → `public/sw.js:44` 创建浏览器通知 → `sw.js:46` 处理点击并聚焦会话、发送定位目标或打开带参数的会话页。`requireInteraction` 只属于这一条浏览器路径，不会改变项目托盘脚本。
 
@@ -79,7 +79,7 @@ Chrome 地址栏“通知：允许”是浏览器权限；还需要 Web 设置�
 
 **09:47:05 复测投递：两条有效订阅均返回 HTTP 201，sent=2、removed=0、delivery ledger=2。** 一次性工具复用生产 `createPushService` 默认发送器，实际捕获的安全 payload 字段与既定目标一致。两条订阅被推送服务接受只证明投递接受，不代表两个订阅都完成现场点击验收。
 
-用户现场反馈“会话正确，高亮如图”。[现场截图](../../.local/web/uploads/085d4b13-b24c-432b-8d2a-3f995d2a2a1a.png)显示 Codex **2026/10/09 03:46:13** 的既定最终答复被绿色边框高亮，上方执行过程折叠。结合用户确认，本次用户浏览器现场的会话与指定答复定位验收通过；不推广为两个订阅、所有浏览器或所有平台均通过。证据保存在 `.local/notification-route-retest-20261009/` 的 `deployment-preflight.json`、`preflight.json`、`send-attempt.json`、`send-result.json`、`send-requests.json` 和 `manual-acceptance.json`。
+用户现场反馈“会话正确，高亮如图”。测试截图显示 Codex **2026/10/09 03:46:13** 的既定最终答复被绿色边框高亮，上方执行过程折叠。结合用户确认，本次用户浏览器现场的会话与指定答复定位验收通过；不推广为两个订阅、所有浏览器或所有平台均通过。证据保存在 `.local/notification-route-retest-20261009/` 的 `deployment-preflight.json`、`preflight.json`、`send-attempt.json`、`send-result.json`、`send-requests.json` 和 `manual-acceptance.json`。
 
 之前 **04:31:03 的现场点击仍为失败**，原始失败证据继续保留，不能由后续成功改写。未修改游戏项目托盘脚本，未在未知结果下自动重发；本次结果记录更新没有发送通知或安排重启。运行展示另见 [精简展示方案](2026-10-09-running-process-compact.md)，不属于本次通知现场验收范围。
 

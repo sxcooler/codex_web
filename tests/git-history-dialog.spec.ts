@@ -18,14 +18,14 @@ async function setup(page:Page,options:{files?:any[];saved?:boolean;locale?:stri
  await page.goto('/tests/git-history-dialog.html');await expect(page).toHaveTitle('Git history dialog QA');await expect(page.locator('.git-commit')).toHaveCount(24);
  return {reads,writes,errors};
 }
-async function openFirst(page:Page){await page.locator('.git-commit').first().click();const file=page.locator('.commit-files-section .file-list button').first();await expect(file).toBeVisible();await file.click();return file;}
+async function openFirst(page:Page){await page.locator('.git-commit').first().click();const file=page.locator('.commit-files-section .git-file-diff').first();await expect(file).toBeVisible();await file.click();return file;}
 const modal=(page:Page)=>page.locator('.preview-shell:modal');
 
 for(const width of [390,1440])test(`layout fills unselected space at every viewport ${width}`,async({page})=>{
  await page.setViewportSize({width,height:900});await setup(page);
  const history=page.locator('.git-history'),available=await history.evaluate(n=>n.clientHeight);
  expect(await history.locator(':scope > .panel-list-section').evaluate(n=>n.clientHeight)).toBeGreaterThanOrEqual(available*.95);
- await page.locator('.git-commit').first().click();await expect(page.locator('.commit-files-section .file-list button')).toHaveCount(16);
+ await page.locator('.git-commit').first().click();await expect(page.locator('.commit-files-section .git-file-diff')).toHaveCount(16);
  const first=await history.locator(':scope > .panel-list-section').evaluate(n=>n.clientHeight),second=await page.locator('.commit-files-section').evaluate(n=>n.clientHeight);
  expect(first/second).toBeGreaterThan(1.4);expect(first/second).toBeLessThan(1.6);await expect(page.locator('.preview-shell:visible')).toHaveCount(0);
 });
@@ -51,10 +51,10 @@ test('one file disables both navigation buttons',async({page})=>{
  await setup(page,{files:defaultFiles.slice(0,1)});await openFirst(page);await expect(modal(page).getByRole('button',{name:'上一文件',exact:true})).toBeDisabled();await expect(modal(page).getByRole('button',{name:'下一文件',exact:true})).toBeDisabled();
 });
 test('an empty commit cannot open preview',async({page})=>{
- await setup(page,{files:[]});await page.locator('.git-commit').first().click();await expect(page.locator('.commit-files-section')).toContainText('没有可显示的文件变更');await expect(page.locator('.commit-files-section .file-list button')).toHaveCount(0);await expect(modal(page)).toHaveCount(0);
+ await setup(page,{files:[]});await page.locator('.git-commit').first().click();await expect(page.locator('.commit-files-section')).toContainText('没有可显示的文件变更');await expect(page.locator('.commit-files-section .git-file-diff')).toHaveCount(0);await expect(modal(page)).toHaveCount(0);
 });
 test('saved selection stays closed until an explicit click',async({page})=>{
- const {reads}=await setup(page,{saved:true});const file=page.locator('.commit-files-section .file-list button').first();await expect(file).toHaveClass('active');await expect(modal(page)).toHaveCount(0);expect(reads.filter(path=>path.includes('/git/commit/diff'))).toHaveLength(0);
+ const {reads}=await setup(page,{saved:true});const file=page.locator('.commit-files-section .git-file-diff').first();await expect(file).toHaveClass(/\bactive\b/);await expect(modal(page)).toHaveCount(0);expect(reads.filter(path=>path.includes('/git/commit/diff'))).toHaveLength(0);
  await file.click();await expect(modal(page).locator('.diff-line').first()).toBeVisible();await expect(modal(page).locator('.preview-content')).toHaveJSProperty('scrollTop',160);
 });
 for(const [name,patch,context] of [

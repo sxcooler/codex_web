@@ -1,4 +1,75 @@
 import { test, expect } from '@playwright/test';
+
+test('switching back to a session recovers usage and a rejected image can be edited and sent again',async({page},testInfo)=>{
+ const sent:any[]=[];let uploads=0,usageAvailable=false,usageReads=0;
+ const uploadId='00000000-0000-4000-8000-000000000011';
+ await page.addInitScript(()=>{window.EventSource=class extends EventTarget{constructor(){super();queueMicrotask(()=>this.dispatchEvent(new Event('ready')));}close(){}} as any;});
+ await page.route('**/api/**',async route=>{
+  const path=new URL(route.request().url()).pathname;let json:any={},status=200;
+  if(path==='/api/auth/session')json={authenticated:true,csrfToken:'test'};
+  else if(path==='/api/projects')json={projects:[]};
+  else if(path==='/api/project-catalog')json={state:'ready',projects:[],workspaces:[]};
+  else if(path==='/api/sessions')json={data:[{id:'a',name:'会话 A'},{id:'b',name:'会话 B'}],nextCursor:null};
+  else if(path==='/api/models')json={data:[{model:'image-model',displayName:'Image model',inputModalities:['text','image']}]};
+  else if(path==='/api/account/usage'){
+   const passive=route.request().headers()['x-codex-read-mode']==='passive';
+   if(!passive)usageReads++;
+   if(usageAvailable)json={accountId:'a',updatedAt:Date.now(),rateLimits:{limitId:'codex',primary:{usedPercent:29}},resetSupported:false};
+   else if(passive)json={deferred:true};
+   else {status=503;json={code:'ACCOUNT_IDENTITY_UNVERIFIED',error:'fixture error'};}
+  }
+  else if(/\/sessions\/[ab]$/.test(path))json={thread:{id:path.at(-1),name:path.endsWith('a')?'会话 A':'会话 B',turns:[]},phase:'IDLE',pending:[],epoch:'fixture',revision:0};
+  else if(path.endsWith('/status'))json={epoch:'fixture',revision:0,resync:false};
+  else if(path==='/api/uploads'){uploads++;json={uploadId,name:'proof.png',kind:'image',size:67};}
+  else if(path.endsWith('/messages')){
+   sent.push(route.request().postDataJSON());
+   if(sent.length===1){status=400;json={code:'RUNTIME_TURN_REJECTED',nativeReason:'inputTooLarge',error:'Native turn rejected'};}
+  }
+  await route.fulfill({json,status});
+ });
+ const initialUsage=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/account/usage'&&response.status()===503);
+ await page.goto('/sessions/a');
+ await initialUsage;
+ const badge=page.locator('.account-usage-button');
+ await expect(badge).toHaveAttribute('data-status','unknown');
+ const before=usageReads;
+ await page.getByRole('link',{name:'会话 B',exact:true}).click();
+ await expect(page.locator('h1')).toHaveText('会话 B');
+ usageAvailable=true;
+ await page.getByRole('link',{name:'会话 A',exact:true}).click();
+ await expect(badge).toHaveAttribute('data-status','current');
+ await expect(badge.locator('.usage-headline')).toHaveText('· 71%');
+ await expect.poll(()=>usageReads).toBeGreaterThan(before);
+ const send=page.getByRole('button',{name:'发送',exact:true});
+ await page.locator('#message').fill('原图草稿');
+ await page.locator('input[type=file]').setInputFiles({name:'proof.png',mimeType:'image/png',buffer:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a2FYAAAAASUVORK5CYII=','base64')});
+ await send.click();
+ await expect(page.locator('.outgoing-status').filter({hasText:'输入过长'})).toBeVisible();
+ expect(sent).toHaveLength(1);
+ const edit=page.locator('.outgoing-status button');
+ for(const [language,width] of [['zh-CN',1440],['en',390]] as const){
+  await page.setViewportSize({width,height:900});
+  await page.evaluate(language=>{localStorage.setItem('codex-web:locale:v1',language);window.dispatchEvent(new Event('locale-changed'));},language);
+  await expect(page.locator('.outgoing-status')).toContainText(language==='en'?'input was too long':'输入过长');
+  await edit.focus();await page.keyboard.press('Shift+Tab');await page.keyboard.press('Tab');await expect(edit).toBeFocused();
+  expect(await page.locator('.outgoing-status span').evaluate((detail)=>{
+   const text=detail.getBoundingClientRect(),button=detail.nextElementSibling!.getBoundingClientRect();
+   return Math.max(button.left-text.right,button.top-text.bottom);
+  })).toBeGreaterThanOrEqual(6);
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+  await page.screenshot({path:testInfo.outputPath(`image-rejected-${language}-${width}.png`)});
+ }
+ await edit.press('Enter');
+ await expect(page.locator('#message')).toHaveValue('原图草稿');
+ await expect(page.locator('.attachments').getByText('proof.png')).toBeVisible();
+ await page.locator('#message').fill('图');
+ await page.getByRole('button',{name:'Send',exact:true}).click();
+ await expect.poll(()=>sent.length).toBe(2);
+ expect(sent.map(value=>value.text)).toEqual(['原图草稿','图']);
+ expect(sent.map(value=>value.attachmentIds)).toEqual([[uploadId],[uploadId]]);
+ expect(uploads).toBe(1);
+});
+
 test('mobile Enter keeps multiline drafts and desktop Enter still submits',async({page})=>{
  const sent:string[]=[];
  await page.addInitScript(()=>{window.EventSource=class extends EventTarget{constructor(){super();queueMicrotask(()=>this.dispatchEvent(new Event('ready')));}close(){}} as any;});
@@ -80,14 +151,15 @@ test('pane drag persists ratios and read-only navigation preserves drafts withou
 test('release waits for confirmation and reconnect never resubmits an uncertain message',async({page})=>{
  let sends=0,releases=0;let body:any;const id='recovery';
  await page.clock.install();
- await page.addInitScript(()=>{(window as any).sources=[];window.EventSource=class extends EventTarget{constructor(){super();(window as any).sources.push(this);queueMicrotask(()=>this.dispatchEvent(new Event('ready')));}close(){}} as any;});
+ await page.addInitScript(()=>{(window as any).sources=[];window.EventSource=class extends EventTarget{static CLOSED=2;readyState=1;constructor(){super();(window as any).sources.push(this);queueMicrotask(()=>this.dispatchEvent(new Event('ready')));}close(){this.readyState=2;}} as any;});
  await page.route('**/api/**',async route=>{const path=new URL(route.request().url()).pathname;let data:any={};let status=200;
   if(path==='/api/auth/session')data={authenticated:true,csrfToken:'test'};
   else if(path==='/api/projects')data={projects:[]};
   else if(path==='/api/sessions')data={data:[{id,name:'恢复测试'}],nextCursor:null};
   else if(path==='/api/models')data={data:[]};
   else if(path==='/api/permission-modes')data={modes:[],current:'custom'};
-  else if(path==='/api/sessions/'+id)data={thread:{id,name:'恢复测试',turns:[]},phase:releases?'RELEASED':'IDLE',release:{requested:releases>0,handoffReady:false,inProgress:false},project:null,pending:[],retry:{message:'暂时断线，正在重试'}};
+  else if(path==='/api/sessions/'+id)data={thread:{id,name:'恢复测试',turns:[]},phase:releases?'RELEASED':'IDLE',epoch:'fixture',revision:releases,syncCursor:'fixture:'+releases,release:{requested:releases>0,handoffReady:false,inProgress:false},project:null,pending:[],retry:{message:'暂时断线，正在重试'}};
+  else if(path.endsWith('/status'))data={epoch:'fixture',revision:releases,resync:false};
   else if(path.endsWith('/messages')){sends++;body=route.request().postDataJSON();status=504;data={error:'结果未知'};}
   else if(path.endsWith('/release')){releases++;data={status:'released',handoffReady:releases>1,warning:'仍在等待释放占用'};}
   await route.fulfill({json:data,status});
@@ -109,14 +181,15 @@ test('file diff and an attachment-only task use the selected options',async({pag
  await page.addInitScript(()=>{window.EventSource=class extends EventTarget{constructor(){super();queueMicrotask(()=>this.dispatchEvent(new Event('ready')));}close(){}} as any;});
  await page.route('**/api/**',async route=>{const path=new URL(route.request().url()).pathname;let data:any={};
   if(path==='/api/auth/session')data={authenticated:true,csrfToken:'test'};
-  else if(path==='/api/projects')data={projects:[{id:'p',name:'project',path:'C:/project'}]};
+  else if(path==='/api/projects')data={projects:[{id:'p',name:'project',path:'C:/project'}],workRoot:'C:/work'};
   else if(path==='/api/sessions'&&route.request().method()==='GET')data={data:[],nextCursor:null};
   else if(path==='/api/sessions'){sent=route.request().postDataJSON();data={threadId:'files'};}
   else if(path==='/api/models')data={data:[{id:'m',model:'m',displayName:'测试模型',supportedReasoningEfforts:[{reasoningEffort:'high'}],isDefault:true}]};
   else if(path==='/api/permission-modes')data={current:'ask',modes:[{id:'ask',available:true}]};
   else if(path==='/api/uploads')data={uploadId:'00000000-0000-4000-8000-000000000011',name:'note.txt',size:5,kind:'file'};
   else if(path==='/api/sessions/files')data={thread:{id:'files',name:'文件测试',turns:[],status:{type:'notLoaded'}},project:{id:'p',path:'C:/project'},phase:'IDLE',pending:[]};
-  else if(path.endsWith('/git/files'))data={files:[{path:'note.txt',status:'M',added:1,deleted:1}]};
+  else if(path.endsWith('/git/files'))data={files:new URL(route.request().url()).searchParams.get('staged')==='true'?[]:[{path:'note.txt',status:'M',added:1,deleted:1}]};
+  else if(path.endsWith('/git/log'))data={repository:true,commits:[],branches:[],nextCursor:null};
   else if(path.endsWith('/git/diff'))data={hunks:[{oldStart:1,oldLines:1,newStart:1,newLines:1,lines:[{kind:'delete',text:'before',oldLine:1},{kind:'add',text:'after',newLine:1}]}]};
   await route.fulfill({json:data});
  });
@@ -142,8 +215,8 @@ test('file diff and an attachment-only task use the selected options',async({pag
  await expect(page.getByRole('heading',{name:'文件测试'})).toBeVisible();
  await expect(page.locator('.connection')).toContainText('历史浏览');
  await expect(page.getByRole('status').filter({hasText:/会话已从运行时卸载/})).toHaveCount(0);
- expect(sent.model).toBe('m');expect(sent.effort).toBe('high');expect(sent.attachmentIds).toHaveLength(1);expect(sent.prompt).toBeUndefined();
- await page.getByRole('button',{name:/note.txt/}).click();
+ expect(sent.model).toBe('m');expect(sent.effort).toBe('high');expect(sent.attachmentIds).toEqual(['00000000-0000-4000-8000-000000000011']);expect(sent).not.toHaveProperty('prompt');
+ await page.getByRole('button',{name:/^note\.txt\b/}).click();
  await expect(page.locator('.unified-cell code').filter({hasText:'before'})).toBeVisible();
  await page.getByRole('button',{name:'并排视图'}).click();
  await expect(page.locator('.split-cell code').filter({hasText:'after'})).toBeVisible();
@@ -153,7 +226,7 @@ test('file diff and an attachment-only task use the selected options',async({pag
  await page.setViewportSize({width:390,height:844});
  await page.getByRole('button',{name:'展开右侧栏'}).click();
  await expect(page.getByRole('complementary',{name:'项目面板'})).toBeVisible();
- await expect(page.getByRole('complementary',{name:'项目面板'}).getByRole('button',{name:/note.txt/})).toBeVisible();
+ await expect(page.getByRole('complementary',{name:'项目面板'}).getByRole('button',{name:/^note\.txt\b/})).toBeVisible();
  await expect(page.getByText('Invalid request',{exact:true})).toHaveCount(0);
  await page.screenshot({path:'output/playwright/mobile-project-drawer.png'});
  await page.getByRole('button',{name:'收起右侧栏'}).click();
@@ -167,7 +240,7 @@ test('only an explicit write on rapid return cancels release after delayed leave
   if(path==='/api/auth/session')data={authenticated:true,csrfToken:'test'};
   else if(path==='/api/projects')data={projects:[]};
   else if(path==='/api/sessions')data={data:[{id:'a',name:'甲'},{id:'b',name:'乙'}],nextCursor:null};
-  else if(/\/sessions\/[ab]$/.test(path))data={thread:{name:path.endsWith('a')?'甲':'乙',turns:[]},phase:'IDLE',pending:[]};
+  else if(/\/sessions\/[ab]$/.test(path))data={thread:{id:path.at(-1),name:path.endsWith('a')?'甲':'乙',turns:[]},phase:'IDLE',pending:[],epoch:'fixture',revision:0,syncCursor:'fixture:0'};
   else if(path==='/api/sessions/a/release-on-leave'){calls.push('leave-start');await new Promise<void>(resolve=>{completeLeave=resolve;});calls.push('leave-done');}
   else if(path==='/api/sessions/a/cancel-release')calls.push('cancel');
   else if(path==='/api/sessions/a/messages')calls.push('write');
@@ -192,7 +265,7 @@ test('creation context survives navigation and late-created tasks are automatica
   else if(path==='/api/project-catalog')data={state:'ready',projects:[{id:'native-p',name:'正确项目',roots:[{path:'C:/project',workspaceId:'p',available:true}]}],workspaces:[{workspaceId:'p',nativeProjectId:'native-p',status:'synced'}]};
   else if(path==='/api/sessions'&&route.request().method()==='GET')data={data:[{id:'other',name:'其他会话'}],nextCursor:null};
   else if(path==='/api/sessions'){sent=route.request().postDataJSON();await new Promise<void>(resolve=>{finishCreate=resolve;});data={threadId:'late',status:'idle'};}
-  else if(path==='/api/sessions/other')data={thread:{name:'其他会话',turns:[]},phase:'IDLE',pending:[]};
+  else if(path==='/api/sessions/other')data={thread:{id:'other',name:'其他会话',turns:[]},phase:'IDLE',pending:[],epoch:'fixture',revision:0,syncCursor:'fixture:0'};
   else if(path.endsWith('/release-on-leave'))released.push(path);
   await route.fulfill({json:data});
  });

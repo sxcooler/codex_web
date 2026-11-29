@@ -6,11 +6,11 @@ import {checkedTokens,type HighlightResult} from './codeHighlight.ts';
 type Language=Parameters<CodeHighlighterPlugin['highlight']>[0]['language'];
 const extensions:Record<string,Language>={xml:'xml',xsd:'xml',xsl:'xml',xslt:'xml',svg:'xml',json:'json',jsonc:'jsonc',yaml:'yaml',yml:'yaml',js:'javascript',mjs:'javascript',cjs:'javascript',jsx:'jsx',ts:'typescript',mts:'typescript',cts:'typescript',tsx:'tsx',py:'python',ps1:'powershell',psm1:'powershell',psd1:'powershell',c:'c',h:'c',cpp:'cpp',cc:'cpp',cxx:'cpp',hpp:'cpp',hxx:'cpp',cs:'csharp',java:'java',go:'go',rs:'rust',rb:'ruby',php:'php',sh:'shellscript',bash:'shellscript',zsh:'shellscript',bat:'batch',cmd:'batch',sql:'sql',html:'html',htm:'html',css:'css',scss:'scss',less:'less',toml:'toml',ini:'ini',md:'markdown',markdown:'markdown',lua:'lua',r:'r',vue:'vue',svelte:'svelte',cmake:'cmake'};
 const filenames:Record<string,Language>={dockerfile:'dockerfile',containerfile:'dockerfile',makefile:'makefile',gnumakefile:'makefile','cmakelists.txt':'cmake'};
-const languageFor=(path:string)=>{const name=path.split(/[\\/]/).at(-1)?.toLowerCase()??'',extension=/\.([^.]+)$/.exec(name)?.[1]??'';return Object.hasOwn(filenames,name)?filenames[name]:Object.hasOwn(extensions,extension)?extensions[extension]:undefined;};
+export const sourceLanguageFor=(path:string)=>{const name=path.split(/[\\/]/).at(-1)?.toLowerCase()??'',extension=/\.([^.]+)$/.exec(name)?.[1]??'';return Object.hasOwn(filenames,name)?filenames[name]:Object.hasOwn(extensions,extension)?extensions[extension]:undefined;};
 
 export function SourcePreview({path,text,anchor}:{path:string;text:string;anchor?:{fragment?:string}}){
  const {t}=useLocale();
- const target=useRef<HTMLElement>(null),language=languageFor(path);
+ const target=useRef<HTMLElement>(null),language=sourceLanguageFor(path);
  const lines=useMemo(()=>text.split('\n'),[text]),large=useMemo(()=>lines.length>5000||new TextEncoder().encode(text).byteLength>262144,[text,lines]);
  const [highlight,setHighlight]=useState<{path:string;text:string;result:HighlightResult}>();
  const result=highlight?.path===path&&highlight.text===text&&!large&&language?highlight.result:undefined;

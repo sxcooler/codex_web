@@ -11,7 +11,7 @@ import {registerApi} from '../src/server/api.ts';
 import {MetadataStore} from '../src/server/metadata.ts';
 import {SharedClientState} from '../src/server/shared-client-state.ts';
 
-for(const survivor of [false,true])test(`cancelled session-list HTTP leaves one bounded backend job ${survivor?'shared with a surviving client':'to complete without a surviving client'} and caches its final result`,async t=>{
+for(const survivor of [false,true])test(`cancelled session-list HTTP leaves one bounded backend job ${survivor?'shared with a surviving client':'to complete without a surviving client'} and caches its final result`,{timeout:15_000},async t=>{
   const dir=await mkdtemp(join(tmpdir(),'session-read-abort-'));
   const runtime=new Runtime({executable:process.execPath,args:[fileURLToPath(new URL('./fixtures/runtime-server.mjs',import.meta.url))],cwd:dir});
   await runtime.list();const server=(runtime as any).server,request=server.request.bind(server);
@@ -33,11 +33,11 @@ for(const survivor of [false,true])test(`cancelled session-list HTTP leaves one 
   });
   const store=new MetadataStore(join(dir,'metadata.sqlite'));store.update('hidden',{hidden:true});store.registerFork({id:'fork',cwd:dir,forkedFromId:'source'});store.close();
   const app=Fastify();app.addHook('onRequest',async(request,reply)=>{paths.push(request.method+' '+request.url);reply.raw.once('close',()=>closed.resolve());});
-  registerApi(app,{dataDir:dir,runtime,projects:{root:dir,list:async()=>[]} as any,authenticated:()=>()=>true});
+  registerApi(app,{dataDir:dir,runtime,projects:{root:dir,list:async()=>[]} as any,authenticated:()=>()=>true});runtime.setViewerCount(1); // This HTTP fixture represents a visible client.
   await app.listen({host:'127.0.0.1',port:0});
   try{
     const address=app.server.address();assert.ok(address&&typeof address!=='string');const url=`http://127.0.0.1:${address.port}/api/sessions`;
-    const cancelled=get(url);cancelled.on('error',()=>{});await entered.promise;
+    const cancelled=get(url);cancelled.on('error',()=>{});await Promise.race([entered.promise,new Promise<never>((_,reject)=>{const timer=setTimeout(()=>reject(Error('native session list did not enter within 5 seconds')),5000);timer.unref();})]);
     assert.equal(jobs.length,1);const owned=jobs[0];
     const active=survivor?fetch(url):null;
     if(survivor){await joined.promise;assert.strictEqual(jobs[1],owned,'both HTTP readers join the same backend job, not only the same native RPC');}

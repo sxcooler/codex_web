@@ -5,13 +5,29 @@ import {validItemTime} from '../codex/itemTimes.ts';
 type Turn=Record<string,any>;
 type Outcome={kind:'failed'|'interrupted'|'warning';title:string;reason?:string;detail:string};
 
+function rejectedSetting(nativeError?:Turn|string){
+  if(!nativeError||typeof nativeError==='string')return;
+  if(nativeError.codexErrorInfo==='modelNotFound')return 'session.models.invalid';
+  const message=nativeError.message;
+  if(typeof message!=='string'||!message.trimStart().startsWith('{'))return;
+  try{
+    const error=JSON.parse(message)?.error;
+    if(error?.type==='invalid_request_error'&&error.param==='reasoning.effort'&&error.code==='unsupported_value')return 'session.models.invalidEffort';
+  }catch{}
+}
+
 export function turnOutcome(turn:Turn,locale:Locale='zh-CN',activeTurnId?:string|null):Outcome|undefined{
   if(activeTurnId&&turn.id===activeTurnId&&['completed','interrupted','failed'].includes(turn.status))return undefined;
   const t=createTranslator(locale);
   if(turn.status==='interrupted')return {kind:'interrupted',title:t('session.feedback.interrupted'),detail:t('session.feedback.stopped')};
   if(turn.status!=='failed')return turn.error?{kind:'warning',title:t('session.feedback.warning'),detail:t('session.feedback.warningDetail')}:undefined;
   const message=typeof turn.error==='string'?turn.error:turn.error?.message;
-  const reason=modelOverloadNotice(turn.error,locale)??(typeof message==='string'&&/error running remote compact task/i.test(message)&&/idle timeout waiting for SSE/i.test(message)?t('session.feedback.compactionTimeout'):undefined);
+  let reason=modelOverloadNotice(turn.error,locale);
+  if(!reason){
+    const setting=rejectedSetting(turn.error);
+    if(setting)reason=t(setting);
+    else if(typeof message==='string'&&/error running remote compact task/i.test(message)&&/idle timeout waiting for SSE/i.test(message))reason=t('session.feedback.compactionTimeout');
+  }
   const detail=!turn.error?t('session.feedback.noReason'):(turn.items??[]).some((item:Turn)=>item.type==='agentMessage')?t('session.feedback.preserved'):t('session.feedback.noReply');
   return {kind:'failed',title:t('session.feedback.incomplete'),reason,detail};
 }

@@ -3,6 +3,8 @@ import {msg} from './i18n/messages.ts';
 import type {UiText} from './i18n/types.ts';
 import {useEffect,useLayoutEffect,useRef,useState} from 'react';
 import {api,type Json} from './api.ts';
+import {whenViewerAvailable} from './viewer.ts';
+import {useModelCatalog} from './modelCatalog.ts';
 import type {SettingsSnapshot,SettingsValues} from '../codex/settings.ts';
 import type {DraftProps,SettingsProject} from './Settings.tsx';
 
@@ -15,7 +17,8 @@ export function ConfigSettings({projects,onDirtyChange,onLeave,actions,mode='con
  const labels:Record<typeof allKeys[number],string>={model:t("settings.field.model"),model_reasoning_effort:t("settings.field.effort"),approval_policy:t("settings.field.approval"),approvals_reviewer:t("settings.field.reviewer"),sandbox_mode:t("settings.field.sandbox"),workspaceNetworkAccess:t("settings.field.network"),web_search:t("settings.field.search"),service_tier:t("settings.field.speed"),memoriesEnabled:t("settings.field.memoriesEnabled"),generateMemories:t("settings.field.generateMemories"),useMemories:t("settings.field.useMemories"),allowExternalMemory:t("settings.field.externalMemory")};
  const display=(value:unknown)=>value===null||value===undefined?t("settings.unset"):typeof value==='boolean'?(value?t("settings.allowed"):t("settings.off")):String(value);
  const keys=mode==='memory'?memoryKeys:mode==='speed'?['service_tier'] as const:configKeys;
- const [project,setProject]=useState(''),[snapshot,setSnapshot]=useState<SettingsSnapshot|null>(null),[draft,setDraft]=useState<Partial<SettingsValues>>({}),[models,setModels]=useState<Json[]>([]),[permissions,setPermissions]=useState<Json|null>(null);
+ const [project,setProject]=useState(''),[snapshot,setSnapshot]=useState<SettingsSnapshot|null>(null),[draft,setDraft]=useState<Partial<SettingsValues>>({}),[permissions,setPermissions]=useState<Json|null>(null);
+ const {value:modelCatalog,notice:modelIssue}=useModelCatalog(mode!=='memory'),models=modelCatalog?.data??[];
  const [error,setError]=useState<UiText>(''),[notice,setNotice]=useState<UiText>(''),[busy,setBusy]=useState(false),[blocked,setBlocked]=useState<'conflict'|'unknown'|null>(null),errorBox=useRef<HTMLDivElement>(null),saving=useRef(false);
  const dirty=Object.keys(draft).length>0;
  useEffect(()=>{if(!notice||typeof notice!=='object'||!('key'in notice)||notice.key!=='settings.config.saved')return;const saved=notice,timer=setTimeout(()=>setNotice(current=>current===saved?'':current),5000);return()=>clearTimeout(timer);},[notice]);
@@ -24,15 +27,14 @@ export function ConfigSettings({projects,onDirtyChange,onLeave,actions,mode='con
  const query=project?'?projectId='+encodeURIComponent(project):'';
  const read=async(preserve=false,signal?:AbortSignal)=>{
   setBusy(true);setError('');
-  try{const result=await Promise.allSettled([api('/codex/settings'+query,undefined,signal),api('/models',undefined,signal),api('/permission-modes'+query,undefined,signal)]);if(signal?.aborted)return;
-   let configuration:UiText='',modelFailure:UiText='',permissionFailure:UiText='';
-   if(result[0].status==='fulfilled'){setSnapshot(result[0].value);if(!preserve)setDraft({});setBlocked(null);}else configuration=result[0].reason;
-   if(result[1].status==='fulfilled')setModels(result[1].value.data??[]);else{setModels([]);modelFailure=msg('settings.config.modelsFailed',result[1].reason);}
-   if(result[2].status==='fulfilled')setPermissions(result[2].value);else{setPermissions(null);permissionFailure=msg('settings.config.permissionsFailed',result[2].reason);}
-   setError(configuration||modelFailure||permissionFailure?msg('settings.config.readFailures',configuration,modelFailure,permissionFailure):'');if(preserve&&result[0].status==='fulfilled')setNotice(msg("settings.config.rereadNotice"));
+  try{const [configuration,permission]=await Promise.allSettled([api('/codex/settings'+query,undefined,signal),api('/permission-modes'+query,undefined,signal)]);if(signal?.aborted)return;
+   if(configuration.status==='fulfilled'){setSnapshot(configuration.value);if(!preserve)setDraft({});setBlocked(null);if(preserve)setNotice(msg('settings.config.rereadNotice'));}
+   if(permission.status==='fulfilled')setPermissions(permission.value);else setPermissions(null);
+   const configError=configuration.status==='rejected'?configuration.reason:'',permissionError=permission.status==='rejected'?msg('settings.config.permissionsFailed',permission.reason):'';
+   setError(configError||permissionError?msg('settings.config.readFailures',configError,'',permissionError):'');
   }finally{if(!signal?.aborted)setBusy(false);}
  };
- useEffect(()=>{setSnapshot(null);setDraft({});setNotice('');setBlocked(null);const controller=new AbortController();void read(false,controller.signal);return()=>controller.abort();},[project]);
+ useEffect(()=>{setSnapshot(null);setDraft({});setNotice('');setBlocked(null);const controller=new AbortController();const unwatch=whenViewerAvailable(()=>void read(false,controller.signal));return()=>{unwatch();controller.abort();};},[project]);
  const current=(key:keyof SettingsValues)=>draft[key]??snapshot?.fields[key]?.userValue??null;
  const resolved=(key:keyof SettingsValues)=>current(key)??snapshot?.fields[key]?.effectiveValue??snapshot?.fields[key]?.defaultValue??null;
  const selectedModel=current('model'),effort=current('model_reasoning_effort');
@@ -83,6 +85,7 @@ export function ConfigSettings({projects,onDirtyChange,onLeave,actions,mode='con
  return <div className="settings-editor">
   {mode==='config'?<div className="settings-context"><label htmlFor="settings-project">{t("settings.config.project")}</label><select id="settings-project" value={project} disabled={busy} onChange={event=>{const value=event.target.value;onLeave(()=>setProject(value));}}><option value="">{t("settings.config.host")}</option>{projects.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select><p>{t("settings.config.projectHelp")}</p></div>:null}
   {error?<div ref={errorBox} tabIndex={-1} role="alert" className="notice error">{text(error)}</div>:null}{notice?<p role="status" className="settings-feedback">{text(notice)}</p>:null}
+  {mode!=='memory'&&modelIssue?<p role="status" className="notice error">{text(modelIssue)}</p>:null}
   {snapshot?<>{snapshot.supported===false?<p className="notice">{t("settings.config.unsupported")}</p>:null}<form onSubmit={event=>{event.preventDefault();void save();}}>
    {mode==='config'?<><div className="settings-group"><h3>{t("settings.model.title")}</h3><div className="settings-card">{renderField('model')}{renderField('model_reasoning_effort')}</div></div><div className="settings-group"><h3>{t("settings.permissions.title")}</h3><div className="settings-card">{presetRow}{renderField('sandbox_mode')}{renderField('workspaceNetworkAccess')}{renderField('web_search')}<details className="settings-details" open={preset==='custom'}><summary>{t("settings.approval.advanced")}</summary>{renderField('approval_policy')}{renderField('approvals_reviewer')}</details></div></div></>:mode==='speed'?<div className="settings-group"><h3>{t("settings.speed.title")}</h3><div className="settings-card">{renderField('service_tier')}</div><p className="muted small">{t("settings.speed.help")}</p></div>:<div className="settings-group"><h3>{t("settings.memory.title")}</h3><p className="muted small">{t("settings.memory.help")}</p><div className="settings-card">{renderField('memoriesEnabled')}{renderField('allowExternalMemory')}<details className="settings-details"><summary>{t("settings.memory.advanced")}</summary>{renderField('generateMemories')}{renderField('useMemories')}</details></div><p className="muted small">{t("settings.memory.deleteHelp")}</p></div>}
    {invalidPair?<p role="alert" className="notice error">{pairIssue}</p>:null}{tierIssue?<p className="notice">{tierIssue}</p>:null}

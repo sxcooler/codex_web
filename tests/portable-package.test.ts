@@ -72,6 +72,21 @@ test('extracted release runs with bundled Node and isolated data', { skip: !root
     const login = await fetch(`${url}/api/auth/login`, { method: 'POST', headers: { Host: `localhost:${port}`, Origin: origin, Cookie: cookie, 'x-csrf-token': csrfToken, 'Content-Type': 'application/json' }, body: JSON.stringify({ password }) });
     assert.equal(login.status, 200, await login.text());
     assert.ok(login.headers.get('set-cookie'));
+    const authCookie = `${cookie}; ${login.headers.get('set-cookie')!.split(';')[0]}`;
+    for (const [name, mime] of [['sample.mp4', 'video/mp4'], ['sample.mov', 'video/quicktime'], ['sample.webm', 'video/webm']]) {
+      const video = await readFile(new URL(`./fixtures/video/${name}`, import.meta.url));
+      const form = new FormData();
+      form.append('file', new Blob([new Uint8Array(video)], { type: mime }), name);
+      const upload = await fetch(`${url}/api/uploads`, { method: 'POST', headers: { Origin: origin, Cookie: authCookie, 'x-csrf-token': csrfToken }, body: form });
+      const item = await upload.json();
+      assert.equal(upload.status, 200, `${name}: ${JSON.stringify(item)}`);
+      assert.equal(item.kind, 'file');
+      assert.equal(item.mime, mime);
+      const download = await fetch(`${url}/api/uploads/${item.uploadId}`, { headers: { Cookie: authCookie } });
+      assert.equal(download.status, 200);
+      assert.equal(download.headers.get('content-type'), mime);
+      assert.deepEqual(Buffer.from(await download.arrayBuffer()), video);
+    }
     const remoteSession=await remoteRequest('/api/auth/session');
     assert.equal(remoteSession.status,200);assert.match(remoteSession.headers['set-cookie'][0],/; Secure/);
     const remoteHeaders={Origin:remoteOrigin,Cookie:remoteSession.headers['set-cookie'][0].split(';')[0],'x-csrf-token':remoteSession.body.csrfToken,'Content-Type':'application/json'};

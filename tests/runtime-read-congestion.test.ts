@@ -128,9 +128,11 @@ for(const method of ['list','threadHeaderRead'] as const)test(`${method} does no
   t.mock.method(server,'request',()=>gate.promise);
   const invoke=()=>method==='list'?runtime.list():runtime.threadHeaderRead('one');
   const old=invoke();await tick();(runtime as any).onFailure(server);
+  await assert.rejects(invoke(),{code:'RUNTIME_EXIT_UNCONFIRMED'});
+  gate.reject(new Error('old fixture failed'));await assert.rejects(old);await server.whenExited();
   const current=invoke();const result=await current;
   assert.ok(method==='list'?Array.isArray(result.data):result.id==='one','new request must reach the new fixture runtime');
-  gate.reject(new Error('old fixture failed'));await assert.rejects(old);await server.close();
+  await server.close();
   await runtime.close();await assert.rejects(invoke(),{code:'RUNTIME_UNAVAILABLE'});
 });
 

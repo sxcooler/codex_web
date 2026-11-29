@@ -1,3 +1,5 @@
+import { WEB_CLIENT_NAME } from '../codex/client-info.ts';
+
 type Project={name:string;path:string};
 type Session=Record<string,any>;
 
@@ -28,7 +30,11 @@ export function sessionGroups<T extends Session>(sessions:T[],projects:Project[]
   for(const session of sessions){
     const nativePath=typeof session.cwd==='string'&&session.cwd?session.cwd:null;
     const knownCwd=nativePath&&registered.has(pathKey(nativePath))?nativePath:null;
-    const path=session.metadata?.project_path||knownCwd||nativeRoots.get(session.projectId)||nativePath||'',key=path?pathKey(path):'';
+    const affiliation = session.metadata?.project_path || knownCwd || nativeRoots.get(session.projectId);
+    // A Web instance supplies its own work root as cwd even when no project was selected.
+    const unassignedWeb = session.originator === WEB_CLIENT_NAME && session.projectId === null;
+    const path = affiliation || (unassignedWeb ? '' : nativePath) || '';
+    const key = path ? pathKey(path) : '';
     const project=registered.get(key),noProject=!project&&(!path||!!workRoot&&key===pathKey(workRoot)||!!nativePath&&desktopProjectless(session,key,desktopProjectlessRoot)),groupKey=noProject?'':key;
     let group=groups.get(groupKey);
     if(!group){group={key:groupKey,name:noProject?'无项目':project?.name||path.replaceAll('\\','/').replace(/\/+$/,'').split('/').at(-1)||path,path:noProject?'':project?.path||path,items:[]};groups.set(groupKey,group);}

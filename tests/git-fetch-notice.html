@@ -3,6 +3,6 @@
 <script type="module">
 import '/src/web/style.css';import React from 'react';import{createRoot}from'react-dom/client';import{GitPanel}from'/src/web/GitPanel.tsx';import{LocaleProvider}from'/src/web/i18n/LocaleProvider.tsx';
 const root=createRoot(document.querySelector('#root'));
-window.renderNoticeSession=(id='notice-session')=>root.render(React.createElement(LocaleProvider,null,React.createElement(GitPanel,{id,projectId:'notice-project',tick:0,visible:true})));
+window.renderNoticeSession=(id='notice-session',projectId='notice-project')=>root.render(React.createElement(LocaleProvider,null,React.createElement(GitPanel,{key:projectId,id,projectId,tick:0,visible:true})));
 window.renderNoticeSession();
 </script></html>
