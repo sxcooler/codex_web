@@ -1,4 +1,5 @@
 import {test,expect,type Page} from '@playwright/test';
+import {chooseWorkspaceEffort,openWorkspaceModels,pickerTrigger} from './fixtures/workspace-picker.mjs';
 
 const projectId='a'.repeat(24),workRoot='C:/work',projectRoot=workRoot+'/repo';
 async function fixture(page:Page,locale='zh-CN',directory=projectRoot){
@@ -120,7 +121,7 @@ test('an unsaved file draft remains protected and can be copied while the home p
  await page.addInitScript(()=>Object.defineProperty(navigator,'clipboard',{value:{writeText:async (text:string)=>{(window as any).__draftClipboard=text;}}}));
  await page.route('**/api/projects/*/files/edit?*',route=>route.fulfill({json:fileEditResponse('project.md')}));
  await page.goto('/?project='+projectId);await openPanel(page);
- await panel(page).getByRole('button',{name:'project.md',exact:true}).click();
+ await panel(page).getByRole('treeitem',{name:'project.md',exact:true}).click();
  await expect(panel(page).getByRole('heading',{name:'Root document',exact:true})).toBeVisible();
  const input=await openUnsavedFile(page,'编辑',' original scope draft');
  await page.screenshot({path:`${draftShots}/draft-fullscreen-desktop-zh.png`});
@@ -183,10 +184,9 @@ test('a session file draft survives loss of its binding and stays isolated from 
  const originalEditor=await input.elementHandle();
  await page.keyboard.press('Control+End');await page.keyboard.type(' second scope draft');
  await page.keyboard.press('Escape');
- await expect(page.locator('dialog:modal')).toHaveCount(0);
- const inlineInput=panel(page).locator('.cm-content');
- await expect(inlineInput).toHaveText('base text second scope draft');
- expect(await inlineInput.evaluate((element,original)=>element===original,originalEditor)).toBe(true);
+ await page.getByRole('dialog',{name:'Unsaved changes'}).getByRole('button',{name:'Keep editing'}).click();
+ await expect(input).toHaveText('base text second scope draft');
+ expect(await input.evaluate((element,original)=>element===original,originalEditor)).toBe(true);
  await originalEditor.dispose();
  expect(await beforeUnloadProtects(page)).toBe(true);
  await page.evaluate(()=>{history.back();});
@@ -273,7 +273,7 @@ for(const selected of [false,true])test('home keeps the panel position while the
  await page.setViewportSize({width:1440,height:960});
  await page.goto(selected?'/?project='+projectId:'/');
  await openPanel(page);
- await panel(page).getByRole('button',{name:selected?'project.md':'README.md',exact:true}).click();
+ await panel(page).getByRole('treeitem',{name:selected?'project.md':'README.md',exact:true}).click();
  await expect(panel(page).getByRole('heading',{name:'Root document'})).toBeVisible();
  const description=page.locator('.project-picker + p');
  if(selected){
@@ -297,7 +297,7 @@ for(const selected of [false,true])test('home keeps the panel position while the
   expect(reads()).toBe(initialReads);
   await page.screenshot({path:`${layoutShots}/${tag}-waiting.png`});
  }finally{gate.release();}
- await expect(panel(page).getByRole('button',{name:selected?'project.md':'README.md',exact:true})).toBeVisible();
+ await expect(panel(page).getByRole('treeitem',{name:selected?'project.md':'README.md',exact:true})).toBeVisible();
  expectStable(before,await homeGeometry(page));
  await page.screenshot({path:`${layoutShots}/${tag}-restored.png`});
 });
@@ -309,7 +309,7 @@ for(const [width,open] of [[1440,false],[390,false],[390,true]] as const)test(`h
  const toggle=page.locator('[data-panel-toggle="right"]');
  await expect(toggle).toBeEnabled();
  if(await toggle.getAttribute('aria-expanded')!==String(open))await toggle.click();
- if(open)await expect(panel(page).getByRole('button',{name:/README\.md/})).toBeVisible();
+ if(open)await expect(panel(page).getByRole('treeitem',{name:/README\.md/})).toBeVisible();
  const before=await homeGeometry(page);
  const check=async()=>{
   await expect(toggle).toHaveAttribute('aria-expanded',String(open));
@@ -326,7 +326,7 @@ for(const [width,open] of [[1440,false],[390,false],[390,true]] as const)test(`h
  await expect.poll(streamCount).toBe(streams+1);
  await check();
  await expect(page.locator('.git-panel')).toBeAttached();
- if(open)await expect(panel(page).getByRole('button',{name:/README\.md/})).toBeVisible();
+ if(open)await expect(panel(page).getByRole('treeitem',{name:/README\.md/})).toBeVisible();
  expect(readCount()).toBe(reads);
  if(open){await page.keyboard.press('Escape');await expect(toggle).toBeFocused();}
 });
@@ -335,7 +335,7 @@ test('home drops a removed project panel even while another root is inconsistent
  const f=await fixture(page);
  await page.goto('/?project='+projectId);
  await openPanel(page);
- await expect(panel(page).getByRole('button',{name:'project.md',exact:true})).toBeVisible();
+ await expect(panel(page).getByRole('treeitem',{name:'project.md',exact:true})).toBeVisible();
  await page.route('**/api/projects',route=>route.fulfill({json:{workRoot,projects:[{id:'other',name:'Other',path:workRoot+'/local'}]}}));
  await page.route('**/api/project-catalog',route=>route.fulfill({json:{state:'ready',workspaces:[],projects:[
   {id:'native-other',name:'Other',roots:[{workspaceId:'other',path:workRoot+'/different',available:true}]}
@@ -360,25 +360,25 @@ test('home owns the file toggle after leaving a verified session',async({page})=
  await fixture(page);
  await page.goto('/sessions/thread');
  await openPanel(page);
- await expect(panel(page).getByRole('button',{name:/README\.md/})).toBeVisible();
+ await expect(panel(page).getByRole('treeitem',{name:/README\.md/})).toBeVisible();
  await page.locator('.sidebar .new-task').click();
  await expect(page.locator('.home textarea')).toBeVisible();
  await expect(page.locator('[data-panel-toggle="right"]')).toBeEnabled();
- await expect(panel(page).getByRole('button',{name:/README\.md/})).toBeVisible();
+ await expect(panel(page).getByRole('treeitem',{name:/README\.md/})).toBeVisible();
 });
 
 test('a relocated workspace cannot reopen the previous root preview',async({page})=>{
  const f=await fixture(page);
  await page.goto('/?project='+projectId);
  await openPanel(page);
- await panel(page).getByRole('button',{name:'project.md',exact:true}).click();
+ await panel(page).getByRole('treeitem',{name:'project.md',exact:true}).click();
  await expect(panel(page).getByRole('heading',{name:'Root document'})).toBeVisible();
  const contentReads=f.calls.filter(call=>call.path.endsWith('/files/content')).length;
  await page.route('**/api/projects',route=>route.fulfill({json:{workRoot,projects:[{id:projectId,name:'repo',path:workRoot+'/moved'}]}}));
  await page.route('**/api/projects/*/files?*',route=>route.fulfill({json:{files:[{path:'moved.md',type:'file'}]}}));
  await invalidateProjectCatalog(page);
  await expect(page.locator('.project-picker + p')).toHaveText(workRoot+'/moved');
- await expect(panel(page).getByRole('button',{name:'moved.md',exact:true})).toBeVisible();
+ await expect(panel(page).getByRole('treeitem',{name:'moved.md',exact:true})).toBeVisible();
  await expect(panel(page).locator('.preview-content')).toHaveCount(0);
  await expect(panel(page).getByText('project.md',{exact:true})).toHaveCount(0);
  expect(f.calls.filter(call=>call.path.endsWith('/files/content'))).toHaveLength(contentReads);
@@ -423,9 +423,9 @@ for(const width of [1440,390])for(const locale of ['zh-CN','en'])test(`home acti
  await page.route('**/api/sessions',route=>route.request().method()==='POST'
   ?route.fulfill({status:422,json:{error:'Example task feedback'}}):route.fallback());
  await page.goto('/');
- const action=page.locator('.home button.primary'),options=page.locator('.home .turn-options');
+ const action=page.locator('.home button.primary'),options=page.locator('.home-turn-options');
  const tabs=page.locator('.creation-fields > .tabs button'),prompt=page.locator('.home textarea');
- const gap=async(selector='.turn-options')=>{
+ const gap=async(selector='.home-turn-options')=>{
   const bounds=await action.evaluate((button,selector)=>{
    const previous=button.closest('form')!.querySelector(selector)!.getBoundingClientRect();
    const rect=button.getBoundingClientRect();
@@ -434,8 +434,8 @@ for(const width of [1440,390])for(const locale of ['zh-CN','en'])test(`home acti
   expect(Math.abs(bounds.gap-22),'action gap, measured '+bounds.gap).toBeLessThanOrEqual(1);
   expect(Math.abs(bounds.offset)).toBeLessThanOrEqual(1);
  };
- await expect(options.locator('option[value="model"]')).toBeAttached();
- await expect(options.locator(':scope > .muted, :scope > .option-error')).toHaveCount(0);
+ await expect(pickerTrigger(page,'model')).toHaveAttribute('title','Model');
+ await expect(options.locator('.option-error, .model-notice')).toHaveCount(0);
  await expect(action).toBeDisabled();await gap();
  for(const mode of [1,2]){
   await tabs.nth(mode).click();
@@ -450,15 +450,21 @@ for(const width of [1440,390])for(const locale of ['zh-CN','en'])test(`home acti
  await page.locator('.project-picker select').first().selectOption('workspace:'+projectId);
  await prompt.fill('Example task');
  await expect(action).toBeEnabled();await gap();
- await options.locator('select').nth(1).selectOption('high');
- await expect(options.locator(':scope > .muted')).toBeVisible();
+ await chooseWorkspaceEffort(page,'high');
+ await expect(pickerTrigger(page,'effort')).toHaveText('high');await gap();
+ const models=await openWorkspaceModels(page);
+ const refresh=models.locator('[data-catalog="refresh"]');
+ await expect(refresh).toBeEnabled();
+ await refresh.press('Enter');
+ await expect(options.locator('.model-notice')).toBeVisible();
+ await page.keyboard.press('Escape');
  await gap();
  // Approach the action from the preceding control with the action at the scroll edge.
  await action.evaluate(button=>{
   const home=button.closest('main')!;
   home.scrollTop+=button.getBoundingClientRect().bottom-home.getBoundingClientRect().bottom-1;
  });
- await options.locator('.permission-picker > button').focus();await page.keyboard.press('Tab');
+ await pickerTrigger(page,'permission').focus();await page.keyboard.press('Tab');
  await expect(action).toBeFocused();
  await expect(action).toHaveCSS('outline-width','2px');await expect(action).toHaveCSS('outline-offset','3px');
  expect(await action.evaluate(button=>Math.min(innerHeight,button.closest('main')!.getBoundingClientRect().bottom)-button.getBoundingClientRect().bottom)).toBeGreaterThanOrEqual(5);

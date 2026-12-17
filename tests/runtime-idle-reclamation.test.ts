@@ -2,7 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {setTimeout as wait} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
+import {randomUUID} from 'node:crypto';
+import {mkdir,mkdtemp,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {spawn} from 'node:child_process';
+import {DatabaseSync} from 'node:sqlite';
 import {Runtime} from '../src/codex/runtime.ts';
+import {Projects} from '../src/projects.ts';
+import {buildServer} from '../src/server/app.ts';
+import {initializeAuth} from '../src/server/auth.ts';
+import {openAntigravityEditor} from '../src/adapters/antigravity/interactive.ts';
+import {acpConversationDriver} from '../src/adapters/antigravity/conversation-driver.ts';
 
 const cwd=fileURLToPath(new URL('..',import.meta.url));
 const fixture=fileURLToPath(new URL('./fixtures/runtime-server.mjs',import.meta.url));
@@ -35,6 +46,79 @@ test('no viewers triggers immediate safe reclamation and no account identity inv
  runtime.setViewerCount(0);await until(()=>!runtime.isRunning());assert.equal(accountChanges,0);
 });
 
+test('a conversation HTTP operation without an SSE viewer holds the native process until it returns',async t=>{
+ const runtime=runtimeFixture(t);
+ await runtime.models();
+ await runtime.duringConversationRequest(async()=>{
+   runtime.setViewerCount(0);
+   await wait(120);
+   assert.equal(runtime.isRunning(),true);
+ });
+ await until(()=>!runtime.isRunning());
+});
+
+test('canonical passive HTTP preserves native idle deadlines and serves local editor history',async t=>{
+ const root=await mkdtemp(join(tmpdir(),'canonical-passive-')),dataDir=join(root,'web'),work=join(root,'work');
+ await mkdir(join(work,'project'),{recursive:true});await initializeAuth(dataDir,'synthetic idle audit password');
+ const projects=new Projects(work),project=(await projects.list())[0]!;
+ const runtime=new Runtime({executable:process.execPath,args:[fixture,'recovery-browser'],cwd:root,idleMs:5000});
+ const editorFixture=fileURLToPath(new URL('./fixtures/editor-foreground-acp.mjs',import.meta.url));
+ const open:typeof openAntigravityEditor=(cwd,id,options)=>openAntigravityEditor(cwd,id,{...options,launch:cwd=>
+   spawn(process.execPath,[editorFixture,'close-refused'],{cwd,stdio:'pipe',windowsHide:true,detached:process.platform!=='win32'})});
+ const host='127.0.0.1:41345',origin='http://'+host;
+ const app=await buildServer({dataDir,origin,runtime,projects,editorAgents:[
+   {id:'antigravity',label:'Antigravity',view:'standard',available:async()=>true,models:async()=>({models:[]}),open,
+     conversation:legacy=>acpConversationDriver({agentId:'antigravity',...legacy,open})},
+ ]});
+ t.after(async()=>{try{await app.close();}finally{await runtime.close();await rm(root,{recursive:true,force:true});}});
+ const session=await app.inject({url:'/api/auth/session',headers:{host}});
+ const headers={host,origin,'x-csrf-token':session.json().csrfToken,cookie:session.cookies.map(cookie=>cookie.name+'='+cookie.value).join('; ')};
+ const post=(url:string,payload:object)=>app.inject({method:'POST',url,headers,payload});
+ const login=await post('/api/auth/login',{password:'synthetic idle audit password'});
+ assert.equal(login.statusCode,200,login.body);
+ headers.cookie+='; '+login.cookies.map(cookie=>cookie.name+'='+cookie.value).join('; ');
+ const passive=(url:string)=>app.inject({url,headers:{...headers,'x-codex-read-mode':'passive'}});
+ const editor=await post('/api/sessions',{agentId:'antigravity',projectId:project.id,clientRequestId:randomUUID()});
+ assert.equal(editor.statusCode,200,editor.body);
+ const local=await passive('/api/conversations/'+editor.json().conversationId+'/timeline');
+ assert.equal(local.statusCode,200,local.body);
+ assert.ok(Array.isArray(local.json().turns));
+ assert.equal(runtime.isRunning(),false);
+
+ runtime.setViewerCount(1);
+ await runtime.models();
+ const native=await post('/api/sessions',{clientRequestId:randomUUID()});
+ assert.equal(native.statusCode,200,native.body);
+ const {conversationId,threadId}=native.json();
+ const path='/api/conversations/'+conversationId;
+ const deadline=runtime.diagnosticState().idle.deadline;
+ assert.ok(deadline);
+ const missing=await passive('/api/conversations/'+randomUUID());
+ assert.equal(missing.statusCode,404,missing.body);
+ assert.equal(runtime.diagnosticState().idle.deadline,deadline);
+ const warm=await passive(path+'/timeline');
+ assert.equal(warm.statusCode,200,warm.body);
+ assert.ok(Array.isArray(warm.json().turns));
+ assert.equal(runtime.diagnosticState().idle.deadline,deadline);
+ assert.equal((await runtime.reclaim('manual')).outcome,'stopped');
+ assert.equal(runtime.isRunning(),false);
+ assert.deepEqual((await passive(path+'/timeline')).json(),{deferred:true});
+ assert.equal(runtime.isRunning(),false);
+ const awake=await app.inject({url:path+'/timeline',headers});
+ assert.equal(awake.statusCode,200,awake.body);
+ assert.ok(Array.isArray(awake.json().turns));
+ assert.equal(runtime.isRunning(),true);
+
+ const db=new DatabaseSync(join(dataDir,'metadata.sqlite'));
+ try{
+   const foreign=randomUUID();
+   db.prepare("INSERT INTO conversation_identities VALUES(?,'native',?,?,'codex')").run(foreign,join(root,'other-native'),threadId);
+   const rejected=await passive('/api/conversations/'+foreign+'/timeline');
+   assert.equal(rejected.statusCode,409,rejected.body);
+   assert.equal(rejected.json().code,'CONVERSATION_SCOPE_CHANGED');
+ }finally{db.close();}
+});
+
 test('a route handoff keeps its native process and a sustained departure still reclaims it', async t => {
  const runtime=runtimeFixture(t);
  runtime.setViewerCount(1);
@@ -62,7 +146,12 @@ test('unattended interruption reclaims when the terminal event arrives before th
  const runtime=runtimeFixture(t);
  const created=await runtime.create({cwd,clientRequestId:'unattended',prompt:'hold'});
  const completion=Promise.withResolvers<string>();
- runtime.on('notification',event=>{if(event.kind==='complete')completion.resolve(event.turnId);});
+ const notifications:string[]=[];
+ runtime.on('notification',event=>notifications.push(event.kind));
+ runtime.on('change',event=>{
+   const turn=event.patch.turn;
+   if(event.threadId===created.threadId&&turn?.status==='interrupted')completion.resolve(turn.id);
+ });
  const server=(runtime as any).server,request=server.request.bind(server);
  t.mock.method(server,'request',async(method:string,...args:any[])=>{
    const result=await request(method,...args);
@@ -74,6 +163,7 @@ test('unattended interruption reclaims when the terminal event arrives before th
  await runtime.abort(created.threadId);
  assert.equal(await completion.promise,created.turnId);
  await until(()=>!runtime.isRunning());
+ assert.deepEqual(notifications,[]);
 });
 
 test('a naturally completed unattended task reclaims after its terminal event and keeps the result',async t=>{

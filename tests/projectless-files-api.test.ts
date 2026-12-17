@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {execFileSync} from 'node:child_process';
 import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,writeFile,rm,symlink} from 'node:fs/promises';
 import {join,resolve,relative,isAbsolute} from 'node:path';
@@ -63,6 +64,17 @@ test('Linux file-only scopes preserve native colon filenames', {skip:process.pla
     assert.equal((await f.app.inject(base+'/image?path=native%3Apreview.png')).statusCode,200);
     for(const endpoint of ['entry','content','image'])assert.equal((await f.app.inject(base+'/'+endpoint+'?path=missing%3Astream')).statusCode,404);
   }
+});
+
+test('a project Git panel can read its indexed image while the ordinary file endpoint keeps its original scope',async t=>{
+  const f=await fixture(t),cwd=f.project.path;
+  execFileSync('git',['init','-q'],{cwd,windowsHide:true});
+  execFileSync('git',['add','project.png'],{cwd,windowsHide:true});
+  const base='/api/projects/'+f.project.id;
+  const image=await f.app.inject(base+'/git/image?path=project.png&revision=index&repository=');
+  assert.equal(image.statusCode,200,image.body);assert.equal(image.headers['content-type'],'image/webp');
+  assert.equal((await f.app.inject(base+'/git/image?path=project.png&revision=HEAD')).statusCode,400);
+  assert.equal((await f.app.inject(base+'/files/image?path=project.png&revision=index')).statusCode,400);
 });
 
 test('root file scope retains directory link restrictions and opt-in sensitive path protection',async t=>{

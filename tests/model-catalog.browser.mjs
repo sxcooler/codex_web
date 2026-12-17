@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {mkdir} from 'node:fs/promises';
 import {chromium} from 'playwright';
 import {createServer} from 'vite';
+import {chooseWorkspaceModel,openWorkspaceModels,pickerDialog,pickerTrigger} from './fixtures/workspace-picker.mjs';
 
 const evidence='.local/model-catalog-browser';
 await mkdir(evidence,{recursive:true});
@@ -29,7 +30,7 @@ const server=await createServer({cacheDir:evidence+'/vite',server:{host:'127.0.0
  if(path==='/api/sessions')return json(response,{data:[],nextCursor:null});
  if(path==='/api/sessions/delayed'){delayedHistory=()=>json(response,{error:'Fixture history unavailable'},503);return;}
  if(path==='/api/models'){
-  if(url.searchParams.has('refresh')){const captured=current;manual=(value=captured,status=200)=>json(response,value,status);return;}
+  if(url.searchParams.has('refresh')&&request.headers['x-codex-read-mode']!=='passive'){const captured=current;manual=(value=captured,status=200)=>json(response,value,status);return;}
   return json(response,holdCatalog?{deferred:true}:current);
  }
  if(path==='/api/permission-modes')return json(response,{model:'A',effort:'medium',modes:[],current:'custom'});
@@ -50,23 +51,27 @@ try{
   const page=await browser.newPage({locale,viewport:{width,height:900}});page.on('pageerror',error=>errors.push(error.message));
   await page.goto(origin+route);return page;
  };
- const picker=page=>page.locator('.turn-options select').first();
- const hasModel=(select,id)=>select.locator(`option[value="${id}"]`).count();
+ const picker=page=>pickerTrigger(page,'model');
+ const hasModel=(list,id)=>list.locator(`[data-agent="codex"][data-model="${id}"]`).count();
+ const hasConfigModel=(select,id)=>select.locator(`option[value="${id}"]`).count();
  const home=await newPage('/'),session=await newPage('/sessions/delayed'),config=await newPage('/settings?section=configuration');
- const configModel=config.locator('#setting-model'),configEffort=config.locator('#setting-model_reasoning_effort'),effort=home.locator('.turn-options select').nth(1);
- await until(async()=>await hasModel(picker(home),'A')&&await hasModel(picker(session),'A')&&await hasModel(configModel,'A')&&streams.size===3&&delayedHistory,'Initial catalog and history stream need to be ready');
- await picker(home).selectOption('A');await effort.selectOption('high');await configEffort.selectOption('high');
+ const configModel=config.locator('#setting-model'),configEffort=config.locator('#setting-model_reasoning_effort'),effort=pickerTrigger(home,'effort');
+ const homeModels=await openWorkspaceModels(home),sessionModels=await openWorkspaceModels(session);
+ await until(async()=>await hasModel(homeModels,'A')&&await hasModel(sessionModels,'A')&&await hasConfigModel(configModel,'A')&&streams.size===3&&delayedHistory,'Initial catalog and history stream need to be ready');
+ await chooseWorkspaceModel(home,'codex','A','high');await configEffort.selectOption('high');
  await picker(home).focus();await home.keyboard.press('Tab');assert.equal(await effort.evaluate(el=>el===document.activeElement),true);
+ const draft=home.locator('.home textarea');await draft.fill('Draft survives catalog changes');
+ await openWorkspaceModels(home);
  const settingsReads=requests.filter(entry=>entry.path==='/api/codex/settings').length;
  publish(catalog(2,['A','B']));
- await until(async()=>await hasModel(picker(home),'B')&&await hasModel(picker(session),'B')&&await hasModel(configModel,'B'),'Three visible surfaces must receive the model publication');
- assert.equal(await configEffort.inputValue(),'high');assert.equal(await effort.inputValue(),'high');assert.equal(await picker(home).inputValue(),'A');
+ await until(async()=>await hasModel(homeModels,'B')&&await hasModel(sessionModels,'B')&&await hasConfigModel(configModel,'B'),'Three visible surfaces must receive the model publication');
+ assert.equal(await configEffort.inputValue(),'high');assert.equal(await effort.textContent(),'high');assert.equal(await picker(home).getAttribute('title'),'Model A');
  assert.equal(requests.filter(entry=>entry.path==='/api/codex/settings').length,settingsReads,'A model push must not reload the configuration snapshot');
  assert.ok([...streams].every(stream=>stream.path==='/api/state/events'));delayedHistory();
  await session.getByRole('alert').filter({hasText:'Fixture history unavailable'}).waitFor();
  publish(catalog(3,['A','B'],{stale:true,error:{code:'RUNTIME_MODEL_READ_FAILED',failedAt:180_000}}));
- await home.locator('.turn-options [role=status]').filter({hasText:'显示上次成功读取的列表'}).waitFor();
- assert.equal(await hasModel(picker(home),'B'),1);
+ await home.locator('.codex-turn-options [role=status]').filter({hasText:'显示上次成功读取的列表'}).waitFor();
+ assert.equal(await hasModel(homeModels,'B'),1);
  await home.screenshot({path:evidence+'/home-stale.png'});
  publish(catalog(4,['A','B']));
  await config.locator('.settings-save button.primary').click();await until(()=>save,'Save fixture did not receive the draft');
@@ -76,35 +81,41 @@ try{
  const previousReadAt=await readTime();
  await refresh.focus();await web.keyboard.press('Enter');await until(()=>manual,'Web settings manual read did not enter the shared API');
  publish(catalog(5,[]));publish(catalog(6,['B','C']));manual();manual=undefined;
- await until(async()=>await hasModel(picker(home),'C')&&await hasModel(picker(session),'C'),'A push must reach a session with failed history');
+ await until(async()=>await hasModel(homeModels,'C')&&await hasModel(sessionModels,'C'),'A push must reach a session with failed history');
  await until(async()=>await refresh.isEnabled()&&await readTime()!==previousReadAt,'The runtime status must use the latest shared read time');
  assert.equal(await web.getByText('Model list reloaded from Codex',{exact:true}).count(),0,'A retired HTTP response must not announce success');
- assert.equal(await picker(home).inputValue(),'A');assert.equal(await effort.inputValue(),'high');
+ assert.equal(await picker(home).getAttribute('title'),'A');assert.equal(await effort.textContent(),'high');
  await refresh.click();await until(()=>manual,'The next explicit refresh must reach the API');
  const next=catalog(7,['B','C','D']);publish(next);manual(next);manual=undefined;
  await web.getByText('Model list reloaded from Codex',{exact:true}).waitFor();
- await until(()=>hasModel(picker(home),'D'),'The manual refresh must update other tabs');
+ await until(()=>hasModel(homeModels,'D'),'The manual refresh must update other tabs');
  await refresh.click();await until(()=>manual,'The failed HTTP refresh must enter the shared API');
  manual({error:'Fixture model list failure'},503);manual=undefined;
  await web.getByText(/Fixture model list failure/).waitFor();
- assert.equal(await hasModel(picker(home),'D'),1,'A failed refresh must leave the last complete list intact');
+ assert.equal(await hasModel(homeModels,'D'),1,'A failed refresh must leave the last complete list intact');
  await refresh.click();await until(()=>manual,'The failure fixture must wait for the explicit read');
  const failed={...catalog(8,['B','C','D']),source:next.source,stale:true,error:{code:'RUNTIME_MODEL_READ_FAILED',failedAt:480_000}};
  publish(failed);manual(failed);manual=undefined;
  await web.getByText('The Codex catalog could not be read. Showing the last successfully loaded list',{exact:true}).waitFor();
- assert.equal(await hasModel(picker(home),'D'),1);
- await picker(home).selectOption('__refresh_models__');await until(()=>manual,'The new task picker must use the same refresh');
+ assert.equal(await hasModel(homeModels,'D'),1);
+ await homeModels.locator('[data-catalog="refresh"]').press('Enter');await until(()=>manual,'The new task picker must use the same refresh');
  const smaller=catalog(9,['B','C']);publish(smaller);manual(smaller);manual=undefined;
- await until(async()=>!(await hasModel(picker(home),'D'))&&!(await hasModel(picker(session),'D'))&&!(await hasModel(configModel,'D')),'A successful shorter catalog replaces the whole list');
- assert.equal(await picker(home).inputValue(),'A','The previous explicit draft choice is still shown');
- assert.equal(await picker(home).locator('option[value="A"]').evaluate(option=>!option.disabled&&!option.hidden),true,'The explicit draft choice stays visible when the directory drops its metadata');
+ await until(async()=>await hasModel(homeModels,'B')&&await hasModel(sessionModels,'B')&&
+  !(await hasModel(homeModels,'D'))&&!(await hasModel(sessionModels,'D'))&&!(await hasConfigModel(configModel,'D')),'A successful shorter catalog replaces the whole list');
+ await home.locator('.codex-turn-options .option-error').filter({hasText:'A'}).waitFor();
+ assert.equal(await picker(home).getAttribute('title'),'A','The previous explicit draft choice is still shown');
+ assert.equal(await hasModel(homeModels,'A'),0,'The missing draft model is not offered as a new selection');
+ assert.equal(await effort.textContent(),'high');assert.equal(await draft.inputValue(),'Draft survives catalog changes');
+ await home.keyboard.press('Escape');await pickerDialog(home).waitFor({state:'hidden'});
+ await until(()=>picker(home).evaluate(el=>el===document.activeElement),'Closing the model list returns focus to its trigger');
+ await session.keyboard.press('Escape');await pickerDialog(session).waitFor({state:'hidden'});
  assert.equal(requests.filter(entry=>entry.method==='POST'&&entry.path.endsWith('/open')).length,0);
  await session.screenshot({path:evidence+'/history-failed.png'});await session.close();
  const homeEn=await newPage('/','en'),configEn=await newPage('/settings?section=configuration','en'),webZh=await newPage('/settings?section=web');
  for(const [locale,surfaces] of [['zh-CN',[home,config,webZh]],['en',[homeEn,configEn,web]]])for(const width of [1280,390]){
   for(const [index,page] of surfaces.entries()){
    await page.setViewportSize({width,height:900});
-   const [target,adjacent]=index===0?[picker(page),page.locator('.turn-options select').nth(1)]:index===1?[page.locator('#setting-model'),page.locator('#setting-model_reasoning_effort')]:[page.locator('.settings-maintenance .actions button').first(),page.locator('.settings-maintenance .actions button').nth(1)];
+   const [target,adjacent]=index===0?[picker(page),pickerTrigger(page,'effort')]:index===1?[page.locator('#setting-model'),page.locator('#setting-model_reasoning_effort')]:[page.locator('.settings-maintenance .actions button').first(),page.locator('.settings-maintenance .actions button').nth(1)];
    await target.focus();await page.keyboard.press('Shift+Tab');await page.keyboard.press('Tab');
    assert.equal(await target.evaluate(el=>el===document.activeElement&&el.matches(':focus-visible')),true);
    const [left,right]=await Promise.all([target.boundingBox(),adjacent.boundingBox()]);
@@ -114,11 +125,15 @@ try{
   }
  }
  for(const page of [config,configEn,web,webZh,homeEn])await page.close();
+ await draft.fill('');
  holdCatalog=true;
- await home.locator('.side-footer button').evaluate(button=>button.click());
+ if(!await home.locator('.sidebar').isVisible())await home.locator('[data-panel-toggle=left]').click();
+ await home.getByRole('button',{name:'设置菜单',exact:true}).click();
+ await home.getByRole('button',{name:'退出',exact:true}).click();
  await home.locator('.login input[type=password]').fill('fixture-password');await home.locator('.login form button').click();
  await picker(home).waitFor();
- assert.equal(await hasModel(picker(home),'C'),0,'Explicit logout must clear candidate models before a later login receives a fresh snapshot');
+ const reloginModels=await openWorkspaceModels(home);
+ assert.equal(await hasModel(reloginModels,'C'),0,'Explicit logout must clear candidate models before a later login receives a fresh snapshot');
  assert.deepEqual(errors,[]);
  console.log('PASS model catalog pushes, one stream per surface, held/failed history, draft version, manual refresh and focus');
 }finally{

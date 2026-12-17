@@ -5,6 +5,7 @@ import {fileURLToPath} from 'node:url';
 import {setTimeout as wait} from 'node:timers/promises';
 import {Runtime} from '../src/codex/runtime.ts';
 import {AppServer} from '../src/codex/app-server.ts';
+import {Maintenance} from '../src/server/maintenance.ts';
 
 const fixture=fileURLToPath(new URL('./fixtures/runtime-server.mjs',import.meta.url));
 async function setup(t:any,start=true){
@@ -66,10 +67,12 @@ test('failed exit cleanup retries only once for concurrent foreground reads and 
 
 for(const intent of ['update','restart','close'])test(`late failure exit cannot release a later ${intent} stop intent`,async t=>{
  const {runtime,internal,starts}=await setup(t),server=internal.server,gate=holdExit(t,server);
- if(intent==='update')runtime.prepareUpdate();else if(intent==='restart')await runtime.prepareRestart();
+ const maintenance=new Maintenance(runtime);
+ if(intent==='update')await maintenance.beginMaintenance(undefined,'update');else if(intent==='restart')await runtime.prepareRestart();
  server.child.stdout.emit('error',Error('broken during maintenance'));await gate.arrived;
  const closing=intent==='close'?runtime.close():undefined;gate.release();await closing;await until(()=>!internal.server);
  await assert.rejects(runtime.list(),{code:intent==='close'?'RUNTIME_UNAVAILABLE':'RUNTIME_UPDATING'});assert.equal(starts(),1);
+ if(intent==='update')assert.throws(()=>maintenance.admit({source:'codex',kind:'writing',operationId:'late'}),{code:'RUNTIME_UPDATING'});
 });
 
 test('an in-flight write becomes unknown but a blocked write has not reached native transport',async t=>{

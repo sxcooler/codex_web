@@ -110,7 +110,17 @@ test('app image boundaries reject authority tricks and non-static ChatGPT paths 
  const {snapshot}=await readExtensionSources(peer,home,{sources:['apps']});assert.ok(snapshot.items.every(a=>a.iconUrl===null));assert.equal(await createPluginIconReader(home)('https://chatgpt.com/images/ecosystem/apps/a/icon.png'),null);
 }));
 
-test('HTTP CSP grants only the exact provider image hosts without changing other source directives',async()=>fixture(async(home)=>{
+test('HTTP CSP grants exact image hosts and limits blob URLs to previews',async()=>fixture(async(home)=>{
  const {buildServer}=await import('../src/server/app.ts');
- await initializeAuth(home,'extension-icon-test-password');const app=await buildServer({dataDir:home,origin:'http://localhost:3000'});try{const response=await app.inject({url:'/api/auth/session',headers:{host:'localhost:3000'}});assert.equal(response.statusCode,200);assert.equal(response.headers['content-security-policy'],"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://files.openai.com https://chatgpt.com; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");}finally{await app.close();}
+ await initializeAuth(home,'extension-icon-test-password');
+ const app=await buildServer({dataDir:home,origin:'http://localhost:3000'});
+ try{
+  const response=await app.inject({url:'/api/auth/session',headers:{host:'localhost:3000'}});
+  assert.equal(response.statusCode,200);
+  assert.equal(response.headers['content-security-policy'],[
+   "default-src 'self'","script-src 'self'","style-src 'self' 'unsafe-inline'",
+   "img-src 'self' data: blob: https://files.openai.com https://chatgpt.com","media-src 'self' blob:","frame-src 'self' blob:",
+   "connect-src 'self'","frame-ancestors 'none'","base-uri 'none'","form-action 'self'",
+  ].join('; '));
+ }finally{await app.close();}
 }));

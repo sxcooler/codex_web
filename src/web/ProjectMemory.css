@@ -1,0 +1,60 @@
+.project-memory-trigger{min-height:36px;white-space:normal}
+.project-memory{
+  inset:0;
+  margin:auto;
+  width:min(640px,calc(100vw - 24px));
+  max-height:calc(100dvh - 24px);
+  padding:0;
+  overflow:hidden;
+  border:1px solid #39434a;
+  border-radius:10px;
+  background:#171d21;
+  color:#e7ecef;
+  overflow-wrap:anywhere;
+}
+.project-memory[open]{display:flex;flex-direction:column}
+.project-memory::backdrop{background:#000a}
+.project-memory-heading{
+  display:flex;
+  align-items:flex-start;
+  justify-content:space-between;
+  gap:12px;
+  padding:16px;
+  border-bottom:1px solid #30363b;
+}
+.project-memory-heading h2,.project-memory p,.project-memory label{margin:0}
+.project-memory-heading button{flex:none}
+.project-memory-content{
+  display:grid;
+  gap:12px;
+  min-height:0;
+  padding:16px;
+  overflow:auto;
+  overscroll-behavior:contain;
+  scroll-padding-block:16px;
+}
+.project-memory :is(select,textarea){font-size:16px}
+.project-memory select{max-width:100%;text-overflow:ellipsis}
+.project-memory textarea{max-height:30dvh}
+.project-memory textarea[readonly]{color:#b2bec6}
+.project-memory :is(form,.project-memory-entries,.project-memory-entry,.project-memory-history ol,.project-memory-history li){
+  display:grid;
+  gap:12px;
+}
+.project-memory :is(.project-memory-entries,.project-memory-history ol){list-style:none;margin:0;padding:0}
+.project-memory-entry,.project-memory-proposal{padding:12px;border:1px solid #30363b;border-radius:6px;background:#14191d}
+.project-memory-proposal summary,.project-memory-history summary{width:fit-content;padding:4px 0}
+.project-memory-proposal[open] summary,.project-memory-history[open] summary{margin-bottom:12px}
+.project-memory-history li{border-top:1px solid #30363b;padding-top:8px;gap:4px}
+.project-memory-meta{color:#a3afb8}
+.project-memory-meta strong{color:#e7ecef}
+.project-memory-text{white-space:pre-wrap}
+.project-memory-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.project-memory-next-turn{display:grid;justify-items:start;gap:8px}
+.project-memory-next-turn button{min-height:44px}
+.project-memory :is(.project-memory-actions,.project-memory-heading,.notice) button{min-height:40px}
+@media(max-width:680px){
+  .project-memory-trigger,.project-memory :is(.project-memory-actions,.project-memory-heading,.notice) button{min-height:44px}
+  .project-memory-actions{gap:6px}
+  .project-memory-content,.project-memory-heading{padding:12px}
+}

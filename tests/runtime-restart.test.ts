@@ -7,7 +7,7 @@ import {AppServer} from '../src/codex/app-server.ts';
 
 const fixture=fileURLToPath(new URL('./fixtures/runtime-server.mjs',import.meta.url));
 function runtimeFixture(t:any){
- const runtime=new Runtime({executable:process.execPath,args:[fixture,'normal'],cwd:fileURLToPath(new URL('..',import.meta.url)),idleMs:60_000,sandbox:'danger-full-access'});
+ const runtime=new Runtime({executable:process.execPath,args:[fixture,'normal'],cwd:fileURLToPath(new URL('..',import.meta.url)),idleMs:60_000});
  t.after(()=>runtime.close().catch(()=>{}));return runtime;
 }
 function holdRequest(t:any,runtime:Runtime,method:string){

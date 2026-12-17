@@ -27,6 +27,26 @@ function fixture(t:any){
  return {runtime,writes,set:(changes:any)=>{if('effective'in changes)effective=changes.effective;if('requirements'in changes)requirements=changes.requirements;if('source'in changes)sourceExtra=changes.source;if('layer'in changes)layerExtra=changes.layer;if('origins'in changes)origins=changes.origins;if('writeError'in changes)writeError=changes.writeError;if('readError'in changes)readError=changes.readError;if('readbackError'in changes)readbackError=changes.readbackError;if('user'in changes)user=changes.user;if('otherLayers'in changes)otherLayers=changes.otherLayers;},reads:()=>readCount};
 }
 
+test('a changed config version can confirm matching task defaults without overwriting user settings',async t=>{
+ const f=fixture(t),cwd=process.cwd();
+ const current=()=>f.runtime.saveModelDefaults(cwd,'model-a','high','older-version');
+ const saved=await current();
+ assert.deepEqual(saved,{model:'model-a',effort:'high',effectiveModel:'model-a',effectiveEffort:'high'});
+ f.set({effective:{...config(),model:'model-b',model_reasoning_effort:'low'}});
+ assert.equal((await current()).effectiveModel,'model-b');
+ await assert.rejects(f.runtime.saveModelDefaults(cwd,'model-b','low','older-version'),{code:'SETTINGS_CONFLICT'});
+ for(const change of [{model:'model-b'},{model_reasoning_effort:'low'}]){
+  f.set({user:{...config(),...change}});
+  await assert.rejects(current(),{code:'SETTINGS_CONFLICT'});
+ }
+ f.set({user:config()});
+ await assert.rejects(f.runtime.saveModelDefaults(cwd,'model-a','high','older-version',()=>{
+  throw Object.assign(new Error('superseded'),{code:'SETTINGS_LAST_TASK_SUPERSEDED'});
+ }),{code:'SETTINGS_LAST_TASK_SUPERSEDED'});
+ await assert.rejects(f.runtime.writeSettings(cwd,{expectedVersion:'older-version',values:{model:'model-a'}}),{code:'SETTINGS_CONFLICT'});
+ assert.equal(f.writes.length,0);
+});
+
 test('deprecated approval writes are invalid before any native RPC',async t=>{
  for(const approval_policy of ['untrusted','on-failure']){
   const f=fixture(t);

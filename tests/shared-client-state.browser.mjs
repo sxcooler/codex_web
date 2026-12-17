@@ -96,8 +96,13 @@ try {
   assert.deepEqual(await names(),['分页整体恢复','已加载的下一页'],'Stale cached pages must remain visible');
   staleCursor=false;broadcast('sessions',{revision:++revision});await until(async()=>await page.getByRole('alert').filter({hasText:'后台刷新失败，显示旧快照'}).count()===0,'Fresh cached snapshots must clear the shared error');
   await page.getByRole('button',{name:'关闭账户用量',exact:true}).click();
-  await page.getByRole('button',{name:'刷新最近会话',exact:true}).click();await until(async()=> (await names()).length===1,'Explicit refresh retains first-page reset behavior');
-  assert.equal(new URLSearchParams(listReads().at(-1).query).get('refresh'),'true','Only the explicit list refresh forces native refresh');
+  const beforeManualRefresh=listReads().length;
+  firstName='手动刷新的标题';
+  await page.getByRole('button',{name:'刷新最近会话',exact:true}).click();
+  await until(async()=> (await names()).includes(firstName),'Explicit refresh must update the first page');
+  assert.deepEqual(await names(),[firstName,'已加载的下一页'],'Explicit refresh must retain loaded pages');
+  const manualPages=listReads().slice(beforeManualRefresh).map(request=>new URLSearchParams(request.query));
+  assert.deepEqual(manualPages.map(query=>[query.get('cursor'),query.get('refresh')]),[[null,'true'],['next',null]],'Only the first page of an explicit refresh forces native refresh');
   await page.locator('.account-usage-button').click();await page.locator('.account-usage-dialog[open]').waitFor();
   await page.locator('.account-usage-dialog[open]').getByRole('button',{name:'刷新',exact:true}).click();await until(()=>usageReads().at(-1).query==='refresh=true','Explicit usage refresh must remain fresh');
   await until(async()=>await page.getByRole('button',{name:'使用',exact:true}).isEnabled(),'Fresh reset preflight must be available');
@@ -127,6 +132,7 @@ try {
   assert.ok((await Promise.all(pages.map(tab=>tab.locator('.usage-headline').textContent()))).every(value=>value===' · 88%'),'A shared quota error must keep the last verified percentage across tabs');
   assert.ok(await page.locator('.account-usage-dialog[open]').textContent().then(value=>value.includes('88% 剩余')),'Same-account failure retains known successful data');broadcast('usage',usage);
   await page.getByRole('button',{name:'关闭账户用量',exact:true}).click();
+  await page.getByRole('button',{name:'搜索会话标题',exact:true}).click();
   holdOldSearch=true;await page.getByRole('searchbox',{name:'搜索会话标题'}).fill('旧搜索');await page.clock.runFor(350);await until(()=>heldLists.length===1,'Old query must start');
   await page.getByRole('searchbox',{name:'搜索会话标题'}).fill('当前搜索');await page.clock.runFor(350);await until(async()=> (await names()).includes('当前搜索结果'),'Current query must replace old scope');
   broadcast('sessions',{revision:++revision});await until(()=>new URLSearchParams(listReads().at(-1).query).get('searchTerm')==='当前搜索','Push must read the current query');

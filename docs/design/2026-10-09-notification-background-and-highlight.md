@@ -40,9 +40,9 @@ sequenceDiagram
 
 只修正边框生命周期，不改变消息布局。以下是实际当前 dist 隔离夹具注入建议 CSS 的设计预览，不能当成产品已修复的验收。
 
-![三点五秒后轮廓已消失](../../.local/notification-highlight-audit-20261009/after-3500ms-proposed.png)
+三点五秒后轮廓已消失（未随源码发布）
 
-![Tab 到实际按钮仍显示键盘焦点](../../.local/notification-highlight-audit-20261009/keyboard-tab-proposed.png)
+Tab 到实际按钮仍显示键盘焦点（未随源码发布）
 
 预览确认三点五秒后容器仍为 activeElement、仍匹配 focus-visible，outline 为 none；实际按 Tab 到“复制 Markdown”按钮仍显示绿色两像素轮廓。
 
@@ -73,11 +73,11 @@ SW 与 CSS 已按上述范围实施。使用 Worker 同一 realm 的单调时钟
 - 创建地址 `/sessions/other`、当前 SPA 会话 `/sessions/target` 的原标签，在真实 React 路由消息延迟后于 1517ms 被实际 SW 选择并接受目标；非目标页面仍在原会话，通知探测前后 POST 数为 19→19。
 - 原有 URL 一次性消费、刷新不重定位、历史分页、登录保留、失败与输入目标、加载中补交付回归继续通过。
 
-最终证据：[result.json](../../.local/notification-url-20261009/browser-1791517209173/result.json)。实际产品界面截图：
+最终证据：result.json（未随源码发布）。实际产品界面截图：
 
-![实际构建三秒后高亮消失](../../.local/notification-url-20261009/browser-1791517209173/highlight-expired.png)
+实际构建三秒后高亮消失（未随源码发布）
 
-![实际构建输入框键盘焦点](../../.local/notification-url-20261009/browser-1791517209173/composer-keyboard-focus.png)
+实际构建输入框键盘焦点（未随源码发布）
 
 两次浏览器夹具前提失败保留在 `browser-1791517092203` 和 `browser-1791517142556`：后注册的 capture 监听未能先于 React 延迟消息；原 MessageEvent 被停止传播后不能可靠重新交付。仅修正隔离夹具为应用启动前注册、使用原始 data/source/ports 创建等价 MessageEvent 转发给真实 React。没有伪造路由回复或 ACK，未放宽延迟、选页、POST 和定位断言。三轮日志分别保留为 `browser-attempt-1/2/3.log`，`browser-final.log` 指向最终通过结果。
 

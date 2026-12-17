@@ -8,6 +8,21 @@ import Fastify from 'fastify';
 
 const subscription = { endpoint: 'https://fcm.googleapis.com/fcm/send/device', keys: { p256dh: Buffer.concat([Buffer.from([4]),Buffer.alloc(64,1)]).toString('base64url'), auth: Buffer.alloc(16,2).toString('base64url') } };
 
+test('notification deduplication and links use the verified conversation, and unknown origins open the workbench',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'push-identity-')),payloads:any[]=[];
+  const service=await createPushService({dataDir:dir,origin:'https://example.test',sessionValid:()=>true,
+    resolve:async()=>['142.250.1.1'],send:async(_subscription,payload)=>{payloads.push(JSON.parse(payload));return {statusCode:201};}});
+  t.after(async()=>{service.close();await rm(dir,{recursive:true,force:true});});
+  await service.subscribe('owner',subscription);
+  const event={threadId:'shared',eventKey:'completion',kind:'complete' as const,turnId:'turn-1'};
+  const ids=['11111111-1111-4111-8111-111111111111','22222222-2222-4222-8222-222222222222'];
+  for(const conversationId of [ids[0],ids[0],ids[1]])await service.notify({...event,conversationId});
+  await service.notify({...event,eventKey:'unverified',openWorkbench:true});
+  assert.deepEqual(payloads.map(value=>value.url),[...ids.map(id=>'/conversations/'+id),'/']);
+  assert.deepEqual(payloads.slice(0,2).map(({conversationId,turnId})=>[conversationId,turnId]),ids.map(id=>[id,'turn-1']));
+  assert.deepEqual(payloads.at(-1),{title:'任务完成',kind:'complete',openWorkbench:true,url:'/'});
+});
+
 test('push preserves explicit notification positions without copying private event fields or parsing event keys',async()=>{
  const dir=await mkdtemp(join(tmpdir(),'push-target-')),payloads:any[]=[];
  const service=await createPushService({dataDir:dir,origin:'https://example.test',sessionValid:()=>true,resolve:async()=>['142.250.1.1'],send:async(_s,payload)=>{payloads.push(JSON.parse(payload));return {statusCode:201};}});
@@ -18,6 +33,29 @@ test('push preserves explicit notification positions without copying private eve
   await service.notify({threadId:'thread-1',eventKey:'legacy:turn:wrong',kind:'complete'});
   assert.equal(payloads[1].turnId,undefined);
  }finally{service.close();await rm(dir,{recursive:true,force:true});}
+});
+
+test('a native and a platform producer for the same receipt share one delivery and an expired scope is never sent',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'push-round-receipt-')),payloads:unknown[]=[];
+  let current=true,expireOnResolve=false;
+  const service=await createPushService({dataDir:dir,origin:'https://example.test',sessionValid:()=>true,
+    resolve:async()=>{if(expireOnResolve)current=false;return ['142.250.1.1'];},
+    send:async(_subscription,payload)=>{payloads.push(JSON.parse(payload));return {statusCode:201};}});
+  t.after(async()=>{service.close();await rm(dir,{recursive:true,force:true});});
+  await service.subscribe('owner',subscription);
+  const conversationId='11111111-1111-4111-8111-111111111111',kind='complete' as const;
+  const receipt={conversationId,kind,eventKey:'native:auxiliary:turn:1'};
+  await Promise.all([
+    service.notify({...receipt,threadId:'auxiliary',turnId:'1'}),
+    service.notify({...receipt,roundId:'real-web-round'}),
+  ]);
+  assert.equal(payloads.length,1);
+  expireOnResolve=true;
+  const notice={conversationId,kind,roundId:'scope-sensitive-round',eventKey:'private',current:()=>current};
+  assert.equal((await service.notify(notice)).sent,0);
+  assert.equal(payloads.length,1);
+  expireOnResolve=false;current=true;
+  assert.equal((await service.notify(notice)).sent,1,'a discarded stale receipt does not reserve a delivery');
 });
 
 test('mixed origins expose Push only for the HTTPS request context',async()=>{

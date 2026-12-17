@@ -13,6 +13,8 @@ const rows=()=>[{id:'alpha',name:'运行任务',createdAt:10,updatedAt,recencyAt
 const snapshot=id=>({thread:{...rows().find(row=>row.id===id),projectId:'native',status:{type:'idle'},turns:[...(longHistory?Array.from({length:30},(_,n)=>({id:'older-'+n,status:'completed',items:[{id:'older-answer-'+n,type:'agentMessage',phase:'final_answer',text:'历史段落 '+n+'\n'+'阅读位置应保持稳定。'.repeat(20)}]})):[]),{id:'turn',status:id==='alpha'&&phase==='RUNNING'?'inProgress':'completed',items:[{id:'answer',type:'agentMessage',text:'原有历史保持可见'}]}]},phase:id==='alpha'?phase:'IDLE',activeTurnId:id==='alpha'&&phase==='RUNNING'?'turn':undefined,pending:id==='alpha'?pending:[],history:{nextCursor:'older'},epoch:'fixture',revision,syncCursor:'fixture:'+revision,release:id==='alpha'?release:{requested:false,inProgress:false,handoffReady:false}});
 const writes=()=>calls.filter(call=>call.method==='POST'&&call.path.startsWith('/api/sessions'));
 const reads=()=>calls.filter(call=>call.method==='GET'&&call.path==='/api/sessions/alpha').length;
+// Registry and inbox refreshes are independent of the native session stream.
+const foregroundCallsSince=start=>calls.slice(start).filter(({path,method})=>method!=='GET'||!['/api/agents','/api/conversation-attention'].includes(path));
 const streams=new Map(),events=[];
 const lastTaskSettings={revision:0,lastUsed:null};
 const emit=(response,kind,data,id)=>response.write(`${id?`id: ${id}\n`:''}event: ${kind}\ndata: ${JSON.stringify(data)}\n\n`);
@@ -26,6 +28,8 @@ const json=(response,value,status=200)=>{response.writeHead(status,{'content-typ
 const server=await createServer({...viteConfig,configFile:false,cacheDir:'.local/session-foreground-vite',server:{...viteConfig.server,host:'127.0.0.1',port:0,strictPort:true},plugins:[...viteConfig.plugins,{name:'foreground-api',configureServer(vite){vite.middlewares.use((request,response,next)=>{
  const url=new URL(request.url,'http://127.0.0.1'),path=url.pathname;if(!path.startsWith('/api/'))return next();calls.push({path,method:request.method,query:url.search});
  if(path==='/api/auth/session')return json(response,{authenticated,csrfToken:'fixture'});
+ if(path==='/api/agents')return json(response,{agents:[{id:'codex',label:'Codex',available:true,view:'native',conversation:true}]});
+ if(path==='/api/conversation-attention')return json(response,{items:[],coverage:{native:'observed',editor:'unavailable',canonical:'observed'}});
  if(path==='/api/projects')return json(response,{projects:[{id:'repo',name:'repo',path:'C:/work/repo'}],workRoot:'C:/work'});
  if(path==='/api/project-catalog')return json(response,{state:'ready',projects:[{id:'native',name:'repo',roots:[{path:'C:/work/repo',workspaceId:'repo',available:true}]}],workspaces:[{workspaceId:'repo',nativeProjectId:'native',status:'synced'}]});
  if(path==='/api/account/usage')return json(response,{accountId:null,rateLimits:null});
@@ -70,6 +74,7 @@ try{
  await page.goto(origin+'/sessions/alpha');await until(()=>page.locator('.connection').textContent().then(text=>text==='运行中'),'Initial view reads running state');
  await until(()=>page.locator('.connection.online').count(),'Thread stream is connected');
  assert.equal(writes().length,0,'Viewing must not acquire or cancel ownership');
+ assert.deepEqual(calls.filter(({path})=>path.endsWith('/models')||path.endsWith('/capabilities')),[],'Entering a native session makes no display catalog request');
  assert.equal(await page.locator('.notice').filter({hasText:'任务结束后自动释放'}).count(),0,'Normal queued release must not display a persistent notice');
  assert.equal(await page.locator('.notice').filter({hasText:'等待释放占用'}).count(),0);
  const draft=page.getByLabel('继续这个会话',{exact:true});
@@ -79,7 +84,7 @@ try{
  await until(()=>calls.slice(firstResume).some(call=>call.path==='/api/sessions/alpha/events'),'Returning reconnects the thread stream');
  await page.waitForTimeout(250);
  const firstStream={path:'/api/sessions/alpha/events',method:'GET',query:'?cursor=fixture%3A1'};
- assert.deepEqual(calls.slice(firstResume),[firstStream],'Returning without changes resumes only the thread stream at its last cursor');
+ assert.deepEqual(foregroundCallsSince(firstResume),[firstStream],'Returning without changes resumes the thread stream at its last cursor');
  assert.equal(await draft.inputValue(),'切回后保留草稿');assert.equal(await draft.evaluate(node=>node===document.activeElement),true);
  assert.equal(await page.getByText('原有历史保持可见',{exact:true}).count(),1);assert.equal(await page.locator('.composer-actions button.primary:visible').isEnabled(),true);
  for(let i=0;i<4;i++){
@@ -87,28 +92,28 @@ try{
   for(const response of streams.get(firstStream.path))emit(response,'ping',{});
   await page.waitForTimeout(50);
  }
- assert.deepEqual(calls.slice(firstResume),[firstStream],'A stream delivering heartbeats needs no periodic status read or replacement');
+ assert.deepEqual(foregroundCallsSince(firstResume),[firstStream],'A stream delivering heartbeats needs no periodic status read or replacement');
  await page.screenshot({path:join(artifacts,'unchanged-return-1440.png')});
  const reconnectStart=calls.length;
  for(const response of streams.get(firstStream.path))response.end();
  await until(()=>calls.slice(reconnectStart).some(call=>call.path===firstStream.path),'EventSource retries a transient disconnect');
  await until(()=>page.locator('.connection.online').count(),'Thread stream is connected after its native retry');
- assert.deepEqual(calls.slice(reconnectStart),[firstStream],'A transient disconnect retries only EventSource');
+ assert.deepEqual(foregroundCallsSince(reconnectStart),[firstStream],'A transient disconnect retries only EventSource');
  const rejectionStart=calls.length,verified=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/auth/session');
  rejectStream=true;for(const response of streams.get(firstStream.path))response.end();
  await (await verified).finished();await page.waitForTimeout(50);rejectStream=false;
  await page.clock.fastForward(5000);await until(()=>page.locator('.connection.online').count(),'A terminal stream error with a valid login reconnects');
- assert.deepEqual(calls.slice(rejectionStart).map(call=>call.path),[firstStream.path,'/api/auth/session',firstStream.path]);
+ assert.deepEqual(foregroundCallsSince(rejectionStart).map(call=>call.path),[firstStream.path,'/api/auth/session',firstStream.path]);
  const replayStart=calls.length,replayedFailure='标签隐藏时的释放错误';
  await hide();await until(()=>streams.get(firstStream.path)?.size===0,'The stream closes before offline replay');
  release={requested:true,inProgress:false,handoffReady:false,error:replayedFailure};publish('change',{release});
  await show();await page.getByRole('alert').filter({hasText:replayedFailure}).waitFor();
- assert.deepEqual(calls.slice(replayStart),[firstStream],'An in-order replay updates the view without reading a snapshot');
+ assert.deepEqual(foregroundCallsSince(replayStart),[firstStream],'An in-order replay updates the view without reading a snapshot');
  const silentStart=calls.length,silentFailure='静默连接恢复后的消息';
  release={...release,error:silentFailure};publish('change',{release},false);
  await page.clock.fastForward(46_000);
  await until(()=>page.getByRole('alert').filter({hasText:silentFailure}).isVisible(),'An open connection which stopped delivering frames replays missed changes');
- assert.deepEqual(calls.slice(silentStart).map(call=>call.path),[firstStream.path],'A silent open stream recovers by SSE alone');
+ assert.deepEqual(foregroundCallsSince(silentStart).map(call=>call.path),[firstStream.path],'A silent open stream recovers by SSE alone');
  const interruptedReads=reads(),interruptedFailure='已恢复被切换标签打断的读取';
  holdSnapshot=true;revision++;release={...release,error:interruptedFailure};
  for(const response of streams.get(firstStream.path))emit(response,'resync',{});
@@ -151,7 +156,7 @@ try{
  phase='WAITING_APPROVAL';pending=[{requestId:'approval',method:'item/commandExecution/requestApproval',params:{command:'echo fixture'}}];publish('change',{phase,pending});await until(()=>page.getByRole('button',{name:'允许一次',exact:true}).isEnabled(),'Stream update renders available approval');
  holdSnapshot=true;publish('resync');await until(()=>!!finishSnapshot,'A reported stream gap checks existing approval');assert.equal(await page.getByRole('button',{name:'允许一次',exact:true}).isDisabled(),true,'Stale approval cannot respond during verification');holdSnapshot=false;finishSnapshot();finishSnapshot=undefined;await until(()=>page.locator('.connection').textContent().then(text=>text==='等待审批'),'Approval check completes');
  for(const width of [1280,390]){await page.setViewportSize({width,height:900});await page.screenshot({path:join(artifacts,'verified-'+width+'.png')});assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));}
- await page.setViewportSize({width:1440,height:900});phase='IDLE';pending=[];revision++;await page.reload();await until(()=>page.locator('.connection').textContent().then(text=>text==='空闲'),'Fresh page only reads an idle session');const start=calls.length;holdHistory=true;await page.getByRole('button',{name:'加载更早消息',exact:true}).click();await until(()=>!!finishHistory,'Earlier history remains in flight');phase='UNKNOWN';await page.getByRole('button',{name:'操作',exact:true}).click();assert.equal(await page.getByLabel('切换工作目录',{exact:true}).count(),0);await page.keyboard.press('Escape');await page.getByRole('link',{name:'＋ 新任务',exact:true}).click();assert.equal(calls.slice(start).filter(call=>call.method==='POST'&&call.path.startsWith('/api/sessions')).length,0,'Leaving a read-only history fetch does not release or acquire ownership');holdHistory=false;finishHistory();finishHistory=undefined;
+ await page.setViewportSize({width:1440,height:900});phase='IDLE';pending=[];revision++;await page.reload();await until(()=>page.locator('.connection').textContent().then(text=>text==='空闲'),'Fresh page only reads an idle session');const start=calls.length;holdHistory=true;await page.locator('.timeline').press('Home');await until(()=>!!finishHistory,'Earlier history remains in flight');phase='UNKNOWN';await page.getByRole('button',{name:'操作',exact:true}).click();assert.equal(await page.getByLabel('切换工作目录',{exact:true}).count(),0);await page.keyboard.press('Escape');await page.getByRole('link',{name:'＋ 新任务',exact:true}).click();assert.equal(calls.slice(start).filter(call=>call.method==='POST'&&call.path.startsWith('/api/sessions')).length,0,'Leaving a read-only history fetch does not release or acquire ownership');holdHistory=false;finishHistory();finishHistory=undefined;
  createPartial=true;await page.getByLabel('任务',{exact:true}).fill('明确新建');await page.getByLabel('项目',{exact:true}).selectOption('native:native');await page.getByRole('button',{name:'开始任务 →',exact:true}).click();await page.getByText('首轮待核实',{exact:true}).waitFor();partialId='partial-two';await page.getByRole('button',{name:'已核对历史，允许再次提交',exact:true}).click();await page.getByLabel('任务',{exact:true}).fill('核对后明确再次新建');await page.getByRole('button',{name:'开始任务 →',exact:true}).click();await page.getByText('首轮待核实',{exact:true}).waitFor();await page.locator('.sidebar a[href="/sessions/beta"]').click();await until(()=>['partial','partial-two'].every(id=>calls.some(call=>call.path==='/api/sessions/'+id+'/release-on-leave')),'Both known partial creations release after leaving');
  longHistory=true;phase='RUNNING';pending=[];release={requested:true,inProgress:false,handoffReady:false};revision++;
  const geometry=()=>page.evaluate(()=>{const timeline=document.querySelector('.timeline'),composer=document.querySelector('.composer'),t=timeline.getBoundingClientRect(),c=composer.getBoundingClientRect();return {timelineTop:t.top,timelineHeight:t.height,composerTop:c.top,composerHeight:c.height,scrollTop:timeline.scrollTop,scrollHeight:timeline.scrollHeight};});
@@ -186,6 +191,6 @@ try{
  await page.close();const expired=calls.length;authenticated=false;
  for(const response of streams.get(firstStream.path)??[])response.end();
  await hiddenPage.getByLabel('管理员密码',{exact:true}).waitFor({timeout:8000});
- assert.deepEqual(calls.slice(expired).map(call=>call.path),[firstStream.path,'/api/auth/session'],'A rejected stream verifies authentication and shows the sign-in page');
+ assert.deepEqual(foregroundCallsSince(expired).map(call=>call.path),[firstStream.path,'/api/auth/session'],'A rejected stream verifies authentication and shows the sign-in page');
  assert.deepEqual(errors,[]);await writeFile(join(artifacts,'result.json'),JSON.stringify({result:'PASS',calls,errors,floating:{widths:[1280,390],composerModes:['expanded','collapsed'],geometry:'unchanged during verification, recovery and error'},releaseFeedback:{normal:'quiet',failure:'alert overlay',cases:['queued','releasing','handoff-pending','ready-with-stale-error','release-failed','checking','recovered','cancelled-with-stale-error']}},null,2));console.log('PASS session stream resume/replay/resync, ownership, recency, and layout; evidence: '+artifacts);
 }catch(error){if(browser){const pages=browser.contexts().flatMap(context=>context.pages());if(pages[0]){await pages[0].screenshot({path:join(artifacts,'failure.png')});await writeFile(join(artifacts,'failure.txt'),await pages[0].locator('body').innerText());}}await writeFile(join(artifacts,'failure.json'),JSON.stringify({message:error.message,calls,errors},null,2));console.log('FAIL evidence: '+artifacts);throw error;}finally{finishSnapshot?.();finishOpen?.();finishHistory?.();await browser?.close();await server.close();}

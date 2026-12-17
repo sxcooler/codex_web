@@ -1,0 +1,30 @@
+.agent-picker{display:flex;align-items:end;flex-wrap:wrap;gap:8px;margin-bottom:12px}
+.agent-picker>label{flex:0 1 260px;min-width:0;margin:0}
+.agent-option-notice{display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex-basis:100%;color:#f3b6bc;overflow-wrap:anywhere}
+.agent-option-notice>button.quiet{padding:4px 8px;font-size:12px}
+.agent-model-options{min-width:0}
+.agent-conversation .session-header h1{white-space:normal;overflow-wrap:anywhere}
+.session-header .agent-session-meta{margin:0;font-size:12px;overflow-wrap:anywhere}
+.agent-turn{border-bottom:1px solid #30363b;margin-bottom:24px;overflow-wrap:anywhere}
+.agent-turn:last-child{border-bottom:0;margin-bottom:0}
+.agent-turn .message{margin-bottom:18px}
+.agent-activity{overflow-wrap:anywhere}
+.message-body>.agent-activity{margin:8px 0 12px}
+.message-body>.agent-activity>summary{width:100%;min-height:44px}
+.agent-activity>ol{padding-inline-start:24px;margin:0 0 12px}
+.agent-activity>ol>li+li{margin-top:8px}
+.agent-turn-status{margin:8px 0 0}
+.agent-composer .composer-bottom{align-items:flex-end;flex-wrap:wrap}
+.agent-composer .composer-bottom>button{margin-left:auto}
+.agent-composer .notice{margin:0 0 8px}
+.cli-history-dialog{position:fixed;inset:0;margin:auto;width:min(580px,calc(100% - 24px));max-height:calc(100% - 24px);padding:16px;overflow:auto;
+  color:var(--text,#e7ecef);background:#181c20;border:1px solid #30363b;border-radius:8px}
+.cli-history-dialog::backdrop{background:#0b0d10b3}
+.cli-history-heading,.cli-history-list>li,.cli-history-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.cli-history-heading>h2,.cli-history-list>li>div:first-child{flex:1;min-width:0;margin:0;overflow-wrap:anywhere}
+.cli-history-list{display:grid;gap:12px;padding:0;margin:12px 0;list-style:none}
+.cli-history-list>li{border-top:1px solid #30363b;padding-top:12px}
+.cli-history-list time{display:block}
+.cli-history-dialog .notice button{margin-inline-start:8px}
+@media(max-width:680px){.cli-history-dialog button{min-height:44px}.cli-history-list>li>div:first-child{flex-basis:100%}}
+@media(max-width:680px){.agent-picker,.agent-option-notice{gap:6px}.agent-picker>label{flex-basis:100%}}

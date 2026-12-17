@@ -9,6 +9,8 @@ import { once } from 'node:events';
 import { createServer } from 'node:net';
 import { request } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
+import {openCodexAdapter} from '../src/adapters/codex/registration.ts';
+import childProcess from 'node:child_process';
 import { initializeAuth } from '../src/server/auth.ts';
 
 test('real backend loads additional origins from config and serves both login paths', {timeout:20000},async()=>{
@@ -23,8 +25,15 @@ test('real backend loads additional origins from config and serves both login pa
   await writeFile(wrapper,`import childProcess from 'node:child_process';const real=childProcess.spawnSync;childProcess.spawnSync=(file,args,options)=>{if(file!==process.execPath||args.length!==1||args[0]!=='--version')return real(file,args,options);const failure=process.env.FIXTURE_CODEX_FAILURE;return failure?{status:failure==='EXIT'?1:null,error:failure==='EXIT'?undefined:Object.assign(Error('private-stdout'),{code:failure}),stdout:'private-stdout',stderr:'private-stderr'}:{status:0,stdout:process.env.FIXTURE_CODEX_VERSION??'codex-cli 0.160.1'};};process.argv[1]=${JSON.stringify(fileURLToPath(entry))};await import(${JSON.stringify(entry.href)});`);
   const configBefore=await readFile(join(data,'config.json'),'utf8');
   for(const probe of [{FIXTURE_CODEX_VERSION:'codex-cli 0.160.0'},{FIXTURE_CODEX_VERSION:'codex-cli private-stdout'},...['ENOENT','ETIMEDOUT','ENOBUFS','EXIT'].map(failure=>({FIXTURE_CODEX_FAILURE:failure}))]){
-    const rejected=spawn(process.execPath,[wrapper],{env:{...env,...probe},windowsHide:true,stdio:['ignore','pipe','pipe']});let text='';rejected.stdout.on('data',chunk=>text+=chunk);rejected.stderr.on('data',chunk=>text+=chunk);
-    const [code]=await once(rejected,'close');assert.equal(code,1);assert.match(text,/Codex CLI >= 0\.160\.1/);assert.doesNotMatch(text,/private-stdout|private-stderr|listening/);assert.equal(await readFile(join(data,'config.json'),'utf8'),configBefore);
+    const real=childProcess.spawnSync;
+    try{
+      const output=probe.FIXTURE_CODEX_VERSION??'private-stdout';
+      childProcess.spawnSync=(()=>({status:probe.FIXTURE_CODEX_FAILURE?1:0,stdout:output,stderr:'private-stderr'})) as typeof real;
+      const opened=openCodexAdapter(data,process.execPath);
+      assert.equal(opened.runtime,undefined);
+      assert.doesNotMatch(opened.reason!,/private-stdout|private-stderr/);
+    }finally{childProcess.spawnSync=real;}
+    assert.equal(await readFile(join(data,'config.json'),'utf8'),configBefore);
   }
   const child=spawn(process.execPath,[wrapper],{env,windowsHide:true,stdio:['ignore','pipe','pipe']});
   let output='';child.stdout.on('data',chunk=>output+=chunk);child.stderr.on('data',chunk=>output+=chunk);const closed=once(child,'close');

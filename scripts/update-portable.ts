@@ -7,11 +7,11 @@ import {spawnSync} from 'node:child_process';
 import {request} from 'node:http';
 import {createServer} from 'node:net';
 import {digest,environmentFile,appFile,safePath,checkedPath,verifyFiles,validateManifest,runtimeFingerprint,type Manifest} from './portable-manifest.ts';
-import {claimUpdateLaunch,instanceFingerprint,readManagedInstance,sameManagedInstance,managedProcessExited,waitForManagedExit,type ManagedInstance} from './managed-instance.ts';
+import {claimUpdateLaunch,instanceFingerprint,readManagedInstance,sameManagedInstance,supportsMaintenance,managedProcessExited,waitForManagedExit,type ManagedInstance} from './managed-instance.ts';
 
 type Ownership={originalFingerprint?:string;originalPid?:number;launchId?:string;launchPid?:number};
 type Launch={id:string;legacy:boolean;leaveRunning:boolean;recordPid:(pid:number)=>Promise<void>};
-type Lifecycle={prepare:(ownership?:Ownership)=>Promise<boolean|ManagedInstance>;stop:()=>Promise<void>;start:(launch:Launch)=>Promise<void>;assertStopped?:()=>Promise<void>};
+type Lifecycle={prepare:(ownership?:Ownership)=>Promise<boolean|ManagedInstance>;stop:()=>Promise<void>;start:(launch:Launch)=>Promise<void>;assertStopped?:()=>Promise<void>;cancelPreparation?:()=>Promise<void>};
 type Journal=Ownership&{old:Manifest;next:Manifest;backup:string;wasRunning:boolean;phase:'backup'|'applying'|'complete'};
 const runnerFiles=['update-portable.ts','portable-manifest.ts','managed-instance.ts'];
 const exists=async(path:string)=>lstat(path).then(()=>true,(e:any)=>{if(e.code==='ENOENT')return false;throw e;});
@@ -104,7 +104,8 @@ export async function applyUpdate(root:string,payload:string,lifecycle?:Lifecycl
       journal.originalFingerprint=instanceFingerprint(original);
       journal.originalPid=original.pid;
     }
-    await save(pending,journal);
+    try{await save(pending,journal);}
+    catch(error){await control.cancelPreparation?.().catch(()=>{});throw error;}
     // A failed first stop may already have been accepted. Preserve the recovery record without retrying it.
     await control.stop();
     let starting=false;
@@ -164,7 +165,8 @@ function nativeLifecycle(root:string,token:string):Lifecycle{
   const call=async(path:string,state:ManagedInstance)=>{
     if(!sameManagedInstance(state,await readManagedInstance(root)))throw identityChanged();
     const response=await new Promise<unknown>((done,reject)=>{
-      const req=request({hostname:'127.0.0.1',port:state.port,path,method:path==='/status'?'GET':'POST',headers:{Authorization:'Bearer '+state.token,Connection:'close'},timeout:3000},res=>{
+      const preparation=path==='/prepare-update'||path==='/cancel-update';
+      const req=request({hostname:'127.0.0.1',port:state.port,path,method:path==='/status'?'GET':'POST',headers:{Authorization:'Bearer '+state.token,Connection:'close',...(preparation&&{'X-Codex-Web-Update':token})},timeout:path==='/status'?3000:45_000},res=>{
         if(res.statusCode!==200){res.resume();reject(Error(`Service rejected ${path} (HTTP ${res.statusCode}); finish active work before updating.`));return;}
         let body='';
         res.on('data',chunk=>{body+=chunk;if(body.length>4096)res.destroy(Error('Invalid service response size'));});
@@ -222,10 +224,12 @@ function nativeLifecycle(root:string,token:string):Lifecycle{
       if(managedProcessExited(target.pid))throw Error('Managed control endpoint reported a Web process that already exited.');
       const ownsLaunch=ownership?.launchId!==undefined&&ownership.launchId===target.updateLaunchId&&launchPid===target.pid;
       if(ownership&&ownership.originalFingerprint!==instanceFingerprint(target)&&!ownsLaunch)throw Error('Managed server identity is not owned by this interrupted update; stop it separately before recovery.');
+      if(!supportsMaintenance(target))throw Error('Managed server does not support the current maintenance guard. Stop it through its original installation before updating.');
       assertRecoveryProcessesExited(target.pid);
       await call('/prepare-update',target);
       return target;
     },
+    async cancelPreparation(){if(target&&!managedProcessExited(target.pid))await call('/cancel-update',target);},
     async stop(){
       if(unconfirmedLaunch)throw Error('Could not verify ownership or exit of the startup attempt.');
       if(target){
@@ -265,17 +269,20 @@ function nativeLifecycle(root:string,token:string):Lifecycle{
   };
 }
 async function main(){
-  const args=process.argv.slice(2),rootIndex=args.indexOf('--root'),root=rootIndex>=0?resolve(args[rootIndex+1]??''):fileURLToPath(new URL('..',import.meta.url));
+  const args=process.argv.slice(2),rootIndex=args.indexOf('--root'),rootOption=args[rootIndex+1];
+  if(rootIndex>=0&&(!rootOption||rootOption.startsWith('--')||rootIndex!==args.lastIndexOf('--root')))throw Error('--root requires one explicit installation path');
+  const root=rootIndex>=0?resolve(rootOption):fileURLToPath(new URL('..',import.meta.url));
   if(rootIndex>=0)args.splice(rootIndex,2);
   const worker=args.indexOf('--worker');if(worker>=0)args.splice(worker,1);
+  const recover=args.length===1&&args[0]==='--recover';
+  if(!recover&&(args.length!==2||!/^[a-f0-9]{64}$/i.test(args[1])))throw Error('Usage: Update <application-update.zip> <SHA256 from release> [--root installation] | Update --recover [--root installation]');
   if(worker<0){
     const directory=await localDirectory(root,'.local/updates'),runner=await mkdtemp(join(directory,'runner-'));
     for(const file of runnerFiles)await copyFile(new URL(file,import.meta.url),join(runner,file));
     const result=spawnSync(process.execPath,[join(runner,'update-portable.ts'),'--worker','--root',root,...args],{stdio:'inherit',windowsHide:true});
     if(result.status!==0)throw Error('Update did not complete; inspect the message above.');return;
   }
-  if(args.length===1&&args[0]==='--recover')return recoverUpdate(root);
-  if(args.length!==2||!/^[a-f0-9]{64}$/i.test(args[1]))throw Error('Usage: Update <application-update.zip> <SHA256 from release> [--root installation] | Update --recover');
+  if(recover)return recoverUpdate(root);
   const archive=await readFile(resolve(args[0]));if(digest(archive)!==args[1].toLowerCase())throw Error('Archive SHA256 mismatch');
   const directory=await localDirectory(root,'.local/updates'),stage=await mkdtemp(join(directory,'payload-'));await extractUpdate(archive,stage);await applyUpdate(root,stage);
 }

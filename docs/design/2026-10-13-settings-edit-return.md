@@ -37,21 +37,21 @@
 
 | 检查 | 结果 | 证据 |
 | --- | --- | --- |
-| 最终生产包应用回归 | 66 通过，0 失败 | [日志](../../.local/settings-edit-return-production-final.log) |
-| 源码账户用量夹具 | 1 通过，0 失败；fetch 完全模拟 | [日志](../../.local/settings-edit-return-source-fixture.log) |
-| Node 全量回归 | 752 项：747 通过、5 跳过、0 失败 | [日志](../../.local/settings-edit-return-node.log) |
-| TypeScript 与生产构建 | 通过 | [构建日志](../../.local/settings-edit-return-build.log) |
-| 真实配置文件保护 | config.toml、个人 AGENTS.md、Web config.json 指纹未变 | [记录](../../.local/web/settings-edit-return-verification.json) |
-| dist 与运行中服务 | 首页及 10 个新旧入口资源 HTTP 200，字节一致；旧资源保留 | [部署结果](../../.local/web/settings-edit-return-deployment-result.json) |
+| 最终生产包应用回归 | 66 通过，0 失败 | 日志（未随源码发布） |
+| 源码账户用量夹具 | 1 通过，0 失败；fetch 完全模拟 | 日志（未随源码发布） |
+| Node 全量回归 | 752 项：747 通过、5 跳过、0 失败 | 日志（未随源码发布） |
+| TypeScript 与生产构建 | 通过 | 构建日志（未随源码发布） |
+| 真实配置文件保护 | config.toml、个人 AGENTS.md、Web config.json 指纹未变 | 记录（未随源码发布） |
+| dist 与运行中服务 | 首页及 10 个新旧入口资源 HTTP 200，字节一致；旧资源保留 | 部署结果（未随源码发布） |
 
 生产入口：`index-CgcPARHb.js`、`index-ZBo4yqtG.css`。服务 PID 32680，后端代码、原生配置和运行状态未改动，未安排重启。浏览器刷新页面后加载新版；会话列表的刷新只更新数据。
 
-手动查看：[手机个性化页](../../.local/settings-ux/personalization-390.png)、[手机长指令与完成动作](../../.local/web/settings-instruction-exit-390.png)、[桌面指令编辑](../../.local/web/settings-instruction-exit-1440.png)。未做真实配置写入验收；这一轮验证的是 UI 流程和既有隔离文件／接口边界。
+手动查看：手机个性化页（未随源码发布）、手机长指令与完成动作（未随源码发布）、桌面指令编辑（未随源码发布）。未做真实配置写入验收；这一轮验证的是 UI 流程和既有隔离文件／接口边界。
 
 ## 保留的失败与修正
 
-- 改代码前，4 个新用例按预期失败：缺少完成出口、详情标签不明确且仍在表单内。[红灯日志](../../.local/settings-edit-return-red.log)
-- 首次 64 项完整浏览器回归为 60 通过、4 失败：并行执行时首个路由遍历超时；两个键盘用例仍按旧控件顺序 Tab；通知夹具仅发 online，依赖初始请求时序。修正为新控件顺序及明确 offline → online 后，顺序运行 64 项全部通过。[首轮](../../.local/settings-edit-return-browser.log)、[顺序复核](../../.local/settings-edit-return-browser-final.log)
-- 可见性审查的两个用例暴露返回焦点在屏幕外；把指令入口移到记忆设置前部后通过。[记录](../../.local/settings-edit-return-focus-review.log)
-- 延迟保存用例暴露离开后又被带回个性化；增加组件生命周期与最新返回动作保护，并覆盖确认导航、取消导航两个分支。[红灯记录](../../.local/settings-edit-return-late-save-red.log)
-- 初次生产回归 67 项为 66 通过、1 失败：`/tests/account-usage.html` 是源码测试页，未打入生产包。最终按适用环境分别执行 66 项生产用例与 1 项源码夹具，均通过；不把缺失夹具计作成功，也不向产品打包测试页。[初轮记录](../../.local/settings-edit-return-production.log)
+- 改代码前，4 个新用例按预期失败：缺少完成出口、详情标签不明确且仍在表单内。红灯日志（未随源码发布）
+- 首次 64 项完整浏览器回归为 60 通过、4 失败：并行执行时首个路由遍历超时；两个键盘用例仍按旧控件顺序 Tab；通知夹具仅发 online，依赖初始请求时序。修正为新控件顺序及明确 offline → online 后，顺序运行 64 项全部通过。首轮（未随源码发布）、顺序复核（未随源码发布）
+- 可见性审查的两个用例暴露返回焦点在屏幕外；把指令入口移到记忆设置前部后通过。记录（未随源码发布）
+- 延迟保存用例暴露离开后又被带回个性化；增加组件生命周期与最新返回动作保护，并覆盖确认导航、取消导航两个分支。红灯记录（未随源码发布）
+- 初次生产回归 67 项为 66 通过、1 失败：`/tests/account-usage.html` 是源码测试页，未打入生产包。最终按适用环境分别执行 66 项生产用例与 1 项源码夹具，均通过；不把缺失夹具计作成功，也不向产品打包测试页。初轮记录（未随源码发布）

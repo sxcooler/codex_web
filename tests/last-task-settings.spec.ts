@@ -1,3 +1,4 @@
+import {chooseWorkspaceModel,openWorkspaceModels,pickerTrigger} from './fixtures/workspace-picker.mjs';
 import {expect,test,type Page,type TestInfo} from '@playwright/test';
 
 type SharedSettings={revision:number,lastUsed:{model:string,effort:string|null}|null};
@@ -29,11 +30,15 @@ function mockTaskBackend(initial:SharedSettings={revision:0,lastUsed:null}){
     });
     await page.route('**/api/**',async route=>{
       const path=new URL(route.request().url()).pathname,method=route.request().method();
-      if(path==='/api/auth/session')return route.fulfill({json:{authenticated:true,csrfToken:'test'}});
+      if(path==='/api/auth/session')return route.fulfill({json:{authenticated:true,activityWorkbench:true,csrfToken:'test'}});
       if(path==='/api/projects')return route.fulfill({json:{projects:[],workRoot:'C:/isolated'}});
       if(path==='/api/project-catalog')return route.fulfill({json:{state:'ready',projects:[],workspaces:[]}});
       if(path==='/api/last-task-settings')return route.fulfill({json:shared});
-      if(path==='/api/models')return route.fulfill({json:{data:models}});
+      if(path==='/api/models'){
+        const refreshed=new URL(route.request().url()).searchParams.has('refresh');
+        const next={...models[0],id:'model-next',model:'model-next',isDefault:false,supportedReasoningEfforts:['low','xhigh']};
+        return route.fulfill({json:{data:refreshed?[...models,next]:models,source:{readAt:Date.now()}}});
+      }
       if(path==='/api/permission-modes')return route.fulfill({json:{
         model:'model-a',effort:'high',current:'ask',userVersion:'user-v1',
         modes:[{id:'ask',available:true},{id:'auto-review',available:true}],
@@ -64,10 +69,11 @@ function mockTaskBackend(initial:SharedSettings={revision:0,lastUsed:null}){
 
 declare global {interface Window{taskStateSource:EventTarget;settingsAtSubscribe:()=>Promise<SharedSettings>;}}
 
-const model=(page:Page)=>page.getByRole('combobox',{name:/^(模型|Model)$/});
-const effort=(page:Page)=>page.getByRole('combobox',{name:/^(推理强度|Reasoning effort)$/});
+const model=(page:Page)=>pickerTrigger(page,'model');
+const effort=(page:Page)=>pickerTrigger(page,'effort');
 const task=(page:Page)=>page.getByRole('textbox',{name:/^(任务|Task)$/});
-const option=(select:ReturnType<typeof model>,value:string)=>select.locator(`option[value="${value}"]`);
+const lastUsed=(page:Page)=>page.locator('.codex-turn-options[data-shows-last-used]');
+const selectModel=(page:Page,id:string,level?:string)=>chooseWorkspaceModel(page,'codex',id,level);
 const backToHome=(page:Page)=>page.getByRole('link',{name:/^＋ (新任务|New task)$/}).click();
 
 async function seedOldSettings(page:Page){
@@ -90,7 +96,7 @@ async function sendSharedEvent(page:Page,settings:SharedSettings){
 async function verifyTurnOptions(page:Page,testInfo:TestInfo,locale:'zh'|'en',screen:'home'|'session'){
   const viewport=page.viewportSize()!;
   const permission=page.getByRole('button',{name:/^(审批方式：|Approval method:)/});
-  await expect(page).toHaveURL(screen==='home'?/\/$/:/\/sessions\/old$/);
+  await expect(page).toHaveURL(screen==='home'?/\/new$/:/\/sessions\/old$/);
   await expect(page).toHaveTitle(screen==='home'?'Codex Web':'Existing session - Codex Web');
   const heading=screen==='session'?'Existing session':locale==='zh'?'新任务':'New task';
   await expect(page.getByRole('heading',{name:heading,exact:true})).toBeVisible();
@@ -104,11 +110,12 @@ async function verifyTurnOptions(page:Page,testInfo:TestInfo,locale:'zh'|'en',sc
     await page.keyboard.press('Tab');
     await expect(permission).toBeFocused();
     await page.keyboard.press('Enter');
-    await expect(page.getByRole('menuitemradio').first()).toBeFocused();
+    await expect(page.getByRole('menuitemradio',{checked:true})).toBeFocused();
     await page.keyboard.press('Escape');
     await expect(permission).toBeFocused();
     const [m,e,p]=await Promise.all([model(page).boundingBox(),effort(page).boundingBox(),permission.boundingBox()]);
-    expect(e!.x-(m!.x+m!.width)).toBeGreaterThanOrEqual(4);
+    // Model and effort form one segmented control. Their hit areas meet without overlapping.
+    expect(e!.x).toBeGreaterThanOrEqual(m!.x+m!.width-0.5);
     expect(Math.max(p!.x-(e!.x+e!.width),p!.y-(e!.y+e!.height))).toBeGreaterThanOrEqual(4);
     expect(p!.x+p!.width).toBeLessThanOrEqual(width);
     expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
@@ -119,22 +126,21 @@ async function verifyTurnOptions(page:Page,testInfo:TestInfo,locale:'zh'|'en',sc
 test('an empty shared record uses effective native settings and keeps only local approval preferences',async({page})=>{
   await mockTaskBackend().attach(page);
   await seedOldSettings(page);
-  await page.goto('/');
-  await expect(model(page)).toHaveValue('model-a');
-  await expect(effort(page)).toHaveValue('high');
-  await expect(model(page).locator('option').filter({hasText:'上一次'})).toHaveCount(0);
-  await expect(effort(page).locator('option').filter({hasText:'上一次'})).toHaveCount(0);
+  await page.goto('/new');
+  await expect(model(page)).toHaveText('model-a');
+  await expect(effort(page)).toHaveText('high');
+  await expect(lastUsed(page)).toHaveCount(0);
   await expect(page.getByRole('button',{name:'审批方式：帮我批准'})).toBeVisible();
 });
 
 for(const sharedEffort of [null,'retired']){
-  test(`a shared model preserves its ${sharedEffort===null?'inherited':'unlisted'} effort`,async({page},testInfo)=>{
+  test(`a shared model displays its ${sharedEffort===null?'default':'unlisted'} effort without overriding the last task`,async({page},testInfo)=>{
     await mockTaskBackend({revision:1,lastUsed:{model:'model-b',effort:sharedEffort}}).attach(page);
-    await page.goto('/');
-    await expect(model(page)).toHaveValue('model-b');
-    await expect(effort(page)).toHaveValue(sharedEffort??'');
-    await expect(option(effort(page),'')).toHaveText('沿用当前配置');
-    if(sharedEffort)await expect(option(effort(page),sharedEffort)).toHaveText(sharedEffort+'（上一次）');
+    await page.goto('/new');
+    await expect(model(page)).toHaveText('model-b');
+    await expect(effort(page)).toBeEnabled();
+    await expect(effort(page)).toHaveText(sharedEffort??'low');
+    await expect(lastUsed(page)).toHaveCount(1);
     if(sharedEffort===null){
       await page.setViewportSize({width:390,height:844});
       await model(page).focus();
@@ -142,9 +148,10 @@ for(const sharedEffort of [null,'retired']){
       await expect(effort(page)).toBeFocused();
       await page.screenshot({path:testInfo.outputPath('home-zh-390-inherited-effort.png')});
     }
-    await model(page).selectOption('model-a');
-    await model(page).selectOption('model-b');
-    await expect(effort(page)).toHaveValue('low');
+    await selectModel(page,'model-a','high');
+    await expect(effort(page)).toHaveText('high');
+    await selectModel(page,'model-b','low');
+    await expect(effort(page)).toHaveText('low');
   });
 }
 
@@ -153,20 +160,24 @@ for(const locale of ['zh','en'] as const){
     const backend=mockTaskBackend({revision:1,lastUsed:{model:'model-next',effort:'xhigh'}});
     await backend.attach(page);
     await page.addInitScript(value=>localStorage.setItem('codex-web:locale:v1',value),locale==='zh'?'zh-CN':'en');
-    await page.goto('/');
+    await page.goto('/new');
     const chosen=model(page),strength=effort(page);
-    await expect(chosen).toHaveValue('model-next');
-    await expect(strength).toHaveValue('xhigh');
-    const missing=option(chosen,'model-next');
-    await expect(missing).toHaveText(locale==='zh'?'model-next（上一次）':'model-next (last used)');
-    expect(await missing.evaluate(node=>(node as HTMLOptionElement).hidden)).toBe(false);
+    await expect(chosen).toHaveText('model-next');
+    await expect(strength).toHaveText('xhigh');
+    const list=await openWorkspaceModels(page);
+    await expect(list.locator('[data-model="model-a"]')).toBeVisible();
+    await expect(list.locator('[data-model="model-next"]')).toHaveCount(0);
+    await expect(page.locator('.option-error')).toContainText(locale==='zh'?'可以继续发送':'can still send');
+    await expect(lastUsed(page)).toHaveCount(1);
+    await list.locator('[data-catalog="refresh"]').press('Enter');
+    await expect(list.locator('[data-model="model-next"]')).toHaveAttribute('aria-checked','true');
+    await page.keyboard.press('Escape');
+    await expect(page.locator('.option-error')).toHaveCount(0);
     await verifyTurnOptions(page,testInfo,locale,'home');
-    await chosen.selectOption('model-a');
-    await chosen.selectOption('model-next');
-    await expect(strength).toHaveValue('xhigh');
-    await chosen.selectOption('__refresh_models__');
-    await expect(chosen).toHaveValue('model-next');
-    await expect(strength).toHaveValue('xhigh');
+    await selectModel(page,'model-a','low');
+    await selectModel(page,'model-next','xhigh');
+    await expect(chosen).toHaveText('model-next');
+    await expect(strength).toHaveText('xhigh');
     await createTask(page,'Keep my chosen model');
     expect(backend.created).toEqual([expect.objectContaining({model:'model-next',effort:'xhigh'})]);
   });
@@ -182,44 +193,43 @@ test('accepted new-task settings reach another browser at entry and on return to
     await backend.attach(page);
     await backend.attach(b);
     await seedOldSettings(b);
-    await page.goto('/');
-    await expect(model(page)).toHaveValue('model-a');
-    await model(page).selectOption('model-b');
-    await effort(page).selectOption('high');
+    await page.goto('/new');
+    await expect(model(page)).toHaveText('model-a');
+    await selectModel(page,'model-b','high');
     await createTask(page,'First task');
     await expect(page.getByRole('status').filter({hasText:'任务已创建，但'})).toBeVisible();
     expect(backend.created).toHaveLength(1);
     expect(backend.created[0]).toMatchObject({model:'model-b',effort:'high'});
 
-    await b.goto('/');
-    await expect(model(b)).toHaveValue('model-b');
-    await expect(effort(b)).toHaveValue('high');
-    await expect(option(model(b),'model-b')).toHaveText('model-b (last used)');
-    await expect(option(effort(b),'high')).toHaveText('high (last used)');
+    await b.goto('/new');
+    await expect(model(b)).toHaveText('model-b');
+    await expect(effort(b)).toHaveText('high');
+    await expect(lastUsed(b)).toHaveCount(1);
+    const list=await openWorkspaceModels(b);
+    await expect(list.locator('[data-model="model-b"]')).toHaveAttribute('aria-checked','true');
+    await b.keyboard.press('Escape');
     await expect(b.getByRole('button',{name:'Approval method: Review for me'})).toBeVisible();
     expect(backend.defaultWrites).toEqual([expect.objectContaining({model:'model-b',effort:'high',expectedVersion:'user-v1',lastTaskRevision:1})]);
     await verifyTurnOptions(b,testInfo,'en','home');
     await b.getByRole('link',{name:'Existing session'}).click();
-    await expect(model(b)).toHaveValue('model-a');
-    await expect(effort(b)).toHaveValue('low');
-    await expect(option(model(b),'model-b')).toHaveText('model-b (last used)');
+    await expect(model(b)).toHaveText('model-a');
+    await expect(effort(b)).toHaveText('low');
+    await expect(lastUsed(b)).toHaveCount(0);
     await verifyTurnOptions(b,testInfo,'en','session');
     await backToHome(b);
-    await expect(model(b)).toHaveValue('model-b');
+    await expect(model(b)).toHaveText('model-b');
 
     const returnReads:string[]=[];
     b.on('request',request=>{if(new URL(request.url()).pathname==='/api/last-task-settings')returnReads.push(request.url());});
     await b.evaluate(()=>window.dispatchEvent(new PageTransitionEvent('pagehide')));
     await backToHome(page);
-    await model(page).selectOption('model-a');
-    await effort(page).selectOption('low');
+    await selectModel(page,'model-a','low');
     await createTask(page,'Second task');
-    await expect(model(b)).toHaveValue('model-b');
+    await expect(model(b)).toHaveText('model-b');
     await b.evaluate(()=>window.dispatchEvent(new PageTransitionEvent('pageshow')));
-    await expect(model(b)).toHaveValue('model-a');
-    await expect(effort(b)).toHaveValue('low');
-    await expect(option(model(b),'model-a')).toHaveText('model-a (last used)');
-    await expect(option(effort(b),'low')).toHaveText('low (last used)');
+    await expect(model(b)).toHaveText('model-a');
+    await expect(effort(b)).toHaveText('low');
+    await expect(lastUsed(b)).toHaveCount(1);
     expect(returnReads,'the event stream delivers the latest settings on return').toEqual([]);
     await expect(b.getByRole('button',{name:'Approval method: Review for me'})).toBeVisible();
     await createTask(b,'Reuse task defaults');
@@ -232,7 +242,7 @@ test('accepted new-task settings reach another browser at entry and on return to
   }
 });
 
-test('shared events update last-used labels without replacing a manual draft or its inherit choice',async({page,browser,baseURL},testInfo)=>{
+test('shared events update the last-used marker without replacing a manual draft or its inherit choice',async({page,browser,baseURL},testInfo)=>{
   const backend=mockTaskBackend();
   const other=await browser.newContext({baseURL,locale:'zh-CN',viewport:{width:1440,height:900}});
   try{
@@ -241,29 +251,27 @@ test('shared events update last-used labels without replacing a manual draft or 
     b.on('pageerror',error=>errors.push(error.message));
     await backend.attach(page);
     await backend.attach(b);
-    await b.goto('/');
-    await expect(model(b)).toHaveValue('model-a');
-    await model(b).selectOption('model-b');
-    await effort(b).selectOption('high');
+    await b.goto('/new');
+    await expect(model(b)).toHaveText('model-a');
+    await selectModel(b,'model-b','high');
     await task(b).fill('Retain this draft');
 
-    await page.goto('/');
-    await expect(model(page)).toHaveValue('model-a');
-    await model(page).selectOption('model-b');
-    await effort(page).selectOption('low');
+    await page.goto('/new');
+    await expect(model(page)).toHaveText('model-a');
+    await selectModel(page,'model-b','low');
     await createTask(page,'First remote task');
     const firstSettings=backend.snapshot();
     await sendSharedEvent(b,firstSettings);
-    await expect(option(model(b),'model-b')).toHaveText('model-b（上一次）');
-    await expect(option(effort(b),'low')).toHaveText('low（上一次）');
-    await expect(effort(b)).toHaveValue('high');
+    await expect(lastUsed(b)).toHaveCount(1);
+    await expect(effort(b)).toHaveText('high');
     await expect(task(b)).toHaveValue('Retain this draft');
     await verifyTurnOptions(b,testInfo,'zh','home');
 
-    await model(b).selectOption({label:'沿用当前配置'});
-    await effort(b).selectOption({label:'沿用当前配置'});
+    // A manual selection lets us observe the last-used marker while newer revisions arrive.
+    await selectModel(b,'model-c','high');
+    await expect(lastUsed(b)).toHaveCount(0);
     await b.getByRole('link',{name:'Existing session'}).click();
-    await expect(model(b)).toHaveValue('model-a');
+    await expect(model(b)).toHaveText('model-a');
     const settingsUrl='**/api/last-task-settings';
     const readStarted=Promise.withResolvers<void>(),releaseRead=Promise.withResolvers<void>();
     await b.route(settingsUrl,async route=>{
@@ -276,34 +284,34 @@ test('shared events update last-used labels without replacing a manual draft or 
       await backToHome(b);
       await readStarted.promise;
       await backToHome(page);
-      await model(page).selectOption('model-c');
-      await effort(page).selectOption('high');
+      await selectModel(page,'model-c','high');
       await createTask(page,'Second remote task');
       await sendSharedEvent(b,backend.snapshot());
-      await expect(option(model(b),'model-c')).toHaveText('model-c（上一次）');
+      await expect(lastUsed(b)).toHaveCount(1);
 
       const staleResponse=b.waitForResponse(settingsUrl);
       releaseRead.resolve();
       await (await staleResponse).finished();
       await b.evaluate(()=>new Promise<void>(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
-      await expect(option(model(b),'model-c')).toHaveText('model-c（上一次）');
+      await expect(lastUsed(b)).toHaveCount(1);
     }finally{
       releaseRead.resolve();
       await b.unroute(settingsUrl);
     }
-    await expect(option(model(b),'model-b')).toHaveText('model-b');
-    await expect(model(b)).toHaveValue('');
-    await expect(effort(b)).toHaveValue('');
+    await expect(model(b)).toHaveText('model-c');
+    await expect(effort(b)).toHaveText('high');
     await sendSharedEvent(b,firstSettings);
-    await expect(option(model(b),'model-c')).toHaveText('model-c（上一次）');
+    await expect(lastUsed(b)).toHaveCount(1);
 
+    await selectModel(b,'');
+    await expect(lastUsed(b)).toHaveCount(0);
     await b.getByRole('link',{name:'Existing session'}).click();
-    await expect(model(b)).toHaveValue('model-a');
-    await expect(effort(b)).toHaveValue('low');
+    await expect(model(b)).toHaveText('model-a');
+    await expect(effort(b)).toHaveText('low');
     await verifyTurnOptions(b,testInfo,'zh','session');
     await backToHome(b);
-    await expect(model(b)).toHaveValue('');
-    await expect(effort(b)).toHaveValue('');
+    await expect(model(b)).toHaveText('model-a');
+    await expect(effort(b)).toHaveText('high');
     await expect(task(b)).toHaveValue('Retain this draft');
     await createTask(b,'Retain this draft');
     expect(backend.created.at(-1)).toHaveProperty('prompt','Retain this draft');

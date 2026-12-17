@@ -8,6 +8,13 @@ const archivedThreads = new Set();
 const approvals = new Map();
 const recovery = process.argv[2] === 'recovery-browser';
 const mode = recovery ? 'steering' : process.argv[2] ?? 'normal';
+const projectRestartFixture=mode==='project-restart';
+const projectFile=join(process.cwd(),'project-restart-fixture.json');
+if(projectRestartFixture&&existsSync(projectFile)){
+  for(const [key,project] of JSON.parse(readFileSync(projectFile,'utf8'))){
+    projectKeys.set(key,project);projects.set(project.id,project);
+  }
+}
 let initialized = false;
 let nextThread = 1;
 let nextTurn = 1;
@@ -24,6 +31,15 @@ let fullTurnLists = 0;
 let headerTurnLists = 0;
 let unsubscribes = 0;
 let forks = 0, lastFork;
+const workspaceFixture=mode.startsWith('workspace-move');
+const workspaceFile=join(process.cwd(),'workspace-move-fixture.json');
+let workspaceMoves=0,workspaceMoveMode,heldWorkspaceMove,workspaceAccount='workspace-fixture-user';
+if(workspaceFixture&&existsSync(workspaceFile)){
+  const saved=JSON.parse(readFileSync(workspaceFile,'utf8'));
+  for(const value of saved.threads)threads.set(value.id,value);
+  for(const value of saved.projects)projects.set(value.id,value);
+  ({workspaceMoves,nextThread,nextTurn,lastSettings}=saved);
+}
 
 const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
 const emptyRolloutError = 'failed to read thread: thread-store internal error: failed to read session metadata /private/rollout.jsonl: rollout at /private/rollout.jsonl is empty';
@@ -60,7 +76,7 @@ function startTurn(id, params) {
   const value = threads.get(params.threadId);
   value.status = { type: 'active', activeFlags: [] };
   value.turns.push(activeTurn);
-  if (mode === 'steering' || mode === 'unsupported-empty') activeTurn.items.push({ type: 'userMessage', id: `user-${turnId}`, clientId: params.clientUserMessageId ?? null, content: params.input });
+  if (mode === 'steering' || mode === 'unsupported-empty'||workspaceFixture) activeTurn.items.push({ type: 'userMessage', id: `user-${turnId}`, clientId: params.clientUserMessageId ?? null, content: params.input });
 
   if (text === 'exit-unknown') return process.exit(9);
   send({ method: 'turn/started', params: { threadId: params.threadId, turn: activeTurn } });
@@ -78,9 +94,18 @@ function startTurn(id, params) {
     send({ method: 'item/agentMessage/delta', params: { threadId: params.threadId, turnId, itemId: item.id, delta: 'partial' } });
     return setImmediate(() => process.exit(9));
   }
-  if (text === 'early-complete') finish(params.threadId, activeTurn);
+  const immediate=text==='early-complete'||workspaceFixture&&text.endsWith('early-complete');
+  if (immediate) finish(params.threadId, activeTurn);
   send({ id, result: { turn: activeTurn } });
-  if (text === 'hold' || text === 'early-complete') return;
+  if (mode === 'greeting' && text === '你好') {
+    value.preview=text;
+    const item = {type:'agentMessage',id:`reply-${turnId}`,text:'你好，来自 Codex。',phase:null,memoryCitation:null,delivery:null,questions:null};
+    activeTurn.items = [{type:'userMessage',id:`user-${turnId}`,clientId:params.clientUserMessageId??null,content:params.input},item];
+    send({method:'item/completed',params:{threadId:params.threadId,turnId,item,completedAtMs:Date.now()}});
+    finish(params.threadId,activeTurn);
+    return;
+  }
+  if (text === 'hold' || immediate) return;
 
   if (text === 'retry-error') {
     send({ method: 'error', params: { threadId: params.threadId, turnId, willRetry: true,
@@ -94,6 +119,14 @@ function startTurn(id, params) {
     send({ id: requestId, method: 'item/commandExecution/requestApproval', params: {
       kind: 'command', threadId: params.threadId, turnId, itemId: `item-${turnId}`,
       startedAtMs: Date.now(), approvalId: null, environmentId: null, command: 'echo fixture', cwd: value.cwd,
+    } });
+    return;
+  }
+  if (text === 'workspace-approval') {
+    const requestId = `workspace-approval-${turnId}`;
+    approvals.set(requestId, { threadId: params.threadId, activeTurn });
+    send({ id: requestId, method: 'item/fileChange/requestApproval', params: {
+      threadId: params.threadId, turnId, itemId: `item-${turnId}`, grantRoot: value.cwd,
     } });
     return;
   }
@@ -200,6 +233,16 @@ input.on('line', (line) => {
       }
       finish(params.threadId,active);return send({id:message.id,result:{}});
     }
+    if (method==='fixture/agent-delta') {
+      const {threadId,turnId,itemId,delta}=params;
+      const turn=threads.get(threadId).turns.find(entry=>entry.id===turnId);
+      const item={id:itemId,type:'agentMessage',phase:'final_answer',text:''};
+      turn.items.push(item);
+      send({method:'item/started',params:{threadId,turnId,item,startedAtMs:Date.now()}});
+      item.text+=delta;
+      send({method:'item/agentMessage/delta',params});
+      return send({id:message.id,result:{}});
+    }
     if (method==='account/rateLimits/read') return send({id:message.id,result:{rateLimits:{limitId:'codex',primary:{usedPercent:10,windowDurationMins:300,resetsAt:null}},rateLimitsByLimitId:null}});
   }
   if (!('method' in message)) {
@@ -233,19 +276,65 @@ input.on('line', (line) => {
     projectCreates++;
     if(mode==='projects-create-fail')return send({id,error:{code:-32600,message:'project create failed'}});
     let project=projectKeys.get(params.idempotencyKey);
-    if(!project){project={id:'project-'+(projects.size+1),name:params.name,roots:params.roots,metadata:{},createdAt:1,updatedAt:1,position:projects.size};projects.set(project.id,project);projectKeys.set(params.idempotencyKey,project);}
+    if(!project){project={id:'project-'+(projects.size+1),name:params.name,roots:params.roots,metadata:{},createdAt:1,updatedAt:1,position:projects.size};projects.set(project.id,project);projectKeys.set(params.idempotencyKey,project);
+      if(projectRestartFixture)writeFileSync(projectFile,JSON.stringify([...projectKeys]));
+    }
     return send({id,result:{project}});
   }
   if(method==='fixture/projects'){projects.clear();for(const project of params.data)projects.set(project.id,project);return send({id,result:{}});}
   if(method==='thread/metadata/update'){lastMetadata=params;const value=threads.get(params.threadId);value.projectId=params.projectId||null;return send({id,result:{thread:value}});}
+  if(workspaceFixture&&method==='fixture/workspace-move'){
+    workspaceMoveMode=params.mode;return send({id,result:{}});
+  }
+  if(workspaceFixture&&method==='fixture/workspace-move-finish'){
+    if(!heldWorkspaceMove)throw Error('No waiting workspace move');
+    const held=heldWorkspaceMove;heldWorkspaceMove=undefined;
+    held.value.cwd=held.cwd;send({id:held.id,result:settings(held.value)});
+    return send({id,result:{}});
+  }
+  if(workspaceFixture&&method==='fixture/workspace-account'){
+    workspaceAccount=params.userId;
+    send({method:'account/updated',params:{authMode:'chatgpt'}});
+    return send({id,result:{}});
+  }
+  if(workspaceFixture&&method==='thread/settings/update'){
+    const value=threads.get(params.threadId);
+    if(params.cwd){
+      lastSettings=params;workspaceMoves++;
+      const behavior=workspaceMoveMode;workspaceMoveMode=undefined;
+      if(behavior==='hold'){heldWorkspaceMove={id,value,cwd:params.cwd};return;}
+      if(behavior==='reject')return send({id,error:{code:-32602,message:'Fixture settings rejected'}});
+      if(behavior==='unknown-old')return send({id,error:{code:-32000,message:'Fixture working directory change outcome uncertain'}});
+      value.cwd=params.cwd;
+      if(behavior==='lose-receipt'){
+        writeFileSync(workspaceFile,JSON.stringify({workspaceMoves,nextThread,nextTurn,lastSettings,threads:[...threads.values()],projects:[...projects.values()]}));
+        return process.exit(17);
+      }
+      return send({id,result:settings(value)});
+    }
+    send({id,result:{}});
+    return send({method:'thread/settings/updated',params:{threadId:value.id,threadSettings:{cwd:value.cwd,model:params.model??'fixture',
+      effort:params.effort??null,approvalPolicy:params.approvalPolicy,approvalsReviewer:params.approvalsReviewer,sandboxPolicy:params.sandboxPolicy}}});
+  }
   if(method==='thread/settings/update'){lastSettings=params;const value=threads.get(params.threadId);if(mode!=='cwd-mismatch')value.cwd=params.cwd;return send({id,result:settings(value)});}
+  if (mode.startsWith('harness-model-') && method==='experimentalFeature/list') {
+    const data=Object.entries(lastThread.config.features).map(([name,enabled])=>({name,enabled}));
+    return send({id,result:{data,nextCursor:null}});
+  }
+  if (mode.startsWith('harness-model-') && method==='mcpServerStatus/list') {
+    const data=Object.entries(lastThread.config.mcp_servers).map(([name,server])=>({
+      name,runtimeStatus:server.enabled===false?'disabled':'connected',tools:server.enabled===false?{}:{artifact_read:{}},
+    }));
+    return send({id,result:{data,nextCursor:null}});
+  }
   if (method === 'model/list') { modelLists++; return send({ id, result: { data: [{ id: 'fixture', model: 'fixture', displayName: 'Fixture', description: '', hidden: false, supportedReasoningEfforts: [{reasoningEffort:'low',description:''},{reasoningEffort:'high',description:''}], defaultReasoningEffort: 'low', inputModalities: ['text','image'], isDefault: true }, { id:'actual-text',model:'actual-text',displayName:'Text only',hidden:false,supportedReasoningEfforts:[{reasoningEffort:'low'}],defaultReasoningEffort:'low',inputModalities:['text'],isDefault:false }], nextCursor: null } }); }
   if (mode === 'settings-conflict' && method === 'config/read') return send({id,result:{config:{web_search:'cached'},origins:{},layers:[{name:{type:'user',file:process.cwd()+'/fixture-config.toml',profile:null},version:'user-v1',config:{web_search:'cached'}}]}});
   if (mode === 'settings-conflict' && method === 'config/batchWrite') return send({id,error:{code:-32600,message:'FAKE_SECRET_MUST_NOT_LEAK',data:{config_write_error_code:'configVersionConflict'}}});
   if (method === 'config/read') return send({ id, result: { config: { model: mode === 'config-text-model' ? 'actual-text' : 'fixture', approval_policy: mode === 'null-config' ? null : 'on-request', approvals_reviewer: mode === 'null-config' ? null : 'user', sandbox_mode: ['custom-workspace', 'incomplete-workspace'].includes(mode) ? 'workspace-write' : 'read-only', ...(mode === 'incomplete-workspace' ? { sandbox_workspace_write: {} } : {}), ...(mode === 'custom-workspace' ? { sandbox_workspace_write: { writable_roots: [params.cwd + '/extra'], network_access: true, exclude_tmpdir_env_var: false, exclude_slash_tmp: true } } : {}) }, layers: [] } });
   if (method === 'configRequirements/read') return send({ id, result: { requirements: mode === 'managed' ? { allowedSandboxModes: ['read-only'], allowedApprovalPolicies: ['on-request'] } : null } });
   if (method === 'thread/name/set') { if(mode==='fork-name-fail')return send({id,error:{code:-32600,message:'name write failed'}});threads.get(params.threadId).name = params.name; return send({id,result:{}}); }
-  if (method === 'account/read') return send({ id, result: { account: { type: 'chatgpt', email: 'fixture@example.test', planType: 'plus' }, requiresOpenaiAuth: true } });
+  if (method === 'account/read') return send({ id, result: { account: { type: 'chatgpt', email: 'fixture@example.test', planType: 'plus' }, requiresOpenaiAuth: true,
+    ...((workspaceFixture||process.argv[3]==='verified-account')&&{userId:workspaceAccount,workspaceRouting:{chatgptAccountId:'workspace-fixture-account',backendOrigin:'https://example.test',accountRoutingOverride:null}}) } });
   if (method === 'thread/list') return send({ id, result: { data: [...threads.values()].filter(value=>archivedThreads.has(value.id)===!!params.archived&&(!recovery||value.id!=='known-fork')&&(params.projectId!==null||value.projectId===null)).map((value) => ({ ...value, turns: [] })), nextCursor: null, backwardsCursor: null } });
   if (method === 'fixture/native-thread') { const value={...thread(params.threadId),...params.thread};for(const key of params.omit??[])delete value[key];value.status=params.status;threads.set(value.id,value);return send({id,result:{}}); }
   if (method === 'thread/loaded/list') {
@@ -263,7 +352,12 @@ input.on('line', (line) => {
     const value = thread(mode === 'unmaterialized-current' ? '00000000-0000-4000-8000-000000000010' : `thread-${nextThread++}`, params.cwd);
     value.projectId=mode==='projects-ignore-identity'?null:params.projectId??null;
     threads.set(value.id, value);
-    return send({ id, result: settings(value, params) });
+    const result = settings(value, params);
+    if (mode.startsWith('harness-model-')) {
+      if (mode==='harness-model-confirm') result.model=value.model=params.model??result.model;
+      result.reasoningEffort=value.reasoningEffort=params.config?.model_reasoning_effort??result.reasoningEffort;
+    }
+    return send({ id, result });
   }
   if (method === 'thread/fork') {
     forks++; lastFork = params;
@@ -363,6 +457,10 @@ input.on('line', (line) => {
   }
   if (method === 'thread/items/list') {
     itemLists++;
+    if(mode==='workspace-move-images'||mode==='workspace-move-attachment-recovery'){
+      const items=threads.get(params.threadId)?.turns.find(turn=>turn.id===params.turnId)?.items??[];
+      return send({id,result:{data:items.map(item=>({turnId:params.turnId,item})),nextCursor:null}});
+    }
     if (mode.startsWith('legacy-items')) return send({id,error:{code:-32601,message:'thread/items/list is not supported yet'}});
     if (mode === 'steering') return send({id,result:{data:threads.get(params.threadId).turns.find(turn=>turn.id===params.turnId).items.map(item=>({turnId:params.turnId,item})),nextCursor:null}});
     if (mode === 'large-history' && (!params.limit || params.limit > 10)) return send({ id, result: { data: [{ turnId: params.turnId, item: { id: 'oversize', text: 'x'.repeat(17 * 1024 * 1024) } }], nextCursor: null } });
@@ -398,6 +496,6 @@ input.on('line', (line) => {
     return finish(params.threadId, activeTurn, 'interrupted');
   }
   if (method === 'thread/unsubscribe') {unsubscribes++;return send({ id, result: { status: mode === 'not-subscribed' ? 'notSubscribed' : 'unsubscribed' } });}
-  if (method === 'fixture/stats') return send({ id, result: { initializeParams,projectCreates,projectLists,lastMetadata,lastSettings,forks, lastFork, turnStarts, interrupts, lastTurn, modelLists, lastThread, lastResume, itemLists, threadReads, turnLists, fullTurnLists, headerTurnLists, resumes, unsubscribes } });
+  if (method === 'fixture/stats') return send({ id, result: { initializeParams,projectCreates,projectLists,lastMetadata,lastSettings,forks, lastFork, turnStarts, interrupts, lastTurn, modelLists, lastThread, lastResume, itemLists, threadReads, turnLists, fullTurnLists, headerTurnLists, resumes, unsubscribes,...(workspaceFixture&&{workspaceMoves}) } });
   send({ id, error: { code: -32601, message: `unknown ${method}` } });
 });

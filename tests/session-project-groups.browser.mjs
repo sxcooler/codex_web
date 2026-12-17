@@ -3,6 +3,7 @@ import {mkdir} from 'node:fs/promises';
 import {createServer} from 'vite';
 import viteConfig from '../vite.config.ts';
 import {chromium} from 'playwright';
+import {withSessionFilters} from './fixtures/sidebar-controls.mjs';
 
 await mkdir('.local',{recursive:true});
 const desktopRoot='C:/Users/fixture/Documents/Codex',desktop={originator:'Codex Desktop',projectId:null,gitInfo:null};
@@ -32,7 +33,7 @@ try{
    await page.route('**/api/**',async route=>{
     const url=new URL(route.request().url()),path=url.pathname;let data={};
     if(path==='/api/auth/session')data={authenticated:true,csrfToken:'fixture'};
-    else if(path==='/api/project-catalog')data={state:'ready',projects:[{id:'native-web',name:'codex_web',roots:[{path:'C:/work/codex_web'}]}],workspaces:[]};
+    else if(path==='/api/project-catalog')data={state:'ready',projects:[{id:'native-web',name:'codex_web',roots:[{path:'C:/work/codex_web',workspaceId:'web',available:true}]}],workspaces:[{workspaceId:'web',nativeProjectId:'native-web',status:'synced'}]};
     else if(path==='/api/projects'||path==='/api/projects/refresh'){if(path.endsWith('/refresh'))refreshes++;data={projects:[{id:'known',name:'Known',path:'C:/work/Known'},{id:'ai',name:'sample-project',path:'C:/work/sample-project'},{id:'web',name:'codex_web',path:'C:/work/codex_web'}],workRoot:'C:/work',desktopProjectlessRoot:desktopRoot};}
     else if(path==='/api/sessions'){reads.push(path);data={data:rows,nextCursor:null};}
     else if(path==='/api/account/usage')data={accountId:null,updatedAt:Date.now(),rateLimits:null,resetSupported:false};
@@ -44,8 +45,10 @@ try{
    if(width<=1280)await page.getByRole('button',{name:'展开左侧栏',exact:true}).click();
    const sidebar=page.getByRole('complementary',{name:'左侧栏'});
    await sidebar.locator('.session-link').last().waitFor();assert.equal(await sidebar.locator('.session-link').count(),10);
-   assert.equal(await sidebar.getByRole('combobox',{name:'会话分组方式'}).inputValue(),'project');
-   assert.deepEqual(await sidebar.getByRole('combobox',{name:'会话分组方式'}).locator('option').evaluateAll(options=>options.map(option=>option.value)),['project','flat']);
+   await withSessionFilters(page,async filters=>{
+    assert.equal(await filters.getByRole('combobox',{name:'会话分组方式'}).inputValue(),'project');
+    assert.deepEqual(await filters.getByRole('combobox',{name:'会话分组方式'}).locator('option').evaluateAll(options=>options.map(option=>option.value)),['project','flat']);
+   });
    await page.getByRole('heading',{name:'无项目',exact:true}).waitFor();
    assert.deepEqual(await sidebar.locator('.session-group h3').allTextContents(),['Known','无项目','External','git-task','sample-project','codex_web']);
    const ai=sidebar.locator('.session-group').filter({has:page.getByRole('heading',{name:'sample-project',exact:true})});assert.deepEqual(await ai.locator('.session-link').allTextContents(),['poemap随机录像验证与后续工作','Ponytail 历史会话']);assert.equal(await sidebar.getByRole('heading',{name:'502',exact:true}).count(),0);
@@ -57,10 +60,10 @@ try{
    await page.waitForFunction(()=>document.querySelector('[aria-label="刷新项目"]')?.textContent==='刷新');
    if(width<=1280)await page.getByRole('button',{name:'展开左侧栏',exact:true}).click();
    assert.deepEqual(await sidebar.locator('.session-group h3').allTextContents(),['Known','无项目','External','git-task','sample-project','codex_web']);
-   await none.locator(':scope > summary').click();assert.equal(await none.locator(':scope > summary').getAttribute('aria-expanded'),'false');
+   await none.locator('.project-session-toggle').click();assert.equal(await none.locator('.project-session-toggle').getAttribute('aria-expanded'),'false');
    await page.reload();if(width<=1280)await page.getByRole('button',{name:'展开左侧栏',exact:true}).click();
-   await page.getByRole('heading',{name:'无项目',exact:true}).waitFor();assert.equal(await none.locator(':scope > summary').getAttribute('aria-expanded'),'false');
-   await none.locator(':scope > summary').click();assert.equal(await none.locator('.session-link').count(),3);
+   await page.getByRole('heading',{name:'无项目',exact:true}).waitFor();assert.equal(await none.locator('.project-session-toggle').getAttribute('aria-expanded'),'false');
+   await none.locator('.project-session-toggle').click();assert.equal(await none.locator('.session-link').count(),3);
    await page.screenshot({path:`.local/session-project-groups-${width}.png`});
    console.log(JSON.stringify({width,headings:await sidebar.locator('.session-group h3').allTextContents(),noProjectCount:3,registeredAliases:2,refreshRootRetained:true,foldReloadRetained:true}));
   }finally{await context.close();}

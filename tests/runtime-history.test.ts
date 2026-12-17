@@ -2,6 +2,17 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Runtime } from '../src/codex/runtime.ts';
 
+test('recent snapshots identify an unfinished turn outside the reading window',async t=>{
+  const {runtime}=setup(t);
+  const turns=['old','middle','later','current'].map((id,index)=>({id,status:index===0||index===3?'inProgress':'completed',items:[]}));
+  t.mock.method(runtime as any,'readThread',async()=>({id:'thread',status:{type:'active'},turns:structuredClone(turns)}));
+  const snapshot=await runtime.snapshot('thread',{window:true});
+  assert.deepEqual(snapshot.thread.turns.map((turn:any)=>turn.id),['middle','later','current']);
+  assert.equal(snapshot.unfinishedEarlierTurnId,'old');
+  turns[0].status='interrupted';
+  assert.equal((await runtime.snapshot('thread',{window:true})).unfinishedEarlierTurnId,undefined);
+});
+
 test('browser history and SSE omit inline image bytes while native history stays intact',async t=>{
   const {runtime}=setup(t),data='a'.repeat(1_000_000),url='data:image/png;base64,'+data;
   const items=[

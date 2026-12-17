@@ -1,0 +1,33 @@
+.attachments .attachment-preview-trigger {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-inline-size: 0;
+  min-block-size: 32px;
+  padding: 4px 6px;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  background: transparent;
+  border-color: transparent;
+}
+.attachments .attachment-preview-trigger:hover { background: #283137; }
+.attachments li[data-draft-attachment] > :is(button, div) { min-inline-size: 32px; min-block-size: 32px; }
+.attachment-preview-trigger img { flex: none; }
+.attachment-preview .preview-copy { display: none; }
+.attachment-preview-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.attachment-preview-position { flex: none; }
+.attachment-preview .attachment-preview-body { min-block-size: 0; overflow: auto; font-size: 14px; }
+.attachment-preview .attachment-preview-body > pre { width: auto; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.attachments .attachment-preview-image,
+.attachment-preview-body video { display: block; margin: 0 auto; max-inline-size: 100%; max-block-size: 65dvh; object-fit: contain; }
+.attachment-preview-body video { inline-size: 100%; min-block-size: min(180px, 50dvh); }
+.attachments .attachment-preview-image[data-zoomed="true"] { max-inline-size: none; max-block-size: none; margin-inline: 0; }
+.attachment-preview-body iframe { display: block; inline-size: 100%; block-size: 68dvh; border: 0; }
+@media (max-width: 680px), (pointer: coarse) {
+  .attachments li[data-draft-attachment] > button,
+  .attachment-preview-actions button,
+  .attachment-preview-actions a { min-inline-size: 44px; min-block-size: 44px; }
+  .attachment-preview-actions a { display: inline-flex; align-items: center; }
+}

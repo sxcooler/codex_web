@@ -11,7 +11,7 @@ export function safePath(path:string){
 }
 export function appFile(path:string){
   safePath(path);
-  return /^(src\/(server|codex)\/|src\/projects\.ts$|dist\/|docs\/|scripts\/)/.test(path)||/^(package(?:-lock)?\.json|README(?:_EN)?\.md|THIRD-PARTY-NOTICES\.txt|(?:Start|Stop|Status|Update)\.(?:cmd|sh))$/.test(path);
+  return /^(src\/(server|codex|adapters|shared|orchestration)\/|src\/(?:projects|harness)\.ts$|dist\/|docs\/|scripts\/)/.test(path)||/^(package(?:-lock)?\.json|README(?:_EN)?\.md|THIRD-PARTY-NOTICES\.txt|(?:Start|Stop|Status|Update)\.(?:cmd|sh))$/.test(path);
 }
 export function validateManifest(value:any):Manifest{
   if(!value||!['win32-x64','linux-x64'].includes(value.platform)||!/^\d+\.\d+\.\d+$/.test(value.nodeVersion)||!(/^[a-f0-9]{40}$/.test(value.sourceCommit))||!Array.isArray(value.files)||value.files.length>50000||value.schemaVersion!==undefined&&value.schemaVersion!==2)throw Error('Invalid portable manifest');

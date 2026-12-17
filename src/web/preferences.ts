@@ -32,6 +32,6 @@ export function writeSendShortcut(value:SendShortcut):boolean{
   if(value!=='enter'&&value!=='mod-enter')return false;
   try{localStorage.setItem(key,value);return localStorage.getItem(key)===value;}catch{return false;}
 }
-export function shouldSubmit(event:{key:string;shiftKey:boolean;ctrlKey:boolean;metaKey:boolean;isComposing?:boolean;keyCode?:number},{mobile,shortcut}:{mobile:boolean;shortcut:SendShortcut}):boolean{
-  return !mobile&&event.key==='Enter'&&!event.shiftKey&&!event.isComposing&&event.keyCode!==229&&(shortcut==='enter'||event.ctrlKey||event.metaKey);
+export function shouldSubmit(event:{key:string;shiftKey:boolean;ctrlKey:boolean;metaKey:boolean;isComposing?:boolean;keyCode?:number},{mobile,shortcut}:{mobile:boolean;shortcut?:SendShortcut}):boolean{
+  return !mobile&&event.key==='Enter'&&!event.shiftKey&&!event.isComposing&&event.keyCode!==229&&((shortcut??readSendShortcut())==='enter'||event.ctrlKey||event.metaKey);
 }

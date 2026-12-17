@@ -1,0 +1,188 @@
+.harness-session-context {display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; flex-shrink: 0; padding: 4px 16px; border-bottom: 1px solid #30363b; color: #a3afb8; font-size: 13px}
+.harness-session-context a {display: inline-flex; align-items: center; min-height: 36px}
+
+.harness {
+  width: 100%;
+  max-width: 1480px;
+  min-width: 0;
+  margin: 0 auto;
+  padding: 28px clamp(16px, 3vw, 46px) 48px;
+  overflow-wrap: anywhere;
+}
+.harness-header, .harness-toolbar, .harness-section-heading, .harness-detail-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.harness h1, .harness h2, .harness h3, .harness h4, .harness h5 {margin: 0; line-height: 1.4}
+.harness h4 {font-size: 14px}
+.harness h5 {font-size: 13px}
+.harness-project-select {width: min(100%, 280px)}
+.harness label {display: grid; gap: 7px; margin: 0; min-width: 0}
+.harness input, .harness select, .harness textarea {margin: 0; min-width: 0}
+.harness textarea, .harness input {font-size: 16px}
+.harness-toolbar {padding-bottom: 12px; margin-top: 6px}
+.harness-controls {display: flex; flex-wrap: wrap; align-items: center; gap: 8px}
+.harness-controls button {min-height: 36px}
+.harness .connection {white-space: normal}
+.harness .harness-project-path {margin: 0}
+.harness p {margin: 0}
+.harness .notice {margin: 12px 0 0}
+.harness-command-status {margin: 0 0 16px}
+
+.harness-section, .harness-task-detail {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  margin-top: 16px;
+  padding: 16px;
+  border: 1px solid #30363b;
+  border-radius: 8px;
+  background: #171d21;
+}
+.harness-task-detail {background: #14191d}
+.harness-task-detail>.harness-section {margin-top: 0}
+.harness-detail-heading {justify-content: flex-start}
+.harness-detail-heading h2 {scroll-margin-block: 12px}
+.harness-inbox-list, .harness-lane ul, .harness-findings, .harness-run-tree {display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; min-width: 0}
+.harness-inbox-list {grid-template-columns: repeat(auto-fit, minmax(min(100%, 305px), 1fr))}
+.harness-board-lanes {display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr))}
+.harness-lane {padding: 12px; min-width: 0; background: #13181c; border: 1px solid #30363b; border-radius: 6px}
+.harness-lane h3 {margin-bottom: 10px}
+.harness-task-link {
+  display: grid;
+  justify-items: start;
+  gap: 5px;
+  height: 100%;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid #354047;
+  border-radius: 6px;
+  color: #e7ecef;
+  background: #1d2429;
+  text-decoration: none;
+}
+.harness-task-link:hover, .harness-task-link[aria-current=page] {border-color: #629a82; background: #222f2b}
+.harness-card-heading {display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 6px; width: 100%}
+.harness-card-project {color:#d1efdf}
+.harness-overview-gaps {display:grid;gap:6px;list-style:none;margin:0;padding:10px 12px;border:1px solid #6f5836;border-radius:6px;background:#30271b;color:#f1d39e;font-size:13px}
+.harness-overview-gaps li {display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px 12px}
+.conversation-attention-items {display:grid;gap:8px;list-style:none;margin:0;padding:2px 0}
+.conversation-attention-items li {display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 12px;padding:8px 12px;border:1px solid var(--line,#30363b);border-radius:6px}
+.conversation-attention-items li p {margin:2px 0 0;overflow-wrap:anywhere}
+.conversation-attention-items a {display:flex;align-items:center;min-height:44px;max-width:100%;overflow-wrap:anywhere}
+.harness-board .harness-controls button[aria-disabled=true] {opacity:.55;cursor:wait}
+.harness-chip {display: inline-block; padding: 1px 7px; border: 1px solid #39434a; border-radius: 6px; background: #22282d; color: #d7e0e5; font-size: 12px; font-weight: 500; line-height: 1.55}
+.harness-chip[data-tone=warning] {border-color: #6f5836; background: #30271b; color: #f1d39e}
+.harness-chip[data-tone=success] {border-color: #416151; background: #192821; color: #a3e2c4}
+
+.harness-form {max-width: 840px; min-width: 0}
+.harness-form fieldset {display: grid; gap: 12px; margin: 0; padding: 0; border: 0; min-width: 0}
+.harness-form fieldset.harness-finding-form {padding: 12px; border: 1px solid #39434a; border-radius: 6px}
+.harness-form fieldset > button, .harness-form fieldset fieldset > button {justify-self: start}
+.harness-form .harness-form-submit {margin-top: 10px}
+.harness-form .harness-two-fields {display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr)); gap: 8px}
+.harness-agent-options > div {display: grid; gap: 12px}
+.harness-agent-options .turn-options {max-width: 100%}
+.harness-execution-summary {margin: 0; padding-inline-start: 20px}
+.harness-decisions label {max-width: 840px}
+.harness-decisions .harness-reason {margin: 0}
+.harness-decisions > a {justify-self: start}
+.harness-handoff > div {display: grid; gap: 12px; justify-items: start}
+.harness-handoff label {width: 100%}
+.harness-origin {justify-self: start}
+
+.harness-columns, .harness-topology-grid {display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start}
+.harness-columns > div, .harness-run-inspector {min-width: 0}
+.harness-comparison {display: grid; gap: 12px; min-width: 0}
+.harness-columns h4, .harness-run-inspector h4 {margin-bottom: 8px}
+.harness-findings li {min-width: 0; border: 1px solid #39434a; border-radius: 6px; padding: 12px; background: #191f24}
+.harness-findings h5 {display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px}
+.harness-metadata {display: grid; grid-template-columns: minmax(74px, 30%) minmax(0, 1fr); align-items: start; gap: 6px 8px; font-size: 13px; margin: 8px 0}
+.harness-metadata dt {color: #a3afb8}
+.harness-metadata dd {margin: 0; min-width: 0; white-space: pre-wrap}
+.harness pre {max-height: 380px; min-width: 0; margin: 6px 0 0; padding: 12px; overscroll-behavior: contain}
+.harness details > summary {padding-block: 8px}
+.harness .harness-diff {overflow: auto; max-height: 380px; border: 1px solid #39434a; border-radius: 6px; padding: 4px}
+.harness .harness-patch {white-space: pre; overflow-wrap: normal}
+.harness .harness-diff-base {margin-top: 8px}
+.harness-files {margin: 6px 0; padding-inline-start: 20px}
+
+.harness-topology-grid {grid-template-columns: minmax(0, 2fr) minmax(0, 3fr)}
+.harness-zoom-controls button {min-width: 36px; padding-inline: 9px}
+.harness-zoom-controls output {min-width: 40px; text-align: center; font-size: 13px; font-variant-numeric: tabular-nums}
+.harness-topology-viewport {min-width: 0; max-height: 620px; overflow: auto; overscroll-behavior: contain; padding: 6px}
+.harness-topology-link {display: flex; justify-content: space-between; align-items: start; gap: 6px; width: 100%; padding: 9px 12px; min-height: 44px; border: 1px solid #39434a; border-radius: 6px; color: #d1efdf; background: #1d2429; text-align: start}
+.harness-topology-link:hover, .harness-topology-link[aria-pressed=true] {background: #222f2b}
+.harness-topology-link small {display: block; color: #a3afb8}
+.harness-topology-related {display: grid; gap: 6px; list-style: none; padding: 0; margin: 8px 0 0 10px}
+.harness-fork-edge, .harness-subagent-edge {position: relative; padding-left: 16px; border-left: 1px dashed #82d9b4}
+.harness-subagent-edge {border-left-style: dotted; border-left-color: #8b969e}
+.harness-fork-edge::before, .harness-subagent-edge::before {content: ''; position: absolute; left: 0; top: 21px; width: 12px; border-top: 1px dashed #82d9b4}
+.harness-subagent-edge::before {border-top-style: dotted; border-top-color: #8b969e}
+.harness-fork-source {padding-bottom: 18px; margin-bottom: 6px; position: relative}
+.harness-fork-source::after {content: ''; position: absolute; left: 12px; bottom: 0; height: 14px; border-left: 1px dashed #82d9b4}
+.harness-run-tree > li > .harness-run-tree {margin-top: 20px; position: relative}
+.harness-run-tree > li > .harness-run-tree::before {
+  content: '↓';
+  position: absolute;
+  top: -21px;
+  inset-inline-start: 12px;
+  color: #82d9b4;
+  font-size: 14px;
+}
+.harness-run-tree > li > .harness-run-tree[data-branch=true] {padding-left: 16px; border-left: 1px solid #426353}
+.harness-run-tree > li > .harness-run-tree[data-branch=true] > li {position: relative}
+.harness-run-tree > li > .harness-run-tree[data-branch=true] > li::before {content: ''; position: absolute; inset-inline-start: -16px; top: 21px; width: 13px; border-top: 1px solid #426353}
+.harness-run-node {width: 100%; display: flex; align-items: start; flex-wrap: wrap; justify-content: space-between; gap: 6px; text-align: start; padding: 9px 12px; min-height: 44px; overflow-wrap: anywhere}
+.harness-run-node[aria-pressed=true] {border-color: #629a82; background: #222f2b}
+.harness-run-node small {display: block; margin-top: 3px; color: #a3afb8}
+.harness-run-inspector {padding: 12px; border: 1px solid #39434a; border-radius: 6px; background: #14191d}
+.harness-run-inspector h5 {margin-top: 12px}
+.harness-receipt {white-space: pre-wrap}
+.harness-inbox-card {min-width: 0; border: 1px solid #354047; border-radius: 6px; background: #1d2429}
+.harness-inbox-card .harness-task-link {height: auto; border-color: transparent}
+.harness-inbox-evidence {display: grid; gap: 8px; padding: 0 12px 12px; font-size: 13px}
+.harness-inbox-evidence > p {margin: 0; white-space: pre-wrap}
+.harness-inbox-evidence > a {justify-self: start}
+.harness-coverage {margin-bottom: 12px}
+.harness-coverage h3 {margin: 0}
+.harness-coverage ul {display: grid; grid-template-columns: repeat(auto-fit,minmax(min(215px,100%),1fr)); gap: 8px; list-style: none; margin: 8px 0 0; padding: 0}
+.harness-coverage li {display: grid; gap: 3px; padding: 8px 10px; border: 1px solid #354047; border-radius: 6px}
+.harness-coverage .notice {margin: 8px 0 0}
+.harness-canvas-picker {display: flex; flex-wrap: wrap; align-items: end; gap: 8px}
+.harness-canvas-picker > label {width: min(100%,260px); margin: 0}
+.harness-canvas-picker button {min-height: 45px}
+.harness-canvas-form {margin: 12px 0 0; padding: 12px; border: 1px solid #39434a; border-radius: 6px}
+.harness-form fieldset.harness-canvas-tasks {max-height: 230px; overflow: auto; padding: 0 4px 4px}
+.harness-canvas-tasks legend {margin: 0 0 7px}
+.harness-canvas-tasks label {display: flex; align-items: baseline; gap: 8px; margin: 0}
+.harness-canvas-tasks input {width: auto; margin: 0}
+.harness-run-tree > li > .harness-run-tree[data-edge=fork]::before {content: ''; top: -17px; height: 14px; border-left: 1px dashed #82d9b4}
+.harness-run-tree > li > .harness-run-tree[data-branch=true] > li[data-edge=fork]::before {border-top-style: dashed; border-color: #82d9b4}
+.harness-native-run {border-top: 1px solid #30363b; margin-top: 12px}
+.harness-native-run p {margin: 6px 0}
+.harness-native-messages {display: grid; gap: 12px; list-style: none; margin: 0; padding: 0}
+.harness-native-messages > li {border-left: 1px solid #39434a; padding-left: 10px}
+.harness-gateway-audit {display: grid; gap: 6px; list-style: none; padding: 0; margin: 0 0 8px}
+.harness-gateway-audit li {border-bottom: 1px solid #39434a; padding: 6px 0; overflow-wrap: anywhere}
+.harness-gateway-audit p {margin: 3px 0 0}
+
+@media(max-width: 820px) {
+  .harness-columns, .harness-topology-grid {grid-template-columns: minmax(0, 1fr)}
+}
+@media(max-width: 680px) {
+  .harness-session-context a {min-height: 44px}
+  .harness {padding: 18px 16px 36px}
+  .harness-project-select {width: 100%}
+  .harness-section, .harness-task-detail {padding: 12px}
+  .harness-controls {gap: 6px}
+  .harness-canvas-picker {gap: 6px}
+  .harness-inbox-evidence > a {display: inline-flex; align-items: center; min-height: 44px}
+  .harness-form .harness-agent-options .harness-two-fields {gap: 6px}
+  .harness button, .harness select {min-height: 44px}
+  .harness-zoom-controls button {min-width: 44px}
+  .harness .harness-board-lanes {grid-template-columns: minmax(0, 1fr)}
+}

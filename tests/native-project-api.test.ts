@@ -1,25 +1,35 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,mkdir,rm} from 'node:fs/promises';
+import {mkdtemp,mkdir,rm,readFile,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {setTimeout as delay} from 'node:timers/promises';
 import Fastify from 'fastify';
 import {Runtime} from '../src/codex/runtime.ts';
 import {Projects} from '../src/projects.ts';
 import {registerApi} from '../src/server/api.ts';
 import {MetadataStore} from '../src/server/metadata.ts';
+import {sha256} from '../src/shared/knowledge.ts';
+import type {ProjectMemorySnapshot,ProjectMemorySnapshotReader} from '../src/shared/project-memory.ts';
 
-async function fixture(t:any,mode='normal'){
+async function fixture(t:any,mode='normal',projectMemorySnapshot?:ProjectMemorySnapshotReader){
   const dir=await mkdtemp(join(tmpdir(),'native-project-')),root=join(dir,'work');await mkdir(root);await mkdir(join(root,'one'));await mkdir(join(root,'two'));
-  const runtime=new Runtime({executable:process.execPath,args:[fileURLToPath(new URL('./fixtures/runtime-server.mjs',import.meta.url)),mode],cwd:dir,idleMs:60_000});
-  const projects=new Projects(root),workspaces=await projects.list(),app=Fastify();
-  app.setErrorHandler((error:any,_request,reply)=>reply.code(error.statusCode??500).send({error:error.message,code:error.code,partial:error.partial}));
-  registerApi(app,{dataDir:dir,runtime,projects,authenticated:()=>()=>true});runtime.setViewerCount(1); // This HTTP fixture represents a visible client.
+  const projects=new Projects(root),workspaces=await projects.list();
+  let runtime:Runtime,app:ReturnType<typeof Fastify>,api:ReturnType<typeof registerApi>;
+  const start=()=>{
+    runtime=new Runtime({executable:process.execPath,args:[fileURLToPath(new URL('./fixtures/runtime-server.mjs',import.meta.url)),mode],cwd:dir,idleMs:60_000});
+    app=Fastify();
+    app.setErrorHandler((error:any,_request,reply)=>reply.code(error.statusCode??500).send({error:error.message,code:error.code,partial:error.partial}));
+    api=registerApi(app,{dataDir:dir,runtime,projects,authenticated:()=>()=>true,projectMemorySnapshot});
+    runtime.setViewerCount(1);
+  };
+  start();
   t.after(async()=>{await app.close();await rm(dir,{recursive:true,force:true});});
   const rpc=async(method:string,params:any={})=>(await (runtime as any).getServer()).request(method,params);
   const post=(url:string,payload:any)=>app.inject({method:'POST',url,payload});
-  return {runtime,app,projects,workspaces,rpc,post,root,metadataPath:join(dir,'metadata.sqlite')};
+  return {get runtime(){return runtime;},get app(){return app;},get api(){return api;},
+    restart:async()=>{await app.close();start();},projects,workspaces,rpc,post,root,metadataPath:join(dir,'metadata.sqlite')};
 }
 test('catalog startup, read-only GET, legacy/new client identities and projectless creation',async t=>{
   const f=await fixture(t);await f.app.ready();await f.post('/api/projects/refresh',{});
@@ -51,13 +61,14 @@ test('foreground project refresh upgrades directory-based history, including arc
  for(const [id,cwd] of [['legacy-web',f.root+'/dated/502'],['legacy-vscode',f.workspaces[1].path],['legacy-archive',f.workspaces[0].path],['internal',f.workspaces[0].path],['temporary',f.workspaces[0].path]])await f.rpc('fixture/native-thread',{threadId:id,status:{type:'notLoaded'},thread:{cwd,projectId:null,...(id==='internal'?{parentThreadId:'parent'}:{}),...(id==='temporary'?{ephemeral:true}:{})}});
  store.save('legacy-web',f.workspaces[0].path,'Legacy title');store.update('legacy-web',{favorite:true,hidden:true});const saved=store.get('legacy-web');
  await f.rpc('thread/archive',{threadId:'legacy-archive'});
- const ids=['legacy-web','legacy-vscode','legacy-archive'],read=(id:string)=>f.rpc('thread/read',{threadId:id,includeTurns:false});
+ const ids=['legacy-vscode','legacy-archive'],read=(id:string)=>f.rpc('thread/read',{threadId:id,includeTurns:false});
  const before=await Promise.all(ids.map(read));await f.app.inject({method:'POST',url:'/api/projects/refresh',payload:{}});
  let current:any[]=[];const deadline=Date.now()+5000;
  do{current=await Promise.all(ids.map(read));if(current.every(row=>row.thread.projectId))break;await new Promise(r=>setTimeout(r,20));}while(Date.now()<deadline);
  assert.ok(current.every(row=>typeof row.thread.projectId==='string'),'Foreground refresh fills all eligible legacy memberships');
  const catalog=(await f.app.inject('/api/project-catalog')).json();
- for(let i=0;i<ids.length;i++){const expected=catalog.workspaces.find((row:any)=>row.workspaceId===f.workspaces[i===1?1:0].id).nativeProjectId;assert.equal(current[i].thread.projectId,expected);assert.equal(current[i].thread.cwd,before[i].thread.cwd);assert.equal(current[i].thread.name,before[i].thread.name);}
+ for(let i=0;i<ids.length;i++){const expected=catalog.workspaces.find((row:any)=>row.workspaceId===f.workspaces[1-i].id).nativeProjectId;assert.equal(current[i].thread.projectId,expected);assert.equal(current[i].thread.cwd,before[i].thread.cwd);assert.equal(current[i].thread.name,before[i].thread.name);}
+ assert.equal((await read('legacy-web')).thread.projectId,null,'Unverified Web project metadata cannot change native project ownership');
  assert.deepEqual(store.get('legacy-web'),saved);assert.equal((await read('internal')).thread.projectId,null);assert.equal((await read('temporary')).thread.projectId,null);
  assert.ok((await f.runtime.list(undefined,true)).data.some(row=>row.id==='legacy-archive'));
  const stats=await f.rpc('fixture/stats');assert.equal(stats.turnStarts,0);assert.equal(stats.resumes,0);assert.equal(stats.fullTurnLists,0);
@@ -77,6 +88,245 @@ test('cwd selection uses current project roots, changes only cwd, rejects outsid
   const blank=(await f.post('/api/sessions',{clientRequestId:'blank-cwd'})).json();assert.equal((await f.post('/api/sessions/'+blank.threadId+'/cwd',{workspaceId:f.workspaces[0].id})).statusCode,409);
   (f.runtime as any).state(id).externalWriter=true;assert.equal((await f.post('/api/sessions/'+id+'/cwd',{workspaceId:f.workspaces[0].id})).statusCode,409);
 });
+
+test('a verified legacy cwd move updates the canonical conversation and fences earlier requests',async t=>{
+  const f=await fixture(t,'workspace-move');await f.post('/api/projects/refresh',{});
+  const [previous,destination]=f.workspaces;
+  const created=await f.post('/api/sessions',{projectId:previous.id,clientRequestId:'verified-cwd-create'});
+  assert.equal(created.statusCode,200,created.body);
+  const {threadId,conversationId}=created.json(),native='/api/sessions/'+threadId,canonical='/api/conversations/'+conversationId;
+  const timeline=()=>f.app.inject(canonical+'/timeline');
+  const initial=(await timeline()).json();
+  assert.equal(initial.projectId,previous.id);
+  assert.equal(initial.managed,false);
+  const lookup='/api/conversations/'+conversationId;
+  const flags=await f.app.inject(lookup+'/management');
+  assert.equal((await f.post(lookup+'/management',{field:'favorite',value:true,expectedVersion:flags.json().management.version,clientRequestId:'move-favorite'})).statusCode,200);
+  const nativeProjectId=(await f.rpc('fixture/stats')).lastThread.projectId;
+  await f.rpc('fixture/projects',{data:[{id:nativeProjectId,name:'Two roots',roots:f.workspaces.map(p=>({path:p.path}))}]});
+  await writeFile(join(previous.path,'note.txt'),'old workspace');
+  await writeFile(join(destination.path,'note.txt'),'new workspace');
+  const file=(workspaceId:string)=>f.post(native+'/files/create',{workspaceId,directory:'',name:'from-editor.txt',type:'file'});
+  const moved=await f.post(native+'/cwd',{workspaceId:destination.id});
+  assert.equal(moved.statusCode,200,moved.body);
+  assert.deepEqual((await f.post(native+'/cwd',{workspaceId:destination.id})).json(),moved.json());
+  assert.equal((await f.rpc('fixture/stats')).workspaceMoves,1);
+  const current=(await timeline()).json();
+  assert.equal(current.conversationId,conversationId);
+  assert.equal(current.projectId,destination.id);
+  assert.ok(current.version>initial.version);
+  assert.equal(current.canSend,true,current.blockReason);
+  const alias=await f.app.inject('/api/conversation-aliases/native/'+threadId);
+  assert.equal(alias.statusCode,200,alias.body);
+  assert.equal(alias.json().conversationId,conversationId);
+  const grouped=(await f.app.inject('/api/sessions?directory=true')).json().data.find((row:any)=>row.conversationId===conversationId);
+  assert.equal(grouped.workspaceId,destination.id);
+  assert.equal(grouped.management.favorite,true);
+  assert.equal((await file(previous.id)).statusCode,409);
+  assert.equal((await file(destination.id)).statusCode,200);
+  const currentFile=await f.app.inject(native+'/files/content?path=note.txt');
+  assert.match(currentFile.body,/new workspace/);
+  assert.doesNotMatch(currentFile.body,/old workspace/);
+  const command={agentId:'codex',text:'early-complete',clientRequestId:'verified-next-round',expectedVersion:initial.version};
+  const stale=await f.post(canonical+'/messages',command);
+  assert.equal(stale.statusCode,409,stale.body);
+  assert.equal(stale.json().code,'CONVERSATION_VERSION_CONFLICT');
+  assert.equal((await f.rpc('fixture/stats')).turnStarts,0);
+  const next={...command,expectedVersion:current.version};
+  assert.equal((await f.post(canonical+'/messages',next)).statusCode,200);
+  const deadline=Date.now()+5000;
+  let final:any;
+  do{
+    final=(await timeline()).json();
+    if(final.turns?.at(-1)?.status==='completed')break;
+    await new Promise(resolve=>setTimeout(resolve,25));
+  }while(Date.now()<deadline);
+  assert.equal(final.turns.at(-1).status,'completed',JSON.stringify(final));
+  assert.equal((await f.post(canonical+'/messages',next)).statusCode,200);
+  const stats=await f.rpc('fixture/stats');
+  assert.equal(stats.turnStarts,1);
+  assert.equal(stats.lastResume.threadId,threadId);
+  assert.deepEqual(stats.lastTurn.sandboxPolicy.writableRoots,[destination.path]);
+  assert.equal((await f.post(native+'/cwd',{workspaceId:previous.id})).statusCode,409);
+  assert.equal(await readFile(join(previous.path,'note.txt'),'utf8'),'old workspace');
+});
+
+async function movableConversation(t:any,mode='workspace-move',memory?:ProjectMemorySnapshotReader,prompt?:string){
+  const f=await fixture(t,mode,memory);await f.post('/api/projects/refresh',{});
+  const [previous,destination]=f.workspaces;
+  const created=await f.post('/api/sessions',{projectId:previous.id,clientRequestId:'fixture-workspace-move',prompt});
+  assert.equal(created.statusCode,200,created.body);
+  const {threadId,conversationId}=created.json(),native='/api/sessions/'+threadId,canonical='/api/conversations/'+conversationId;
+  const nativeProjectId=(await f.rpc('fixture/stats')).lastThread.projectId;
+  await f.rpc('fixture/projects',{data:[{id:nativeProjectId,name:'Two roots',roots:f.workspaces.map(p=>({path:p.path}))}]});
+  const timeline=()=>f.app.inject(canonical+'/timeline');
+  const move=()=>f.post(native+'/cwd',{workspaceId:destination.id});
+  const send=(expectedVersion:number,clientRequestId='workspace-next-request')=>f.post(canonical+'/messages',{
+    agentId:'codex',text:'early-complete',clientRequestId,expectedVersion,
+  });
+  return {f,previous,destination,threadId,conversationId,native,canonical,nativeProjectId,move,send,timeline};
+}
+
+test('workspace changes serialize old legacy and canonical commands with the same conversation',async t=>{
+  const x=await movableConversation(t);
+  const initial=(await x.timeline()).json();
+  await x.f.rpc('fixture/workspace-move',{mode:'hold'});
+  const moving=x.move();
+  for(let i=0;i<120&&(await x.f.rpc('fixture/stats')).workspaceMoves!==1;i++)await delay(15);
+  assert.equal((await x.f.rpc('fixture/stats')).workspaceMoves,1);
+  const oldOpen=x.f.post(x.native+'/open',{});
+  const oldRaw=x.f.post(x.native+'/messages',{text:'old workspace request',clientRequestId:'old-raw-workspace'});
+  const oldFile=x.f.post(x.native+'/files/create',{workspaceId:x.previous.id,directory:'',name:'queued.txt',type:'file'});
+  const oldRead=x.f.app.inject(x.native+'/files/content?path=note.txt');
+  const oldVersion=x.send(initial.version);
+  await delay(50);
+  assert.equal((await x.f.rpc('fixture/stats')).turnStarts,0);
+  await x.f.rpc('fixture/workspace-move-finish');
+  assert.equal((await moving).statusCode,200);
+  for(const pending of [oldOpen,oldRaw,oldFile,oldRead]){
+    const rejected=await pending;
+    assert.equal(rejected.statusCode,409,rejected.body);
+    assert.equal(rejected.json().code,'CONVERSATION_WORKSPACE_CHANGED');
+  }
+  assert.equal((await oldVersion).json().code,'CONVERSATION_VERSION_CONFLICT');
+  assert.equal((await x.f.rpc('fixture/stats')).turnStarts,0);
+});
+
+test('a lost native cwd write receipt is reconciled after a cold Web restart without resending',async t=>{
+  const x=await movableConversation(t);
+  const before=(await x.timeline()).json();
+  assert.equal(before.bindings[0].identity,'verified');
+  await x.f.rpc('fixture/workspace-move',{mode:'lose-receipt'});
+  const missing=await x.move();
+  assert.ok(missing.statusCode>=500,missing.body);
+  await x.f.restart();
+  await x.f.rpc('fixture/workspace-account',{userId:'another-workspace-fixture-user'});
+  const wrong=await x.timeline();
+  assert.equal(wrong.statusCode,409,wrong.body);
+  assert.equal(wrong.json().code,'CONVERSATION_BINDING_CHANGED');
+  const wrongFiles=await x.f.app.inject(x.native+'/files/content?path=note.txt');
+  assert.equal(wrongFiles.statusCode,409,wrongFiles.body);
+  assert.equal(wrongFiles.json().code,'CONVERSATION_BINDING_CHANGED');
+  const wrongAlias=await x.f.app.inject('/api/conversation-aliases/native/'+x.threadId);
+  assert.equal(wrongAlias.statusCode,409,wrongAlias.body);
+  assert.equal(wrongAlias.json().code,'CONVERSATION_BINDING_CHANGED');
+  await x.f.rpc('fixture/workspace-account',{userId:'workspace-fixture-user'});
+  const next=await x.timeline();
+  assert.equal(next.statusCode,200,next.body);
+  assert.equal(next.json().projectId,x.destination.id);
+  assert.ok(next.json().version>before.version);
+  assert.equal(next.json().canSend,true,next.body);
+  assert.equal((await x.move()).statusCode,200);
+  assert.equal((await x.f.rpc('fixture/stats')).workspaceMoves,1);
+  assert.equal((await x.send(before.version)).json().code,'CONVERSATION_VERSION_CONFLICT');
+  assert.equal((await x.send(next.json().version)).statusCode,200);
+  for(let i=0;i<120&&(await x.f.rpc('fixture/stats')).turnStarts===0;i++)await delay(15);
+  const stats=await x.f.rpc('fixture/stats');
+  assert.equal(stats.turnStarts,1);
+  assert.deepEqual(stats.lastTurn.sandboxPolicy.writableRoots,[x.destination.path]);
+});
+
+test('a definitive rejection permits the original scope while an unconfirmed move with the old cwd bars dispatch',async t=>{
+  const x=await movableConversation(t);
+  const before=(await x.timeline()).json();
+  await x.f.rpc('fixture/workspace-move',{mode:'reject'});
+  const rejected=await x.move();
+  assert.equal(rejected.statusCode,409,rejected.body);
+  assert.equal(rejected.json().code,'RUNTIME_CWD_REJECTED');
+  assert.equal((await x.timeline()).json().projectId,x.previous.id);
+  assert.equal((await x.timeline()).json().version,before.version);
+  await x.f.rpc('fixture/workspace-move',{mode:'unknown-old'});
+  const uncertain=await x.move();
+  assert.equal(uncertain.statusCode,504,uncertain.body);
+  assert.equal((await x.f.rpc('thread/read',{threadId:x.threadId})).thread.cwd,x.previous.path);
+  for(const blocked of [await x.timeline(),await x.move(),await x.send(before.version),await x.f.post(x.native+'/open',{}),
+    await x.f.app.inject(x.native+'/files/content?path=note.txt')]){
+    assert.equal(blocked.statusCode,409,blocked.body);
+    assert.equal(blocked.json().code,'CONVERSATION_WORKSPACE_MOVE_UNCONFIRMED');
+  }
+  assert.equal((await x.f.rpc('fixture/stats')).workspaceMoves,2);
+  assert.equal((await x.f.rpc('fixture/stats')).turnStarts,0);
+});
+
+test('a stale older projection is repaired only within its verified native project',async t=>{
+  const x=await movableConversation(t);
+  const before=(await x.timeline()).json();
+  const seed=(cwd:string,projectId:string)=>x.f.rpc('fixture/native-thread',{threadId:x.threadId,thread:{cwd,projectId},status:{type:'idle'}});
+  await seed(x.destination.path,'different-native-project');
+  assert.equal((await x.timeline()).statusCode,409);
+  assert.equal((await x.send(before.version)).statusCode,409);
+  await seed(x.destination.path,x.nativeProjectId);
+  const repaired=await x.timeline();
+  assert.equal(repaired.statusCode,200,repaired.body);
+  assert.equal(repaired.json().projectId,x.destination.id);
+  assert.ok(repaired.json().version>before.version);
+  assert.equal((await x.f.rpc('fixture/stats')).workspaceMoves,0);
+});
+
+function projectMemory(token:string):ProjectMemorySnapshot{
+  return {revision:1,brief:token,entries:[{id:token,version:1,status:'active',text:token,
+    source:{kind:'correction',digest:sha256(token)},recordedAt:'2026-12-02T00:00:00Z'}]};
+}
+
+test('the moved conversation reads new project memory and keeps old native originals out of that project',async t=>{
+  const decisions=new Map<string,ProjectMemorySnapshot>();
+  const x=await movableConversation(t,'workspace-move',projectId=>decisions.get(projectId)??{revision:0,entries:[],brief:''});
+  decisions.set(x.previous.id,projectMemory('OLD-WORKSPACE-MEMORY-ONLY'));
+  decisions.set(x.destination.id,projectMemory('NEW-WORKSPACE-MEMORY-ONLY'));
+  const nativeFirst=await x.f.post(x.native+'/messages',{text:'early-complete',clientRequestId:'old-original-before-move'});
+  assert.equal(nativeFirst.statusCode,200,nativeFirst.body);
+  const before=(await x.timeline()).json();
+  const old=before.turns[0];
+  const source={conversationId:x.conversationId,turnId:old.id,role:'user' as const};
+  assert.equal((await x.f.api.verifyProjectMemorySource(x.previous.id,source))?.text,'early-complete');
+  assert.equal((await x.move()).statusCode,200);
+  const moved=(await x.timeline()).json();
+  assert.equal(moved.turns[0].id,old.id);
+  assert.equal(await x.f.api.verifyProjectMemorySource(x.destination.id,source),undefined);
+  const opened=await x.f.post(x.native+'/open',{});
+  assert.equal(opened.statusCode,200,opened.body);
+  const legacy=await x.f.post(x.native+'/messages',{text:'old alias must not bypass new memory',clientRequestId:'raw-new-workspace-memory'});
+  assert.equal(legacy.statusCode,409,legacy.body);
+  assert.equal(legacy.json().code,'CONVERSATION_USE_CANONICAL_WRITER');
+  assert.equal((await x.f.rpc('fixture/stats')).turnStarts,1);
+  assert.equal((await x.send(moved.version)).statusCode,200);
+  let written:any;
+  for(let i=0;i<150;i++){
+    written=(await x.timeline()).json().turns.find((turn:any)=>turn.clientRequestId==='workspace-next-request');
+    if(written&&['completed','failed','unknown'].includes(written.status))break;
+    await delay(20);
+  }
+  assert.equal(written?.source,'web');
+  assert.equal(written.status,'completed',JSON.stringify(written));
+  assert.equal(written.projectMemory.included[0].id,'NEW-WORKSPACE-MEMORY-ONLY');
+  const prompt=(await x.f.rpc('fixture/stats')).lastTurn.input[0].text;
+  assert.match(prompt,/NEW-WORKSPACE-MEMORY-ONLY/);
+  assert.doesNotMatch(prompt,/OLD-WORKSPACE-MEMORY-ONLY/);
+  assert.equal((await x.f.api.verifyProjectMemorySource(x.destination.id,{...source,turnId:written.id}))?.text,'early-complete');
+});
+
+test('first native memory and a fixed ceiling independently fence a legacy cwd move',async t=>{
+  await t.test('the initial native receipt protects memory before the canonical timeline is opened',async t=>{
+    const x=await movableConversation(t,'workspace-move',()=>projectMemory('RECEIVED-BEFORE-ADOPTION'),'early-complete');
+    const rejected=await x.move();
+    assert.equal(rejected.statusCode,409,rejected.body);
+    assert.equal(rejected.json().code,'CONVERSATION_USE_CANONICAL_WRITER');
+    const stats=await x.f.rpc('fixture/stats');
+    assert.equal(stats.workspaceMoves,0);
+    assert.match(stats.lastTurn.input[0].text,/RECEIVED-BEFORE-ADOPTION/);
+    assert.equal((await x.timeline()).json().projectId,x.previous.id);
+  });
+  await t.test('a fixed ceiling retains the canonical writer',async t=>{
+    const x=await movableConversation(t);
+    const before=(await x.timeline()).json();
+    const fixed=await x.f.post(x.canonical+'/write-ceiling',{mode:'workspace',expectedVersion:before.version,clientRequestId:'workspace-write-ceiling'});
+    assert.equal(fixed.statusCode,200,fixed.body);
+    const rejected=await x.move();
+    assert.equal(rejected.statusCode,409,rejected.body);
+    assert.equal(rejected.json().code,'CONVERSATION_USE_CANONICAL_WRITER');
+    assert.equal((await x.f.rpc('fixture/stats')).workspaceMoves,0);
+  });
+});
 for(const mode of ['projects-partial','projects-loop','projects-unavailable','projects-create-fail'])test(mode+' stops session creation before thread/start and model turns',async t=>{
   const f=await fixture(t,mode);const result=await f.post('/api/sessions',{projectId:f.workspaces[0].id,clientRequestId:'failed-create',prompt:'never send'});assert.equal(result.statusCode,503,result.body);
   const stats=await f.rpc('fixture/stats');assert.equal(stats.lastThread,undefined);assert.equal(stats.turnStarts,0);if(mode!=='projects-create-fail')assert.equal(stats.projectCreates,0);
@@ -94,7 +344,8 @@ test('native ignored identity preserves partial thread and never sends prompt',a
 });
 test('project create without a session registers its directory; failed registration retains directory and retry state',async t=>{
   const f=await fixture(t,'projects-create-fail');
-  const created=await f.post('/api/projects',{name:'New',folderName:'new'});assert.equal(created.statusCode,503,created.body);assert.ok(created.json().project.id);
+  const created=await f.post('/api/projects',{name:'New',folderName:'new'});assert.equal(created.statusCode,200,created.body);assert.ok(created.json().project.id);
+  assert.equal(created.json().native.state,'unavailable');assert.equal(created.json().nativeProjectId,null);
   assert.equal((await f.projects.resolve(created.json().project.id)).name,'New');
   const status=(await f.app.inject('/api/project-catalog')).json();assert.equal(status.workspaces.find((row:any)=>row.workspaceId===created.json().project.id).status,'failed');assert.equal((await f.rpc('fixture/stats')).turnStarts,0);
 });

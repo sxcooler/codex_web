@@ -1,5 +1,5 @@
 import {useEffect,useId,useRef,useState} from 'react';
-import {api} from './api.ts';
+import {useConversationScope} from './conversationScope.ts';
 import {useLocale} from './i18n/LocaleProvider.tsx';
 import './preview.css';
 
@@ -11,6 +11,7 @@ const words={
 };
 
 function PreviewCard({threadId,path,title,live}:Props){
+ const {api}=useConversationScope();
  const {locale,text}=useLocale(),t=words[locale==='en'?'en':'zh-CN'];
  const [open,setOpen]=useState(false),[snapshot,setSnapshot]=useState<Snapshot>(),[loading,setLoading]=useState(false),[error,setError]=useState<unknown>(),[copy,setCopy]=useState<'idle'|'pending'|'done'|'failed'>('idle');
  const request=useRef<AbortController|undefined>(undefined),version=useRef(0),trigger=useRef<HTMLButtonElement>(null),panelId=useId();

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {MetadataStore} from '../src/server/metadata.ts';
 import {ProjectCatalog} from '../src/server/project-catalog.ts';
 import {Runtime} from '../src/codex/runtime.ts';
+import {conversationDataKey} from '../src/orchestration/conversation-identities.ts';
 
 function ownedServer(runtime:Runtime){
  const exited=Promise.withResolvers<void>(),server={whenExited:()=>exited.promise,close:async()=>{exited.resolve();}};
@@ -15,19 +16,29 @@ function fixture(){
  let home='/native/one',native=workspaces.map(p=>({id:'native-'+p.id,name:p.name,roots:[{path:p.path}]}));
  const threads:any[]=[];const reads:any[]=[],writes:any[]=[],events:string[]=[];let active=0,max=0;
  const runtime:any={isRunning:()=>true,background:async(work:any)=>work(),projectContext:async()=>({home,epoch:home}),assertProjectContext:(context:any)=>{if(context.home!==home)throw Object.assign(Error('changed'),{code:'RUNTIME_SYNC_RESTARTED'});},listProjects:async()=>structuredClone(native),createProject:async()=>{throw Error('unexpected registration');},
+  currentConversationScope:()=>home,conversationAccount:async()=>({identity:'current-account',current:()=>true}),
   list:async(cursor:any,archived:boolean,_sort:any,_search:any,projectId:any)=>{assert.equal(projectId,null);reads.push({cursor,archived});events.push('list');return {data:threads.filter(t=>!!t.archived===archived&&t.projectId===null),nextCursor:null};},
   setThreadProject:async(id:string,projectId:string,expected:any)=>{runtime.assertProjectContext(expected.context);const thread=threads.find(t=>t.id===id);assert.equal(thread.cwd,expected.cwd);assert.equal(thread.projectId,null);writes.push({id,projectId,expected});events.push('write');active++;max=Math.max(max,active);await Promise.resolve();active--;thread.projectId=projectId;return {threadId:id,nativeProjectId:projectId,cwd:thread.cwd};}
  };
  const projects:any={list:async()=>workspaces,resolve:async(id:string)=>{const p=workspaces.find(p=>p.id===id);if(!p)throw Error('unsafe');return p;}};
  const catalog=new ProjectCatalog(runtime,projects,metadata,()=>{});
- return {catalog,metadata,projects,runtime,threads,workspaces,reads,writes,events,root,max:()=>max,setHome:(value:string)=>home=value,setNative:(value:any)=>native=value,close:async()=>{await catalog.close();metadata.close();}};
+ const saveVerified=(id:string,path:string,title:string|null,account='current-account')=>{
+  const [{conversationId}]=metadata.conversations.bindBatch([{source:'native',scope:home,sourceId:id,agentId:'codex'}]);
+  metadata.rememberNativeHeader(conversationId,{id,cwd:threads.find(t=>t.id===id)?.cwd},false,account);
+  const key=conversationDataKey(conversationId);
+  metadata.save(key,path,title);
+  return key;
+ };
+ return {catalog,metadata,projects,runtime,threads,workspaces,reads,writes,events,root,saveVerified,max:()=>max,setHome:(value:string)=>home=value,setNative:(value:any)=>native=value,close:async()=>{await catalog.close();metadata.close();}};
 }
 
-test('automatic maintenance fills saved Web, directory-only and archived affiliations without changing cwd or Web preferences',async()=>{
+test('automatic maintenance uses verified Web affiliations, directory-only history and archives',async()=>{
  const f=fixture();
- f.threads.push({id:'web',projectId:null,cwd:f.root+'/tasks/502'},{id:'vscode',projectId:null,cwd:f.workspaces[1].path},{id:'archived',projectId:null,cwd:f.workspaces[0].path,archived:true},{id:'none',projectId:null,cwd:f.root},{id:'assigned',projectId:'other',cwd:f.workspaces[0].path});
- f.metadata.save('web',f.workspaces[0].path,'Title');f.metadata.update('web',{favorite:true,hidden:true});const saved=f.metadata.get('web'),cwd=f.threads.map(t=>t.cwd);
- try{await (f.catalog as any).maintain();assert.deepEqual(f.writes.map(w=>[w.id,w.projectId]),[['web','native-one'],['vscode','native-two'],['archived','native-one']]);assert.deepEqual(f.threads.map(t=>t.cwd),cwd);assert.deepEqual(f.metadata.get('web'),saved);assert.equal(f.threads.at(-1).projectId,'other');assert.ok(f.events.lastIndexOf('list')<f.events.indexOf('write'),'Read all pages before mutating the filtered list');assert.ok(f.max()<=2);}finally{await f.close();}
+ f.threads.push({id:'web',projectId:null,cwd:f.root+'/tasks/502'},{id:'vscode',projectId:null,cwd:f.workspaces[1].path},{id:'archived',projectId:null,cwd:f.workspaces[0].path,archived:true},{id:'none',projectId:null,cwd:f.root},{id:'other-account',projectId:null,cwd:f.root},{id:'assigned',projectId:'other',cwd:f.workspaces[0].path});
+ const key=f.saveVerified('web',f.workspaces[0].path,'Title');
+ f.saveVerified('other-account',f.workspaces[1].path,null,'previous-account');
+ f.metadata.update(key,{favorite:true,hidden:true});const saved=f.metadata.get(key),cwd=f.threads.map(t=>t.cwd);
+ try{await (f.catalog as any).maintain();assert.deepEqual(f.writes.map(w=>[w.id,w.projectId]),[['web','native-one'],['vscode','native-two'],['archived','native-one']]);assert.deepEqual(f.threads.map(t=>t.cwd),cwd);assert.deepEqual(f.metadata.get(key),saved);assert.equal(f.threads.at(-1).projectId,'other');assert.ok(f.events.lastIndexOf('list')<f.events.indexOf('write'),'Read all pages before mutating the filtered list');assert.ok(f.max()<=2);}finally{await f.close();}
 });
 
 test('overlapping callers share one paginated sweep and at most two assignment workers',async()=>{
@@ -63,8 +74,8 @@ test('native home switching during the sweep prevents assignment using the old m
 });
 
 test('Web affiliation changing during directory validation is not overwritten with the stale mapping',async()=>{
- const f=fixture();f.threads.push({id:'one',projectId:null,cwd:f.workspaces[0].path});f.metadata.save('one',f.workspaces[0].path,null);
- const resolve=f.projects.resolve;f.projects.resolve=async(id:string)=>{const p=await resolve(id);f.metadata.save('one',f.workspaces[1].path,null);return p;};
+ const f=fixture();f.threads.push({id:'one',projectId:null,cwd:f.workspaces[0].path});const key=f.saveVerified('one',f.workspaces[0].path,null);
+ const resolve=f.projects.resolve;f.projects.resolve=async(id:string)=>{const p=await resolve(id);f.metadata.save(key,f.workspaces[1].path,null);return p;};
  try{await (f.catalog as any).maintain();assert.equal(f.writes.length,0);assert.equal(f.threads[0].projectId,null);}finally{await f.close();}
 });
 

@@ -15,7 +15,7 @@ async function setup(page:Page,{locale='zh-CN',width=1440,active=false}={}){
   else if((path==='/api/models/reload'||path==='/api/server/restart')&&request.method()==='POST'){
    writes.push({path,body:request.postDataJSON()});
    if(changed){inspection=changed;changed=undefined;return route.fulfill({status:409,json:{error:'Activity changed',code:'RUNTIME_RESTART_CHANGED',inspection}});}
-   data=path==='/api/models/reload'?{data:[]}:{available:true,status:'scheduled',scheduledAt:new Date(Date.now()+90_000).toISOString()};
+   data=path==='/api/models/reload'?{data:[]}:{available:true,status:'scheduled',attemptId:request.postDataJSON().attemptId,scheduledAt:new Date(Date.now()+90_000).toISOString()};
   }else if(path==='/api/server/restart')data={available:true,status:'idle'};
   await route.fulfill({json:data});
  });
@@ -38,7 +38,7 @@ for(const width of [360,390,1280,1440])for(const locale of ['zh-CN','en'])test(`
   await page.keyboard.press('Escape');await expect(dialog).not.toBeVisible();await expect(opener).toBeFocused();
   const before=fixture.writes.length;await opener.click();await execute.click();await expect(dialog).not.toBeVisible();
   expect(fixture.writes).toHaveLength(before+1);
-  expect(fixture.writes.at(-1)).toEqual({path,body:{...(path.includes('server')?{confirmed:true}:{}),mode:'normal',version:'a'.repeat(64)}});
+  expect(fixture.writes.at(-1)).toEqual({path,body:{...(path.includes('server')?{confirmed:true,attemptId:expect.stringMatching(/^[a-f0-9]{32}$/)}:{}),mode:'normal',version:'a'.repeat(64)}});
  }
  expect(fixture.errors).toEqual([]);
 });

@@ -102,12 +102,14 @@ export function parseRichContent(text:string,streaming=false):RichPart[]{
  const parts:RichPart[]=[];
  const push=(part:RichPart)=>{const last=parts.at(-1);if(part.type==='markdown'&&last?.type==='markdown')last.raw+=part.raw;else parts.push(part);};
  // Code is scanned before directives, so examples never gain host capabilities.
- let cursor=0,inline=0;let fence:Fence=null;
+ const syntax=/[\\`【:<[\uE200\n]/g;
+ let cursor=0,inline=0,end=-1;let fence:Fence=null;
  while(cursor<text.length){
-  const start=cursor===0||text[cursor-1]==='\n',lineEnd=text.indexOf('\n',cursor),end=lineEnd<0?text.length:lineEnd;
+   if(cursor>end){const newline=text.indexOf('\n',cursor);end=newline<0?text.length:newline;}
+   const start=cursor===0||text[cursor-1]==='\n';
   if(start){
    const line=text.slice(cursor,end),code=fenceLine(line,fence);fence=code.fence;
-   if(code.protected){push({type:'markdown',raw:text.slice(cursor,end+(lineEnd>=0?1:0))});cursor=end+(lineEnd>=0?1:0);continue;}
+    if(code.protected){const next=Math.min(text.length,end+1);push({type:'markdown',raw:text.slice(cursor,next)});cursor=next;continue;}
    if(!inline){
     const dm=/^ {0,3}(:{1,3})([\w-]+)\{(.*)\}\s*$/.exec(line);
     if(dm){
@@ -122,17 +124,18 @@ export function parseRichContent(text:string,streaming=false):RichPart[]{
     if(/^ {0,3}:{1,3}[\w-]+\{/.test(line)){push({type:'fallback',raw:line,name:'directive',reason:streaming?'pending':'invalid'});cursor=end;continue;}
    }
   }
-  if(text[cursor]==='\\'&&cursor+1<text.length){push({type:'markdown',raw:text.slice(cursor,cursor+2)});cursor+=2;continue;}
-  if(text[cursor]==='`'){
+   const character=text[cursor];
+   if(character==='\\'&&cursor+1<text.length){push({type:'markdown',raw:text.slice(cursor,cursor+2)});cursor+=2;continue;}
+   if(character==='`'){
    const run=/^`+/.exec(text.slice(cursor))![0];if(!inline)inline=run.length;else if(inline===run.length)inline=0;
    push({type:'markdown',raw:run});cursor+=run.length;continue;
   }
   if(!inline){
-   const legacy=/^【([^\n]+?)†L([1-9]\d*)(?:-L?([1-9]\d*))?】/.exec(text.slice(cursor));
+    const legacy=character==='【'&&/^【([^\n]+?)†L([1-9]\d*)(?:-L?([1-9]\d*))?】/.exec(text.slice(cursor));
    if(legacy){const raw=legacy[0],start=Number(legacy[2]),end=legacy[3]?Number(legacy[3]):undefined;push(pathValid(legacy[1])&&Number.isSafeInteger(start)&&(!end||Number.isSafeInteger(end)&&end>=start)?{type:'file',raw,path:legacy[1],start,end}:{type:'fallback',raw,name:'file',reason:'invalid'});cursor+=raw.length;continue;}
-   const file=/^:codex-file-citation\{([^\n]*?)\}/.exec(text.slice(cursor));
+    const file=character===':'&&/^:codex-file-citation\{([^\n]*?)\}/.exec(text.slice(cursor));
    if(file){push(directive('codex-file-citation',attributes(file[1]),file[0]));cursor+=file[0].length;continue;}
-   const receipt=/^(<oai-mem-citation>|\[oai-mem-citation\])/.exec(text.slice(cursor));
+    const receipt=(character==='<'||character==='[')&&/^(<oai-mem-citation>|\[oai-mem-citation\])/.exec(text.slice(cursor));
    if(receipt){
     const close='</oai-mem-citation>',finish=text.indexOf(close,cursor+receipt[0].length),raw=finish>=0?text.slice(cursor,finish+close.length):text.slice(cursor,end);
     const inner=finish>=0?text.slice(cursor+receipt[0].length,finish):'';
@@ -140,7 +143,7 @@ export function parseRichContent(text:string,streaming=false):RichPart[]{
     const displayed=valid?raw:text.slice(cursor,end);
     push(valid?{type:'receipt',raw:displayed,name:'memory'}:{type:'fallback',raw:displayed,name:'memory',reason:streaming&&finish<0?'pending':'invalid'});cursor+=displayed.length;continue;
    }
-   if(text[cursor]==='\uE200'){
+    if(character==='\uE200'){
     const finish=text.indexOf('\uE201',cursor+1),sameLine=finish>=0&&finish<end,raw=text.slice(cursor,sameLine?finish+1:end),match=/^\uE200([^\uE202\uE201]+)(?:\uE202([\s\S]*))?\uE201$/.exec(raw);
     if(match&&match[1]==='visualize'){
      const lineStart=text.lastIndexOf('\n',cursor-1)+1,prefix=text.slice(lineStart,cursor),suffix=text.slice(finish+1,end);
@@ -159,7 +162,9 @@ export function parseRichContent(text:string,streaming=false):RichPart[]{
     cursor+=raw.length;continue;
    }
   }
-  push({type:'markdown',raw:text[cursor]});cursor++;
+   syntax.lastIndex=cursor+1;
+   const next=cursor===end?cursor+1:syntax.exec(text)?.index??text.length;
+   push({type:'markdown',raw:text.slice(cursor,next)});cursor=next;
  }
  return parts.length?parts:[{type:'markdown',raw:''}];
 }

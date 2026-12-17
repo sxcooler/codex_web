@@ -1,3 +1,4 @@
+import {nativeAgent} from './fixtures/native-agent.ts';
 import {test,expect,type Page} from '@playwright/test';
 import type {ExtensionSection} from '../src/codex/extensions.ts';
 import {extensionPlugin,extensionsFixture,extensionSectionFixture} from './extensions-fixture.ts';
@@ -13,6 +14,7 @@ async function setup(page:Page){
     const url=new URL(route.request().url()),path=url.pathname;requests.push(path+url.search);
     let data:any={};
     if(path==='/api/auth/session')data={authenticated:true,csrfToken:'test'};
+    else if(path==='/api/agents')data={agents:[nativeAgent]};
     else if(path==='/api/projects')data={projects:[]};
     else if(path==='/api/sessions')data={data:[],nextCursor:null};
     else if(path==='/api/settings')data={origin:'http://localhost',appVersion:'test-version',nodeVersion:'test-node',workRoot:'C:/test/work',modelSource:{version:'test-cli',executable:'C:/test/codex',readAt:Date.now()},runtime:{},diagnostics:{enabled:false,lastWriteAt:null,dropped:0,writeFailures:0},webRestart:{available:true,status:'idle'}};
@@ -283,8 +285,10 @@ test('permission presets save fixed atomic fields and allow network only with wo
 for(const section of ['configuration','personalization'])for(const departure of ['discard','save'])test(`review logout guard ${section} ${departure} cancels before auth mutation`,async({page})=>{
  const state=await forms(page),writes:string[]=[];state.status(200);await page.route('**/api/auth/logout',async route=>{writes.push('logout');await route.fulfill({json:{}});});page.on('request',request=>{if(request.method()==='POST'&&new URL(request.url()).pathname.startsWith('/api/codex/'))writes.push('save');});const route='/settings?section='+section+(section==='personalization'?'&view=instructions':'');await page.goto(route);
  const input=section==='configuration'?page.getByLabel('搜索模式',{exact:true}):page.getByLabel('指令原始文本',{exact:true});if(section==='configuration')await input.selectOption('live');else await input.fill('logout draft');
- await page.getByRole('button',{name:'↪ 退出',exact:true}).click();const dialog=page.getByRole('dialog',{name:'有未保存的更改'});await expect(dialog).toBeVisible();expect(writes).toEqual([]);await dialog.getByRole('button',{name:'取消',exact:true}).click();await expect(page).toHaveURL(new RegExp('section='+section+(section==='personalization'?'&view=instructions':'')+'$'));await expect(input).toHaveValue(section==='configuration'?'live':'logout draft');expect(writes).toEqual([]);
- await page.getByRole('button',{name:'↪ 退出',exact:true}).click();await dialog.getByRole('button',{name:departure==='discard'?'放弃更改':'保存并离开',exact:true}).click();await expect(page.getByRole('heading',{name:'连接你的开发机',exact:true})).toBeVisible();expect(writes).toEqual(departure==='discard'?['logout']:['save','logout']);
+ await page.getByRole('button',{name:'设置菜单',exact:true}).click();
+ await page.getByRole('button',{name:'退出',exact:true}).click();const dialog=page.getByRole('dialog',{name:'有未保存的更改'});await expect(dialog).toBeVisible();expect(writes).toEqual([]);await dialog.getByRole('button',{name:'取消',exact:true}).click();await expect(page).toHaveURL(new RegExp('section='+section+(section==='personalization'?'&view=instructions':'')+'$'));await expect(input).toHaveValue(section==='configuration'?'live':'logout draft');expect(writes).toEqual([]);
+ await page.getByRole('button',{name:'设置菜单',exact:true}).click();
+ await page.getByRole('button',{name:'退出',exact:true}).click();await dialog.getByRole('button',{name:departure==='discard'?'放弃更改':'保存并离开',exact:true}).click();await expect(page.getByRole('heading',{name:'连接你的开发机',exact:true})).toBeVisible();expect(writes).toEqual(departure==='discard'?['logout']:['save','logout']);
 });
 
 for(const missing of ['model','effort'])test(`review missing user ${missing} cannot borrow project defaults for save`,async({page})=>{
@@ -329,9 +333,25 @@ test('an unverified work root disables projectless creation',async({page})=>{
 });
 
 test('general shortcut saves immediately and reports persistence failure without a native write',async({page})=>{
- const state=await setup(page);await page.goto('/settings');const shortcut=page.getByLabel('桌面发送快捷键',{exact:true});await expect(shortcut).toHaveValue('enter');await shortcut.selectOption('mod-enter');
- expect(await page.evaluate(()=>localStorage.getItem('codex-web:send-shortcut:v1'))).toBe('mod-enter');await page.reload();await expect(shortcut).toHaveValue('mod-enter');
- await page.evaluate(()=>{Storage.prototype.setItem=()=>{throw Error('storage denied');};});await shortcut.selectOption('enter');await expect(page.getByRole('alert').filter({hasText:'未持久化'})).toBeFocused();expect(await page.evaluate(()=>localStorage.getItem('codex-web:send-shortcut:v1'))).toBe('mod-enter');await expect(shortcut).toHaveValue('mod-enter');expect(state.requests.filter(path=>path.includes('restart'))).toEqual([]);expect(state.errors).toEqual([]);
+ const state=await setup(page);
+ await page.goto('/settings');
+ const shortcut=page.getByLabel('桌面发送快捷键',{exact:true});
+ const configError=page.getByRole('alert').filter({hasText:'配置读取失败'});
+ await expect(shortcut).toHaveValue('enter');
+ await shortcut.selectOption('mod-enter');
+ const stored=()=>page.evaluate(()=>localStorage.getItem('codex-web:send-shortcut:v1'));
+ expect(await stored()).toBe('mod-enter');
+ await page.reload();
+ await expect(shortcut).toHaveValue('mod-enter');
+ // The mock configuration request also fails and moves focus to its own alert.
+ await expect(configError).toBeFocused();
+ await page.evaluate(()=>{Storage.prototype.setItem=()=>{throw Error('storage denied');};});
+ await shortcut.press('ArrowUp');
+ await expect(page.getByRole('alert').filter({hasText:'未持久化'})).toBeFocused();
+ expect(await stored()).toBe('mod-enter');
+ await expect(shortcut).toHaveValue('mod-enter');
+ expect(state.requests.filter(path=>path.includes('restart'))).toEqual([]);
+ expect(state.errors).toEqual([]);
 });
 for(const width of [390,1440])test(`Codex Web diagnostic summary reflects current status without a toggle at ${width}px`,async({page})=>{
  await setup(page);let diagnostics:any={enabled:true,lastWriteAt:1700000000000,dropped:7,writeFailures:2};await page.route('**/api/settings',route=>route.fulfill({json:{origin:'http://localhost',runtime:{permissionModes:null,note:'有效权限尚未读取'},diagnostics}}));await page.setViewportSize({width,height:900});await page.goto('/settings?section=web');const summary=page.getByRole('region',{name:'当前诊断状态',exact:true});await expect(summary).toContainText('已启用');await expect(summary).toContainText('7');await expect(summary).toContainText('2');await expect(summary.getByTestId('diagnostics-last-write')).toHaveText(await page.evaluate(()=>new Date(1700000000000).toLocaleString()));await expect(summary.getByRole('button')).toHaveCount(0);await expect(summary.getByRole('checkbox')).toHaveCount(0);expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);

@@ -14,13 +14,13 @@
 
 | 检查 | 实际结果与证据 |
 | --- | --- |
-| Node 全套 | `node --test --test-concurrency=4 tests/*.test.ts`：748 项，743 通过、5 跳过、0 失败、0 取消；[日志](../../.local/session-foreground-node-final.log) |
-| 既有 Playwright 场景 | 最后广泛运行 41 项：38 通过、3 失败；三项均为旧夹具/定位假设，修正后定点重跑 3/3 通过。未另跑一次单次 41/41。[广泛日志](../../.local/session-foreground-playwright-final.log)、[重跑日志](../../.local/session-foreground-playwright-recheck.log) |
-| 新前台/只读/排序 Chrome | 通过；覆盖旧后台兼容、旧游标、核对门控、失败保留历史、浏览不改占用、明确写入、晚到目录写入及连续 partial 释放。[日志](../../.local/session-foreground-browser-final.log) |
-| 新任务启动 Chrome | 通过；含延迟 5.2 秒历史读取、即时快照/SSE、去重、读取历史期间中止、10/12 秒 resync 总预算、晚到/partial、1280/390 宽度。[日志](../../.local/session-foreground-new-task-final.log) |
-| 多会话运行时/HTTP/SSE | 真实 Runtime + HTTP/SSE + 模拟 Native 的 Chrome 回归通过；含原生页安静、忙任务保护、退出交接、只读重入。[日志](../../.local/session-foreground-runtime-browser.log) |
-| 原生项目与目录超时 | 自动目录项目、删除手动入口、目录交接、预览桌面/手机回归通过；cwd 和 open 两种人工超时均能恢复且不重试写入。[项目日志](../../.local/session-foreground-native-projects.log)、[超时日志](../../.local/session-foreground-cwd-browser.log) |
-| 类型/构建 | `npx tsc --noEmit`、生产 Vite 构建、`git diff --check` 通过。[构建日志](../../.local/session-foreground-build.log)。构建保留已有 hashed 资源，避免已打开页面的旧分块 404；仍有既存大分块警告。 |
+| Node 全套 | `node --test --test-concurrency=4 tests/*.test.ts`：748 项，743 通过、5 跳过、0 失败、0 取消；日志（未随源码发布） |
+| 既有 Playwright 场景 | 最后广泛运行 41 项：38 通过、3 失败；三项均为旧夹具/定位假设，修正后定点重跑 3/3 通过。未另跑一次单次 41/41。广泛日志（未随源码发布）、重跑日志（未随源码发布） |
+| 新前台/只读/排序 Chrome | 通过；覆盖旧后台兼容、旧游标、核对门控、失败保留历史、浏览不改占用、明确写入、晚到目录写入及连续 partial 释放。日志（未随源码发布） |
+| 新任务启动 Chrome | 通过；含延迟 5.2 秒历史读取、即时快照/SSE、去重、读取历史期间中止、10/12 秒 resync 总预算、晚到/partial、1280/390 宽度。日志（未随源码发布） |
+| 多会话运行时/HTTP/SSE | 真实 Runtime + HTTP/SSE + 模拟 Native 的 Chrome 回归通过；含原生页安静、忙任务保护、退出交接、只读重入。日志（未随源码发布） |
+| 原生项目与目录超时 | 自动目录项目、删除手动入口、目录交接、预览桌面/手机回归通过；cwd 和 open 两种人工超时均能恢复且不重试写入。项目日志（未随源码发布）、超时日志（未随源码发布） |
+| 类型/构建 | `npx tsc --noEmit`、生产 Vite 构建、`git diff --check` 通过。构建日志（未随源码发布）。构建保留已有 hashed 资源，避免已打开页面的旧分块 404；仍有既存大分块警告。 |
 | 独立审查 | 已修复目录登记过晚、核对时审批未锁、占用请求无期限、连续 partial 覆盖及历史读取误禁中止。最后只读定点复核未发现明确余项。 |
 
 保留失败分母：最初 Node 运行出现两项旧排序夹具不匹配及 Windows 高并发夹具超时；调整夹具后，Windows 单独通过，最终使用并发 4 的完整运行通过。最初广泛浏览器运行 22 通过/19 失败，含旧自动 open 假设、夹具缺项、定位与冷启动问题；修正后结果如表。人工期限测试缩短请求期限以验证恢复路径，不能视为真实服务超时验收。
@@ -31,7 +31,7 @@
 
 15:48:05（北京时间）只读诊断样本仍为 Web PID 11252 / Native PID 26592，记录两条 RUNNING、一条 IDLE。样本是后台状态，不额外证明原生所有任务空闲。因此未强制重启，也未再次安排已知忙时重启。前端 dist 生效；新后台接口、recency_at 原生分页及此前自动项目维护尚未激活，仍待受管 RequireIdle 重启。旧后台兼容分支已覆盖。
 
-此前 07:34 重启结果为 failed，原因为 shutdown refused or unconfirmed，newPid 为 0；[原始重启结果](../../.local/web/CodexWeb-Restart-4a2eb4faccc34163b75ff9bb0138c822.json.result.json)。本轮构建/部署边界见 [结果 JSON](../../.local/web/session-foreground-deployment-result.json)。调度成功不能代替读取结果为 success 后的验收。
+此前 07:34 重启结果为 failed，原因为 shutdown refused or unconfirmed，newPid 为 0；原始重启结果（未随源码发布）。本轮构建/部署边界见 结果 JSON（未随源码发布）。调度成功不能代替读取结果为 success 后的验收。
 
 ## 用户追问：“本轮失败”是否真实
 

@@ -2,9 +2,9 @@
 
 > 公开版本中的用户名、路径、项目名称和会话标识均为示例；历史验收结果仅适用于当时的测试环境。
 
-使用普通宿主用户，在项目目录执行。需要 Node >=24.20.0、npm、官方独立 Codex CLI >=0.160.1，以及项目功能所需的 Git。Codex CLI 使用该环境自己的登录与默认 CODEX_HOME，无需另设 API key；Linux/WSL 不复用 Windows 二进制、node_modules 或静默复制 Windows 凭据。
+使用普通宿主用户，在项目目录执行。需要 Node >=24.20.0、npm，以及项目功能所需的 Git。Codex CLI 使用该环境自己的登录与默认 CODEX_HOME，无需另设 API key；Linux/WSL 不复用 Windows 二进制、node_modules 或静默复制 Windows 凭据。
 
-**Codex Web 0.1.7 要求 Codex CLI >=0.160.1（本版开发／实测基线）**，仅接受可识别的稳定版本。旧 0.1.6 安装须先独立升级 Codex CLI，运行 `codex --version` 核对版本，再执行 0.1.7 应用更新；应用更新不会升级 CLI。版本过旧、预发布或无法识别时，新服务拒绝启动，更新器按既有规则保留或回滚应用。
+未安装 Agent 时也可以登录 Web、管理项目和文件。使用 Codex 需独立 CLI >=0.160.1。使用 Antigravity 时请把已登录的 agy 加入宿主 PATH。用量查询需 >=1.5.23，模型目录需 >=1.5.25，[会话权限切换](sessions.md#antigravity-的会话权限)需 >=1.5.28。
 
 ```sh
 npm ci
@@ -33,6 +33,8 @@ Windows x64 和 Linux x64 glibc 可使用各自自带 Node 的便携包；首次
 
 默认工作根目录是当前用户的 `~/work`（Windows 为 `%USERPROFILE%\work`），启动前须自行创建，或将 `WORK_ROOT` 设置为已有目录；服务不会自动创建它。只发现一级项目目录；无项目会话也在该根目录运行。现有原生 Thread 保留原 cwd，未关联项目时不提供 Git 操作。跨系统旧路径不会自动映射成可写项目。
 
+默认不跟随指向项目外的目录联接或目录符号链接。确认信任项目和目标目录后，可以在配置中加入 `"allowProjectDirectoryLinks": true` 并重启服务，供文件浏览、文本读取和图片预览使用。旧配置 `projectImageMounts` 已移除。详见[目录联接规则](../design/project-directory-links.md)。
+
 CLI 查找优先级为 `CODEX_BIN > config.codexBin > 平台默认值`；诊断/协议生成不额外加载 Web 配置，只接受 CODEX_BIN 或默认值。Windows 默认 `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe`，Linux 默认 PATH 中的 `codex`。显式路径无效时修复配置，不自动切换到其他 CLI。需要设置路径时：
 
 ```powershell
@@ -57,6 +59,14 @@ Linux 中先核对 `command -v node`、`command -v codex` 和各自 `--version`�
 | 默认用户 CODEX_HOME | Codex 原生历史与登录，由官方 CLI 管理 |
 
 `.node-version` 只声明 LTS 基线，不切换 PATH。Windows 部署脚本支持 PowerShell 7 和系统自带的 Windows PowerShell 5.1；CMD 入口自动选择已有版本，优先使用已有 `.local/node24/node.exe`，否则使用 PATH 的 `node.exe`；脚本不下载或替换系统 Node。该规则不适用于 Linux 源码命令，Linux 直接使用当前环境 Node。
+
+## Antigravity 出站代理
+
+Web 从自身的 `PATH` 查找 `agy`，Windows 上直接启动 `agy.exe`。正常会话、模型与档位查询、用量、插件和版本探测共用这套启动环境。CLI 继续使用宿主用户已有的登录。Windows 后台启动使用 `-NoProfile`，所以终端配置文件里的代理变量需要通过服务进程环境或代理文件传入。
+
+如果 Antigravity 必须走现有代理，在 `.local/web/config.json` 中增加 `antigravityProxyFile`，值为代理文件的绝对路径，例如 `"antigravityProxyFile": "C:\\cli-config\\agy.proxy"`。文件只写一行 HTTP 或 HTTPS 代理 URL，例如 `http://127.0.0.1:8080`，端口以本机实际监听为准。显式指定的文件缺失、不可读或内容无效时，Web 会阻止启动 `agy`。配置中的路径在 Web 启动时读取，修改后需要重启 Web。代理文件内容在每次启动 `agy` 时读取。
+
+没有显式设置时，Windows 会尝试读取 `PATH` 中找到的 `agy.exe` 同目录下的 `agy.proxy`。没有可选文件时，CLI 继承 Web 进程的代理环境。读到有效代理文件后，Web 为 `agy` 子进程设置 `HTTP_PROXY` 和 `HTTPS_PROXY`，仅保留本机回环的代理例外。代理监听和转发规则由已有代理程序负责。
 
 ## 网络访问方式
 
@@ -92,7 +102,13 @@ scripts\windows\configure-serve.cmd
 
 Linux 在宿主安装并登录 Tailscale、取得 Serve 操作权限后运行 `bash scripts/linux/configure-serve.sh`；可追加实际 Web 端口，例如 `bash scripts/linux/configure-serve.sh 3412`。Windows `-Interactive` / Linux `--interactive` 可选交互安装与登录引导；源码统一入口为 `npm run tailscale:setup`，便携首次配置也可选择接入。安装仅在明确输入 `install` 后运行，可能需要第三方安装器的管理员/sudo 权限；不启用 Funnel。详见[便携包接入流程](portable.md#tailscale-私有-https)。历史 WSL 模拟命令验证不代表真实 Linux 跨设备连接已验收。
 
-核验：`tailscale serve status` 显示目标回环地址，在另一台 tailnet 设备访问 HTTPS 页面并登录。确认非 tailnet 设备不可访问；不转发 Web TCP 3000/私网 HTTPS TCP 443 到公网，不启用 Funnel。为优化底层点对点连接，可按[家庭宽带直连建议](../../README_CN.md#3-让-tailscale-尽量走直连中国家庭宽带)减少双重 NAT，必要时仅转发实际 Tailscale UDP 端口；这与开放 Web 业务端口不同。手机浏览器支持时可“添加到主屏幕”；PWA 只缓存静态外壳，离线时不能提交任务，API 和会话正文不进入 PWA 缓存。
+用 `tailscale serve status` 确认目标为回环地址。在另一台 tailnet 设备访问 HTTPS 页面并登录，再确认非 tailnet 设备无法访问。手机浏览器支持时可将页面添加到主屏幕。PWA 只缓存静态外壳，离线时不能提交任务，API 和会话正文不进入 PWA 缓存。
+
+#### 家庭宽带直连建议
+
+在外网设备上运行 `tailscale ping 开发机名`，用 `tailscale status` 查看连接走直连还是中继。如果持续走中继，可检查光猫和路由器是否都在做 NAT，必要时请运营商协助减少一层 NAT。调整后在外网重新测试。两端网络都会影响直连，中继也能正常访问工作台。
+
+请保留私网访问方式，不要将 Web 的 TCP 3000 或私网 HTTPS 的 TCP 443 转发到公网，也不要启用 DMZ 或 Funnel。端口配置可参考 [Tailscale 防火墙与直连说明](https://tailscale.com/kb/1181/firewalls)。
 
 ## Windows 后台运行与登录后启动
 
@@ -139,8 +155,9 @@ systemctl --user status 服务名
 journalctl --user -u 服务名 -f
 bash scripts/linux/stop-server.sh
 systemctl --user start 服务名
-# 停用登录后自启并停止
-systemctl --user disable --now 服务名
+# 停用登录后自启，等待 Web 确认空闲后停止
+systemctl --user disable 服务名
+bash scripts/linux/stop-server.sh
 ```
 
 服务使用安装时的 PATH，失败时有限重试，停止时由 systemd 清理整个服务进程组。Node/CLI 安装路径变化后重新运行安装脚本。systemd 不读取交互 shell 的 profile；如需代理或其他环境变量，在私有文件 `.local/web/service.env` 按 `NAME=value` 每行一项设置（不写 `export`），再重启服务。工作目录和 CLI 路径也可直接放入 Web 的 `config.json`。
@@ -148,6 +165,10 @@ systemctl --user disable --now 服务名
 脚本不启用 linger；退出用户会话后的持续运行取决于宿主配置。没有用户 systemd 会话时使用前台方式；WSL 发行版本身必须正在运行，自启安装不会让 Windows 自动启动 WSL。实际注销/登录与宿主重启仍需在部署机器验收。
 
 ## 会话接力与故障处理
+
+升级到支持多 Agent 维护检查的版本时，旧进程使用旧版活动检查。先安排维护窗口，暂停新任务与后台事件，确认 Web 托管的 Codex、agy、第三方 ACP 和后台队列都已结束，处理待答与未知状态。新版控制器会识别缺少跨来源维护协议的旧实例。第一次切换请从旧部署的受管入口在桌面执行空闲停服，核实原 PID 已退出，备份 Web 数据后同时切换后端与匹配的前端构建。以后按正常受管重启流程操作。
+
+源码构建可先运行 `npm run build -- --outDir .local/next-dist`。运行旧后端时直接替换网页会使纯项目创建返回 400。停服切换时保留旧 `dist/assets` 的哈希文件，复制新构建的资源，再替换 `index.html`，这样已有标签页仍可取得按需加载的文件。启动后核对受管 PID 和 HTTP，并登录验证项目与模型入口。
 
 Web 的 Release 先确认终态，再取消订阅。所有任务空闲时会退出自身 app-server；其他任务运行时，释放可能延迟。VS Code 完成回复后也可能保留 active writer，需关闭对应项目窗口后才能由 Web 恢复。不要强杀其他客户端或手工改写原生历史。
 

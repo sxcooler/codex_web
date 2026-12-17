@@ -3,27 +3,29 @@ import type {Locale} from './i18n/types.ts';
 import {formatDateTime,formatDuration,formatNumber} from './i18n/format.ts';
 import {useLocale} from './i18n/LocaleProvider.tsx';
 import {msg,type UiText} from './i18n/text.ts';
-import {memo,useEffect,useId,useLayoutEffect,useRef,useState,type ReactNode} from 'react';
+import {memo,useCallback,useEffect,useId,useLayoutEffect,useMemo,useRef,useState,type ReactNode} from 'react';
 import {chatFileUrl,fileImageUrl,linkedFile,linkFragment} from './fileLinks.ts';
 import {ImagePreview,NativeImages} from './ImagePreview.tsx';
 import {MessageActions} from './MessageActions.tsx';
-import {MarkdownView} from './MarkdownView.tsx';
 import {RichMessage} from './RichMessage.tsx';
 import type {Outgoing} from './submission.ts';
 import {ToolContent} from './ToolContent.tsx';
-import {api,type Json} from './api.ts';
+import type {Json} from './api.ts';
+import {useConversationScope} from './conversationScope.ts';
 import {AsyncQuestions,QuestionFields} from './Questions.tsx';
 import {TestReport} from './GitPanel.tsx';
 import {validItemTime} from '../codex/itemTimes.ts';
 import {executionGroupIssue,executionIssue,executionRows,stepLabel,stepLabels,turnActivity,turnElapsedMs} from './turnActivity.ts';
 import {CompactionProgress,NativeRetry,TurnOutcome} from './TurnOutcome.tsx';
+import {SessionAgentIcon} from './AgentIcon.tsx';
 const pretty=(value:unknown)=>typeof value==='string'?value:JSON.stringify(value,null,2);
 const statusLabel=(item:Json,locale:Locale='zh-CN')=>{const t=createTranslator(locale);return item.exitCode!==undefined&&item.exitCode!==null?`exit ${item.exitCode}`:({inProgress:t('session.phase.running'),completed:t('session.issue.completed'),failed:t('session.issue.failed'),declined:t('session.issue.declined'),interrupted:t('session.issue.interrupted')} as Record<string,string>)[item.status]??item.status??'';};
 type ItemDetails={open?:boolean;output?:string|null;outputVersion?:string};
 
-export const TurnMessages=memo(function TurnMessages({turn,threadId,attachments,activeTurnId,phase,projectRoot,onOpenFile,onChanged,revealItemId,revealToken,latest=false,retry,renderOutgoing}:{turn:Json;threadId:string;activeTurnId?:string|null;attachments?:Json[];phase?:string;projectRoot?:string;onOpenFile?:(path:string,fragment?:string)=>void;onChanged?:()=>Promise<void>;revealItemId?:string;revealToken?:string|number;latest?:boolean;retry?:Json;renderOutgoing?:(message:Outgoing)=>ReactNode}){
+export const TurnMessages=memo(function TurnMessages({turn,threadId,attachments,activeTurnId,phase,projectRoot,onOpenFile,onChanged,revealItemId,revealToken,latest=false,retry,renderOutgoing,readOnly=false,userActions}:{turn:Json;threadId:string;activeTurnId?:string|null;attachments?:Json[];phase?:string;projectRoot?:string;onOpenFile?:(path:string,fragment?:string)=>void;onChanged?:()=>Promise<void>;revealItemId?:string;revealToken?:string|number;latest?:boolean;readOnly?:boolean;retry?:Json;renderOutgoing?:(message:Outgoing)=>ReactNode;userActions?:ReactNode}){
   const {t,locale}=useLocale();
-  const blocks=turnActivity(turn),running=turn.status==='inProgress',previous=useRef({id:turn.id,status:turn.status}),revealed=useRef<string|undefined>(undefined),[opens,setOpens]=useState<Record<string,boolean>>({}),[recordOpens,setRecordOpens]=useState<Record<string,boolean>>({}),[now,setNow]=useState(Date.now);
+  const blocks=useMemo(()=>turnActivity(turn),[turn]);
+  const running=turn.status==='inProgress',previous=useRef({id:turn.id,status:turn.status}),revealed=useRef<string|undefined>(undefined),[opens,setOpens]=useState<Record<string,boolean>>({}),[recordOpens,setRecordOpens]=useState<Record<string,boolean>>({}),[now,setNow]=useState(Date.now);
   const details=useRef<Record<string,ItemDetails>>({});
   const itemKey=(item:Json)=>String(item.id??(turn.items??[]).indexOf(item));
   const choose=(items:Json[],open:boolean)=>setOpens(old=>({...old,...Object.fromEntries(items.map(item=>[itemKey(item),open]))}));
@@ -36,7 +38,7 @@ export const TurnMessages=memo(function TurnMessages({turn,threadId,attachments,
   useEffect(()=>{if(!running||turnElapsedMs(turn)===undefined)return;setNow(Date.now());const timer=setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(timer);},[running,turn.startedAt]);
   const elapsed=turnElapsedMs(turn,now),duration=elapsed===undefined?undefined:formatDuration(elapsed,locale);
   const firstUser=turn.items?.find((item:Json)=>item.type==='userMessage'),lastAgent=turn.items?.filter((item:Json)=>item.type==='agentMessage').at(-1),lastOrdinaryAgent=turn.items?.filter((item:Json)=>item.type==='agentMessage'&&item.delivery!=='async').at(-1);
-  const renderItem=(item:Json,visible=true)=>item.type==='localSubmission'?renderOutgoing?.(item.message):<div key={itemKey(item)} className={'turn-item'+(executionIssue(item,locale)?' execution-issue':'')} data-item-id={item.id} tabIndex={-1}><Message item={item} threadId={threadId} turnId={turn.id} attachments={attachments} projectRoot={projectRoot} onOpenFile={onOpenFile} streaming={running} visible={visible} savedDetails={details.current[turn.id+'|'+itemKey(item)]??={}} revealKey={item.id===revealItemId?JSON.stringify([turn.id,revealItemId,revealToken]):undefined} canFork={turn.status==='completed'&&item===lastOrdinaryAgent} showCitation={turn.status==='completed'} onChanged={onChanged} timestamp={item===firstUser?turn.startedAt:item===lastAgent&&!running?turn.completedAt:undefined} timeLabel={item===firstUser?t('session.turn.start'):t('session.turn.end')}/></div>;
+  const renderItem=(item:Json,visible=true)=>item.type==='localSubmission'?renderOutgoing?.(item.message):<div key={itemKey(item)} className={'turn-item'+(executionIssue(item,locale)?' execution-issue':'')} data-item-id={item.id} tabIndex={-1}><Message item={item} threadId={threadId} turnId={turn.id} attachments={attachments} projectRoot={projectRoot} onOpenFile={onOpenFile} streaming={running} visible={visible} savedDetails={details.current[turn.id+'|'+itemKey(item)]??={}} revealKey={item.id===revealItemId?JSON.stringify([turn.id,revealItemId,revealToken]):undefined} canFork={!readOnly&&turn.status==='completed'&&item===lastOrdinaryAgent} showCitation={turn.status==='completed'} onChanged={onChanged} userActions={item===firstUser?userActions:undefined} timestamp={item===firstUser?turn.startedAt:item===lastAgent&&!running?turn.completedAt:undefined} timeLabel={item===firstUser?t('session.turn.start'):t('session.turn.end')}/></div>;
   const processes=blocks.filter(block=>block.process),currentProcess=processes.filter(block=>block.items.some(item=>item.status==='inProgress')).at(-1)??processes.at(-1);
   const lastItem=turn.items?.at(-1),compacting=running&&lastItem?.type==='contextCompaction'&&!validItemTime(lastItem.completedAtMs)&&(lastItem.status==='inProgress'||lastItem.status==null&&validItemTime(lastItem.startedAtMs));
   const awaitingOutput=running&&phase==='RUNNING'&&!retry&&turn.items?.every((item:Json)=>item.type==='userMessage'||item.type==='localSubmission');
@@ -54,6 +56,20 @@ function MessageHeader({item,user=false,timestamp,timeLabel}:{item:Json;user?:bo
   const date=validItemTime(milliseconds)?new Date(milliseconds):null;
   const label=field?(field==='startedAtMs'?t('session.message.start'):t('session.message.end')):timeLabel;
   return <div className="message-heading"><strong>{user?t('session.message.user'):'Codex'}</strong>{date?<time className="muted" dateTime={date.toISOString()} title={label+' · '+formatDateTime(date.getTime(),locale,{dateStyle:'full',timeStyle:'long'})}>{formatDateTime(date.getTime(),locale,{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false})}</time>:null}</div>;
+}
+
+function MessageLayout({user=false,avatar,heading,children}:{user?:boolean;avatar?:ReactNode;heading:ReactNode;children:ReactNode}){
+  return <article className={user?'message user':'message'}>
+    <div className="avatar" aria-hidden="true">{user?'U':avatar}</div>
+    <div className="message-body">{heading}{children}</div>
+  </article>;
+}
+
+export function ConversationTextMessage({user=false,name,agentId,children,actions}:{
+  user?:boolean;name:string;agentId?:string;children:ReactNode;actions?:ReactNode;
+}){
+  return <MessageLayout user={user} avatar={user?undefined:<SessionAgentIcon id={agentId} label={name}/>}
+    heading={<div className="message-heading"><strong>{name}</strong></div>}>{children}{actions}</MessageLayout>;
 }
 
 function activityLabel(item:Json,locale:Locale){
@@ -81,10 +97,26 @@ function ExecutionGroup({items,running,phase,open,onOpen,recordOpens,onRecordsOp
   </details>;
 }
 
-export const Message=memo(function Message({item,threadId,turnId,attachments=[],streaming=false,visible=true,revealKey,savedDetails,timestamp,timeLabel,projectRoot,onOpenFile,canFork=false,showCitation=false,onChanged}:{item:Json;threadId:string;turnId?:string;attachments?:Json[];streaming?:boolean;visible?:boolean;revealKey?:string;savedDetails?:ItemDetails;timestamp?:number;timeLabel?:string;projectRoot?:string;onOpenFile?:(path:string,fragment?:string)=>void;canFork?:boolean;showCitation?:boolean;onChanged?:()=>Promise<void>}) {
+export const Message=memo(function Message({item,threadId,turnId,attachments=[],streaming=false,visible=true,revealKey,savedDetails,timestamp,timeLabel,projectRoot,onOpenFile,canFork=false,showCitation=false,onChanged,userActions}:{item:Json;threadId:string;turnId?:string;attachments?:Json[];streaming?:boolean;visible?:boolean;revealKey?:string;savedDetails?:ItemDetails;timestamp?:number;timeLabel?:string;projectRoot?:string;onOpenFile?:(path:string,fragment?:string)=>void;canFork?:boolean;showCitation?:boolean;onChanged?:()=>Promise<void>;userActions?:ReactNode}) {
   const {t,locale}=useLocale();
-  if(item.type==='userMessage')return <article className="message user"><div className="avatar">U</div><div className="message-body"><MessageHeader item={item} user timestamp={timestamp} timeLabel={timeLabel}/><div className="prose">{(item.content??[]).map((c:Json,i:number)=><div key={i}>{c.type==='localImage'&&attachments.some(a=>a.path===c.path)?<a href={attachments.find(a=>a.path===c.path)!.url} target="_blank" rel="noreferrer"><img className="history-image" src={attachments.find(a=>a.path===c.path)!.url} alt={attachments.find(a=>a.path===c.path)!.name}/></a>:c.type==='image'&&item.imagePreviews?.length?null:c.type==='localImage'||c.type==='image'?<span>{t('session.image.nativeAttachment')}</span>:c.text??`[${c.type}]`}</div>)}</div><NativeImages threadId={threadId} turnId={turnId} item={item}/></div></article>;
-  if(item.type==='agentMessage')return <article className="message"><div className="avatar codex">A</div><div className="message-body"><MessageHeader item={item} timestamp={timestamp} timeLabel={timeLabel}/>{item.delivery==='async'&&item.questions?.length&&turnId?<AsyncQuestions item={item} threadId={threadId} turnId={turnId}/>:<RichMessage text={item.text??''} threadId={threadId} itemId={String(item.id??turnId??'message')} onDraft={text=>window.dispatchEvent(new CustomEvent('rich-content-draft',{detail:{threadId,text}}))} actions={item.delivery!=='async'?<MessageActions threadId={threadId} turnId={turnId} canFork={canFork} memoryCitation={showCitation?item.memoryCitation:undefined} onChanged={onChanged}/>:undefined} streaming={streaming} linkScope={threadId+'|'+(projectRoot??'')} resolveImage={projectRoot?url=>fileImageUrl(threadId,'',url,location.origin,projectRoot):undefined} resolveUrl={projectRoot&&onOpenFile?url=>chatFileUrl(threadId,projectRoot,url):undefined} onLink={url=>{const path=linkedFile(threadId,'',url);if(!path||!onOpenFile)return false;onOpenFile(path,linkFragment(url));return true;}}/>}<NativeImages threadId={threadId} turnId={turnId} item={item}/></div></article>;
+  const {url:scopedUrl}=useConversationScope();
+  const hasFileOpener=!!onOpenFile;
+  const links=useMemo(()=>({
+    linkScope:threadId+'|'+(projectRoot??''),
+    resolveImage:projectRoot?(url:string)=>scopedUrl(fileImageUrl(threadId,'',url,location.origin,projectRoot)):undefined,
+    resolveUrl:projectRoot&&hasFileOpener?(url:string)=>scopedUrl(chatFileUrl(threadId,projectRoot,url)):undefined,
+  }),[threadId,projectRoot,hasFileOpener,scopedUrl]);
+  const onLink=useCallback((url:string)=>{
+    const path=linkedFile(threadId,'',url);
+    if(!path||!onOpenFile)return false;
+    onOpenFile(path,linkFragment(url));
+    return true;
+  },[threadId,onOpenFile]);
+  if(item.type==='userMessage')return <MessageLayout user heading={<MessageHeader item={item} user timestamp={timestamp} timeLabel={timeLabel}/>}>
+    <div className="prose">{(item.content??[]).map((c:Json,i:number)=><div key={i}>{c.type==='localImage'&&attachments.some(a=>a.path===c.path)?<a href={scopedUrl(attachments.find(a=>a.path===c.path)!.url)} target="_blank" rel="noreferrer"><img className="history-image" src={scopedUrl(attachments.find(a=>a.path===c.path)!.url)} alt={attachments.find(a=>a.path===c.path)!.name}/></a>:c.type==='image'&&item.imagePreviews?.length?null:c.type==='localImage'||c.type==='image'?<span>{t('session.image.nativeAttachment')}</span>:c.text??`[${c.type}]`}</div>)}</div>
+    <NativeImages threadId={threadId} turnId={turnId} item={item}/>{userActions}
+  </MessageLayout>;
+  if(item.type==='agentMessage')return <article className="message"><div className="avatar codex">A</div><div className="message-body"><MessageHeader item={item} timestamp={timestamp} timeLabel={timeLabel}/>{item.delivery==='async'&&item.questions?.length&&turnId?<AsyncQuestions item={item} threadId={threadId} turnId={turnId}/>:<RichMessage text={item.text??''} threadId={threadId} itemId={String(item.id??turnId??'message')} onDraft={text=>window.dispatchEvent(new CustomEvent('rich-content-draft',{detail:{threadId,text}}))} actions={item.delivery!=='async'?<MessageActions threadId={threadId} turnId={turnId} canFork={canFork} memoryCitation={showCitation?item.memoryCitation:undefined} onChanged={onChanged}/>:undefined} streaming={streaming} {...links} onLink={onLink}/>}<NativeImages threadId={threadId} turnId={turnId} item={item}/></div></article>;
   if(item.type==='commandExecution')return <Command item={item} threadId={threadId} turnId={turnId} visible={visible} savedDetails={savedDetails}/>;
   if(item.type==='imageView')return <ViewedImage key={threadId+'|'+item.id} item={item} threadId={threadId} projectRoot={projectRoot} visible={visible} revealKey={revealKey} savedDetails={savedDetails}/>;
   if(item.type==='imageGeneration')return <GeneratedImage item={item} threadId={threadId} turnId={turnId}/>;
@@ -144,6 +176,7 @@ function Step({item,threadId,turnId,savedDetails}:{item:Json;threadId:string;tur
 }
 
 function Command({item,threadId,turnId,visible,savedDetails}:{item:Json;threadId:string;turnId?:string;visible:boolean;savedDetails?:ItemDetails}){
+  const {api}=useConversationScope();
   const {t,text,locale}=useLocale();
   const version=JSON.stringify([threadId,turnId,item.id,item.outputChars,item.outputBytes]);
   const [open,setOpen]=useState(savedDetails?.open??false),[output,setOutput]=useState<string|null>(savedDetails?.outputVersion===version?savedDetails.output??null:null),[error,setError]=useState<UiText>(''),[loading,setLoading]=useState(false),[attempt,setAttempt]=useState(0);
@@ -172,7 +205,11 @@ function Command({item,threadId,turnId,visible,savedDetails}:{item:Json;threadId
 
 export function Pending({pending,items,respond,busy}:{pending:Json;items:Json[];respond:(answer:Json)=>Promise<void>;busy:boolean}) {
   const {t}=useLocale();
-  const p=pending.params,[answers,setAnswers]=useState<Record<string,string>>({}),[content,setContent]=useState<Json>({});
+  const p=pending.params,[answers,setAnswers]=useState<Record<string,string>>({}),[content,setContent]=useState<Json>(()=>Object.fromEntries(
+    Object.entries(p.requestedSchema?.properties??{}).flatMap(([key,schema]:[string,any])=>schema?.default===undefined?[]:[[key,schema.default]])));
+  const changeField=(key:string,value:unknown)=>setContent((previous:Json)=>{
+    const next={...previous};if(value===undefined)delete next[key];else next[key]=value;return next;
+  });
   const method=pending.method as string;
   const command=method.includes('commandExecution'),file=method.includes('fileChange'),permission=method.includes('permissions'),questions=method.includes('requestUserInput'),mcp=method.toLowerCase().includes('elicitation');
   const properties=p.requestedSchema?.properties??{},required=p.requestedSchema?.required??[];
@@ -184,7 +221,7 @@ export function Pending({pending,items,respond,busy}:{pending:Json;items:Json[];
     {questions?<form onSubmit={e=>{e.preventDefault();void respond({answers:Object.fromEntries((p.questions??[]).map((q:Json)=>[q.id,{answers:[answers[q.id]??'']}]))});}}><QuestionFields questions={p.questions??[]} values={answers} onChange={(id,value)=>setAnswers(old=>({...old,[id]:value}))} disabled={busy}/><button className="primary" disabled={busy||(p.questions??[]).some((q:Json)=>!answers[q.id]?.trim())}>{t('session.approval.answer')}</button></form>:null}
     {mcp?<form onSubmit={e=>{e.preventDefault();void respond({action:'accept',content:p.mode==='url'?null:content,_meta:null});}}>
       {p._meta?.tool_params?<details open><summary>{t('session.approval.params')}</summary><pre>{pretty(p._meta.tool_params)}</pre></details>:null}
-      {p.mode==='url'?<p>{/^https?:\/\//i.test(p.url)?<a href={p.url} target="_blank" rel="noreferrer">{t('session.approval.openUrl',p.serverName)}</a>:<span>{t('session.approval.protocol')}</span>}</p>:Object.entries(properties).map(([key,schema]:[string,any])=><label key={key}>{schema.title??key}<span className="muted small">{schema.description}</span>{schema.enum?<select required={required.includes(key)} value={content[key]??''} onChange={e=>setContent({...content,[key]:e.target.value})}><option value="" disabled>{t('session.approval.select')}</option>{schema.enum.map((value:any)=><option key={String(value)} value={value}>{String(value)}</option>)}</select>:schema.type==='boolean'?<select required={required.includes(key)} value={content[key]===undefined?'':String(content[key])} onChange={e=>setContent({...content,[key]:e.target.value==='true'})}><option value="" disabled>{t('session.approval.select')}</option><option value="true">{t('session.approval.yes')}</option><option value="false">{t('session.approval.no')}</option></select>:<input required={required.includes(key)} type={['number','integer'].includes(schema.type)?'number':schema.format==='email'?'email':'text'} step={schema.type==='integer'?1:'any'} min={schema.minimum} max={schema.maximum} minLength={schema.minLength} maxLength={schema.maxLength} onChange={e=>setContent({...content,[key]:['number','integer'].includes(schema.type)?Number(e.target.value):e.target.value})}/>}</label>)}
+      {p.mode==='url'?<p>{/^https?:\/\//i.test(p.url)?<a href={p.url} target="_blank" rel="noreferrer">{t('session.approval.openUrl',p.serverName)}</a>:<span>{t('session.approval.protocol')}</span>}</p>:Object.entries(properties).map(([key,schema]:[string,any])=><label key={key}>{schema.title??key}<span className="muted small">{schema.description}</span>{schema.enum?<select required={required.includes(key)} value={content[key]??''} onChange={e=>setContent({...content,[key]:e.target.value})}><option value="" disabled>{t('session.approval.select')}</option>{schema.enum.map((value:any)=><option key={String(value)} value={value}>{String(value)}</option>)}</select>:schema.type==='boolean'?<select required={required.includes(key)} value={content[key]===undefined?'':String(content[key])} onChange={e=>setContent({...content,[key]:e.target.value==='true'})}><option value="" disabled>{t('session.approval.select')}</option><option value="true">{t('session.approval.yes')}</option><option value="false">{t('session.approval.no')}</option></select>:<input defaultValue={schema.default} required={required.includes(key)} type={['number','integer'].includes(schema.type)?'number':schema.format==='email'?'email':'text'} step={schema.type==='integer'?1:'any'} min={schema.minimum} max={schema.maximum} minLength={schema.minLength} maxLength={schema.maxLength} onChange={e=>changeField(key,e.target.value===''?undefined:['number','integer'].includes(schema.type)?Number(e.target.value):e.target.value)}/>}</label>)}
       {unsupported?<p className="notice">{t('session.approval.unsupportedFields')}</p>:null}<div className="actions"><button className="primary" disabled={busy||unsupported}>{t('session.approval.confirm')}</button><button type="button" disabled={busy} onClick={()=>void respond({action:'decline',content:null,_meta:null})}>{t('session.approval.decline')}</button><button type="button" disabled={busy} onClick={()=>void respond({action:'cancel',content:null,_meta:null})}>{t('session.approval.cancel')}</button></div>
     </form>:null}
     {!command&&!file&&!permission&&!questions&&!mcp?<p className="notice">{t('session.approval.unsupported')}</p>:null}

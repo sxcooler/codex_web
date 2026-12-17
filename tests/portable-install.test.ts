@@ -46,8 +46,8 @@ test('portable rejects old prerelease or unknown CLI versions without installati
  for(const stdout of ['codex-cli 0.160.0\n','codex-cli 0.160.1-alpha.1\n','codex-cli fixture-private-output\n']){
   t.mock.method(childProcess,'spawnSync',()=>({status:0,stdout,stderr:''}));
   assert.equal(await portable.discoverPortableCodex(f.bin),undefined);
-  await assert.rejects(portable.loadPortableConfig(f.dir),/Codex CLI >= 0\.160\.1/);
-  await assert.rejects(portable.loadPortableConfig(f.dir,f.terminal(['0'])),/退出/);
+  assert.equal((await portable.loadPortableConfig(f.dir)).codexBin,f.bin);
+  await assert.rejects(portable.loadPortableConfig(f.dir,f.terminal(['0']),true),/退出/);
   assert.equal(await readFile(join(f.dir,'config.json'),'utf8'),original);assert.equal(f.installCalls.length,0);
  }
 });
@@ -77,10 +77,10 @@ test('portable discovers verified configured, official and PATH executables with
   assert.equal(f.installCalls.length, 0);
 });
 
-test('portable defaults to manual installation and cancellation leaves no saved configuration', async t => {
+test('portable opens explicitly selected manual installation and cancellation leaves no saved configuration', async t => {
   const f = await fixture(t);
   assert.equal(typeof portable.loadPortableConfig, 'function');
-  await assert.rejects(portable.loadPortableConfig(f.dir, f.terminal([f.dir, '3100', '', '0'])), /退出|取消/);
+  await assert.rejects(portable.loadPortableConfig(f.dir, f.terminal([f.dir, '3100', '1', '0'])), /退出|取消/);
   assert.equal(f.installCalls.length, 0);
   assert.equal(f.opens(), 1);
   await assert.rejects(readFile(join(f.dir, 'config.json')), { code: 'ENOENT' });
@@ -121,7 +121,7 @@ test('portable repairs invalid saved CLI with quoted path and preserves other co
   await mkdir(join(selected, '..')); await writeFile(selected, 'fake'); f.installed.add(selected);
   const original = { port: 3200, origin: 'https://example.test', workRoot: f.dir, codexBin: 'missing.exe', custom: 'preserved' };
   await writeFile(join(f.dir, 'config.json'), JSON.stringify(original));
-  const config = await portable.loadPortableConfig(f.dir, f.terminal(['3', 'invalid.cmd', '3', `"${selected}"`]));
+  const config = await portable.loadPortableConfig(f.dir, f.terminal(['3', 'invalid.cmd', '3', `"${selected}"`]),true);
   assert.deepEqual(config, { ...original, codexBin: resolve(selected) });
   assert.deepEqual(JSON.parse(await readFile(join(f.dir, 'config.json'), 'utf8')), config);
   assert.equal(f.installCalls.length, 0);
@@ -146,8 +146,8 @@ test('portable missing CLI cannot install noninteractively or overwrite cancelle
   const original = { port: 3200, origin: 'http://localhost:3200', workRoot: f.dir, codexBin: 'missing.exe' };
   await writeFile(join(f.dir, 'config.json'), JSON.stringify(original));
   assert.equal(Boolean(process.stdin.isTTY), false, 'Run this test with noninteractive stdin');
-  await assert.rejects(portable.loadPortableConfig(f.dir), windows ? /Start\.cmd/ : /Start\.sh/);
-  await assert.rejects(portable.loadPortableConfig(f.dir, f.terminal(['0'])), /退出|取消/);
+  assert.deepEqual(await portable.loadPortableConfig(f.dir),original);
+  await assert.rejects(portable.loadPortableConfig(f.dir, f.terminal(['0']),true), /退出|取消/);
   assert.deepEqual(JSON.parse(await readFile(join(f.dir, 'config.json'), 'utf8')), original);
   assert.equal(f.installCalls.length, 0);
 });
@@ -185,4 +185,11 @@ test('portable first configuration rejects occupied port without saving config',
   await assert.rejects(portable.loadPortableConfig(f.dir, f.terminal([f.dir, String(address.port)])), /端口.*已占用/);
   assert.equal(listener.listening, true);
   await assert.rejects(readFile(join(f.dir, 'config.json')), { code: 'ENOENT' });
+});
+
+test('portable defaults to continuing without a Codex installation',async t=>{
+  const f=await fixture(t),config=await portable.loadPortableConfig(f.dir,f.terminal([f.dir,'3100','']));
+  assert.equal(config.codexBin,undefined);
+  assert.equal(f.opens(),0);assert.equal(f.installCalls.length,0);
+  assert.deepEqual(await portable.loadPortableConfig(f.dir),JSON.parse(JSON.stringify(config)));
 });

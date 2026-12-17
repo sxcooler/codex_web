@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {createServer} from 'vite';
 import {chromium} from 'playwright';
+import {openSessionSearch,withSessionFilters} from './fixtures/sidebar-controls.mjs';
 import {mkdir,readFile,writeFile} from 'node:fs/promises';
 import {resolve,extname} from 'node:path';
 import {createHash} from 'node:crypto';
@@ -45,13 +46,18 @@ try{
   const list=()=>requests.filter(request=>request.path==='/api/sessions'),idle=async()=>await page.locator('nav.recent').getAttribute('aria-busy')==='false',links=()=>page.locator('.session-link').count(),alert=()=>page.getByRole('alert').filter({hasText:'最近会话同步失败'});
   const hide=async()=>{await page.evaluate(()=>{window.recoveryVisibility='hidden';document.dispatchEvent(new Event('visibilitychange'));});await until(()=>streams.size===0,'hidden page releases its stream');};
   const wake=()=>page.evaluate(()=>{window.recoveryVisibility='visible';document.dispatchEvent(new Event('visibilitychange'));for(const kind of ['focus','pageshow','online'])window.dispatchEvent(new Event(kind));});
-  await page.getByRole('button',{name:'展开左侧栏',exact:true}).click();await page.getByRole('combobox',{name:'会话分组方式'}).selectOption('flat');
+  await page.getByRole('button',{name:'展开左侧栏',exact:true}).click();await withSessionFilters(page,filters=>filters.getByRole('combobox',{name:'会话分组方式'}).selectOption('flat'));
   // The second cold page also reconciles the list generation advanced by the first.
   if(listGeneration>0)await until(()=>requests.slice(beforeEntry).some(r=>r.path==='/api/sessions'&&r.query.recovery==='shared-update'&&r.closed),'cold list generation reconciled before measuring focus');
   await until(async()=>streams.size===1&&await links()===5&&await idle(),'initial list must settle');const quiet=list().length;await wake();await pause(250);assert.equal(list().length,quiet,'already-visible synchronized focus/pageshow/online must remain quiet');
   await page.getByRole('button',{name:'加载更多',exact:true}).click();await until(async()=>await links()===8&&await idle(),'load more must preserve both pages');
   mode='fail';emit();await alert().waitFor();assert.equal(await links(),8);
-  mode='hold';emit(2);await until(()=>held.filter(item=>!item.entry.closed).length===2,'both pending page reads must start');
+  const holdSecondPage=async version=>{
+   mode='hold';emit(version);await until(()=>held.some(item=>!item.entry.closed&&!item.entry.query.cursor),'first retained page must start');
+   held.find(item=>!item.entry.closed&&!item.entry.query.cursor).answer();
+   await until(()=>held.some(item=>!item.entry.closed&&item.entry.query.cursor==='isolated-page-2'),'second retained page follows its cursor');
+  };
+  await holdSecondPage(2);
   await hide();const hiddenCount=list().length;
   for(const item of held.filter(item=>!item.entry.closed))item.answer();
   for(let n=0;n<50;n++)emit(10+n);
@@ -64,28 +70,30 @@ try{
   assert.equal(await links(),8);assert.equal(await alert().count(),0);
 
   await hide();mode='fail';emit();await wake();await alert().waitFor();assert.equal(await links(),8,'failed update preserves rows');
-  mode='ok';await page.getByRole('button',{name:'刷新最近会话',exact:true}).click();
+  // At phone width the dismissible alert covers the top toolbar.
+  if(width===390)await alert().getByRole('button',{name:'关闭会话同步提醒',exact:true}).click();
+  mode='ok';const manualStart=list().length;await page.getByRole('button',{name:'刷新最近会话',exact:true}).click();
   await until(async()=>await idle()&&await alert().count()===0,'manual retry clears failure');
-  assert.ok(list().at(-1).query.refresh==='true'&&list().at(-1).query.recovery==='manual');
+  assert.ok(list()[manualStart].query.refresh==='true'&&list()[manualStart].query.recovery==='manual');
   mode='hold';emit(200);await alert().filter({hasText:'读取超时'}).waitFor();
   assert.ok(await page.evaluate(()=>recoveryBudgets.includes(40000)),'list timeout must be 40 seconds');
   await hide();mode='ok';emit();await wake();await until(async()=>await idle()&&await alert().count()===0,'a changed list recovers after timeout');
 
-  await page.locator('.session-search input').fill('alpha');await until(async()=>await links()===5&&(await page.locator('.session-link').first().textContent()).includes('alpha')&&await idle(),'search identity replaces previous rows');
+  const search=await openSessionSearch(page);await search.fill('alpha');await until(async()=>await links()===5&&(await page.locator('.session-link').first().textContent()).includes('alpha')&&await idle(),'search identity replaces previous rows');
   await page.getByRole('button',{name:'加载更多',exact:true}).click();await until(async()=>await links()===8&&await idle(),'search next page loads');
   await hide();const searchStart=list().length;emit();await wake();await until(async()=>list().length===searchStart+2&&await idle(),'changed search pages recover');
   assert.ok(list().slice(searchStart).every(request=>request.query.searchTerm==='alpha'));assert.deepEqual(list().slice(searchStart).map(request=>request.query.cursor??null),[null,'isolated-page-2']);
-  await page.getByRole('combobox',{name:'会话分组方式'}).selectOption('project');const group=page.locator('.project-session-group').first();await until(()=>group.count().then(Boolean),'project group missing');
+  await withSessionFilters(page,filters=>filters.getByRole('combobox',{name:'会话分组方式'}).selectOption('project'));const group=page.locator('.project-session-group').first();await until(()=>group.count().then(Boolean),'project group missing');
   assert.equal(await group.locator('.session-link').count(),3);await group.getByRole('button',{name:'更多',exact:true}).click();assert.equal(await group.locator('.session-link').count(),6);
-  await group.locator(':scope > summary').click();await hide();const groupedStart=list().length;await wake();await until(()=>streams.size===1,'grouped view reconnects');await pause(250);
-  assert.equal(list().length,groupedStart);assert.equal(await group.locator(':scope > summary').getAttribute('aria-expanded'),'false');await group.locator(':scope > summary').click();assert.equal(await group.locator('.session-link').count(),6,'shown count survives recovery');
+  await group.locator('.project-session-toggle').click();await hide();const groupedStart=list().length;await wake();await until(()=>streams.size===1,'grouped view reconnects');await pause(250);
+  assert.equal(list().length,groupedStart);assert.equal(await group.locator('.project-session-toggle').getAttribute('aria-expanded'),'false');await group.locator('.project-session-toggle').click();assert.equal(await group.locator('.session-link').count(),6,'shown count survives recovery');
   await page.locator('.session-link').first().click();await until(async()=>await page.locator('.session-actions-trigger').getAttribute('aria-busy')==='false','fake session settles');await pause(300);if(width<=1280)await page.getByRole('button',{name:'展开左侧栏',exact:true}).click();await hide();const sessionStart=list().length;await wake();
   const threadStream=()=>[...streams].find(stream=>/^\/api\/sessions\/[^/]+\/events/.test(stream.req.url));
   await until(async()=>!!threadStream()&&await page.locator('.connection.online').count()===1,'the thread stream must be ready after foreground history recovery');
   assert.equal(list().length,sessionStart,'stable thread return keeps sidebar');
   const original=threadStream();original.end();await until(()=>threadStream()&&threadStream()!==original,'the native EventSource reconnects');
   await pause(250);assert.equal(list().length,sessionStart,'unchanged transport reconnect keeps sidebar');
-  mode='hold';const burstStart=list().length;emit(300);await until(()=>list().length===burstStart+2,'active multi-page read missing');
+  const burstStart=list().length;await holdSecondPage(300);assert.equal(list().length,burstStart+2,'active multi-page read missing');
   for(let n=0;n<50;n++)emit(400+n);await pause(150);mode='ok';for(const item of held.filter(item=>!item.entry.closed))item.answer();
   await until(async()=>list().length>=burstStart+4&&await idle(),'active read drains pending changes');assert.equal(list().length-burstStart,4,'50 events produce one active and one pending page set');
   await page.screenshot({path:resolve(evidence,'recovered-'+width+'.png')});results.push({width,noHiddenReads:true,unchangedReconnectReads:0,changedPages:2,searchIdentityRetained:true,shownCountAndCollapseRetained:true,errorRecovery:true,listDeadline40000:true,activePlusOnePending:true});await page.close();

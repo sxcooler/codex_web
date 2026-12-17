@@ -24,6 +24,16 @@ test('authenticated passive HTTP reads preserve sleep across the complete native
   const response=await app.inject({url,headers:passive});assert.equal(response.statusCode,200,url);assert.equal(response.json().deferred,true,url);
  }
  const catalog=await app.inject({url:'/api/project-catalog',headers:passive});assert.equal(catalog.statusCode,200);assert.equal(catalog.json().stale,true);
+ const historyUrl='/api/workbench/history?days=3&summaries=0';
+ assert.equal((await app.inject({url:historyUrl,headers:{host:'localhost:3000'}})).statusCode,401);
+ const history=await app.inject({url:historyUrl,headers:passive});
+ assert.equal(history.statusCode,200,history.body);
+ assert.equal(history.headers['cache-control'],'no-store');
+ assert.deepEqual(history.json().rows,[]);
+ assert.deepEqual(history.json().summaries,{});
+ assert.equal((await app.inject({url:'/api/workbench/history?days=2',headers:passive})).statusCode,400);
+ const summary=await app.inject({url:'/api/workbench/summary',method:'POST',headers,payload:{projectId:null,days:7}});
+ assert.equal(summary.statusCode,202,summary.body);
  assert.equal(runtime.diagnosticState().native,undefined,'passive routes must not create any native process');
  runtime.setViewerCount(1);
  const models=await app.inject({url:'/api/models',headers});assert.equal(models.statusCode,200);assert.ok(models.json().data.length);assert.equal(runtime.isRunning(),true);

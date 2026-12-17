@@ -9,6 +9,11 @@ const mainModule=compiled?html.match(/<script[^>]+src="([^"]+)"/)[1]:'/src/web/m
 if(compiled){assert.equal(await readFile(dist+'/sw.js','utf8'),await readFile('public/sw.js','utf8'),'production fixture must serve the current ServiceWorker');assert.ok((await readFile(dist+mainModule,'utf8')).includes('codex-notification-route'),'production fixture must include the current React route probe');}
 const evidence=process.env.CODEX_WEB_TEST_EVIDENCE_DIR??('.local/notification-url-20261009/browser-'+Date.now());await mkdir(evidence,{recursive:true});
 const requests=[],streams=new Set(),errors=[],routeProbes=[],resources=[],pushChecks=[];let authenticated=true,failHistory=false,holdCompiledMain=false,heldCompiledMain;
+const canonicalId='00000000-0000-4000-8000-000000000010',canonicalPath='/conversations/'+canonicalId;
+const reusedId='00000000-0000-4000-8000-000000000011',reusedPath='/conversations/'+reusedId;
+const archiveId='00000000-0000-4000-8000-000000000012',archivePath='/conversations/'+archiveId;
+let canonicalUnavailable=true;
+let identityCapable=false;
 const items=Array.from({length:25},(_,i)=>({id:'item-'+i,type:'agentMessage',phase:'final_answer',text:'隔离通知验证 '+i+'\n\n'+('阅读位置验证。'.repeat(45))}));
 items[6]={...items[6],phase:'commentary'};items[7]={id:'item-7',type:'commandExecution',command:'isolated fixture',status:'completed',aggregatedOutput:'isolated output'};
 const turn=(id,list=items)=>({id,status:'completed',items:list});
@@ -21,10 +26,15 @@ const vite=await createServer({cacheDir:resolve(evidence,'vite-cache'),server:{h
   const file=extname(path)?path:dist+'/index.html',types={'.js':'application/javascript','.css':'text/css','.html':'text/html','.svg':'image/svg+xml','.png':'image/png','.webmanifest':'application/manifest+json'};
   const serve=()=>void readFile(file).then(body=>{res.writeHead(200,{'content-type':types[extname(file)]??'application/octet-stream'});res.end(body);}).catch(()=>res.writeHead(404).end());
   if(holdCompiledMain&&url.pathname===mainModule){heldCompiledMain=serve;return;}serve();return;
- }requests.push({path:url.pathname,query:url.search,method:req.method});
+ }requests.push({path:url.pathname,query:url.search,method:req.method,identity:req.headers['x-web-conversation']});
  const json=(value,status=200)=>{res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify(value));};
  if(url.pathname.endsWith('/events')){res.threadId=url.pathname.split('/')[3];res.writeHead(200,{'content-type':'text/event-stream','cache-control':'no-cache'});res.write('event: ready\ndata: {}\n\n');streams.add(res);res.on('close',()=>streams.delete(res));return;}
- if(url.pathname==='/api/auth/session')return json({authenticated,csrfToken:'fixture'});
+ if(url.pathname==='/api/auth/session')return json({authenticated,csrfToken:'fixture',...(identityCapable?{conversationIdentity:true}:{})});
+ if(url.pathname==='/api'+canonicalPath)return canonicalUnavailable?json({error:'Fixture unavailable'},503):json({conversationId:canonicalId,source:'native',sourceId:'canonical-native',agentId:'codex',conversationUrl:canonicalPath,legacyUrl:'/sessions/canonical-native'});
+ if(url.pathname==='/api'+reusedPath)return json({conversationId:reusedId,source:'native',sourceId:'canonical-native',agentId:'codex',conversationUrl:reusedPath,legacyUrl:'/sessions/canonical-native'});
+ if(url.pathname==='/api'+archivePath)return json({conversationId:archiveId,source:'native',sourceId:'canonical-archive',agentId:'codex',conversationUrl:archivePath,legacyUrl:'/sessions/canonical-archive'});
+ if(url.pathname==='/api/conversation-aliases/native/canonical-native')return json({conversationId:canonicalId,source:'native',sourceId:'canonical-native',agentId:'codex',conversationUrl:canonicalPath,legacyUrl:'/sessions/canonical-native'});
+ if(url.pathname==='/api/conversation-aliases/native/rejected-identity')return json({error:'Unverified native alias',code:'CONVERSATION_SCOPE_CHANGED'},409);
  if(url.pathname==='/api/auth/login'){authenticated=true;return json({csrfToken:'fixture'});}
  if(url.pathname==='/api/account/usage')return json({accountId:null});
  if(url.pathname==='/api/projects')return json({projects:[]});
@@ -32,7 +42,7 @@ const vite=await createServer({cacheDir:resolve(evidence,'vite-cache'),server:{h
  if(url.pathname.startsWith('/api/permission-modes'))return json({modes:[]});
  if(url.pathname==='/api/sessions')return json({data:[{id:'target',name:'隔离通知验证'}],nextCursor:null});
  const match=/^\/api\/sessions\/([\w-]+)(.*)$/.exec(url.pathname);if(match){const [,id,suffix]=match;
-  if(!suffix)return json(snapshot(id));
+  if(!suffix)return json({...snapshot(id),...(id==='canonical-archive'?{archived:true,phase:'RELEASED'}:{})});
   if(suffix==='/history'){if(failHistory)return json({error:'隔离分页失败'},503);const page=Number(url.searchParams.get('before').split('-').at(-1));return json({turns:[turn('older-turn-'+page,[{id:'older-item-'+page,type:'agentMessage',phase:'final_answer',text:'旧轮答复 '+page}])],nextCursor:'older-'+(page+1)});}
   return json({});
  }return json({});
@@ -64,7 +74,83 @@ try{
  const initialPending=await context.newPage();let heldInitial;await initialPending.route('**/api/sessions/initial-pending',route=>{heldInitial=route;});await initialPending.goto(origin+'/sessions/initial-pending?notification=1&turnId=current&itemId=item-4&kind=complete');await until(async()=>!!heldInitial,'initial snapshot must be held');assert.equal(new URL(initialPending.url()).searchParams.get('itemId'),'item-4','a pending initial snapshot must retain its target');await heldInitial.continue();await until(async()=>await initialPending.locator('[data-item-id="item-4"]').count()===1&&await initialPending.locator('[data-item-id="item-4"]').evaluate(el=>el===document.activeElement),'initial snapshot must locate before consumption');await consumed(initialPending);await initialPending.close();
  for(const [query,shouldConsume]of [['notification=1&view=legacy',true],['notification=1&itemId=..%2F..%2Fsecret&view=invalid',false]]){const compatibility=await context.newPage();await compatibility.goto(origin+'/sessions/compatibility?'+query+'#compatibility');await compatibility.locator('[data-item-id="item-24"]').waitFor();if(shouldConsume)await consumed(compatibility);else assert.equal(new URL(compatibility.url()).searchParams.get('itemId'),'../../secret','invalid targets must never be treated as a handled valid notification');assert.equal(new URL(compatibility.url()).hash,'#compatibility');assert.equal(await compatibility.locator('.notification-target').count(),0,'legacy and invalid targets must not invent a position');await compatibility.close();}
  await page.evaluate(()=>navigator.serviceWorker.register('/sw.js'));await until(async()=>await context.serviceWorkers().length===1,'actual ServiceWorker must start');const worker=context.serviceWorkers()[0];
- const deliver=async target=>{const result=await worker.evaluate(async target=>{const clients=(await self.clients.matchAll({type:'window',includeUncontrolled:true})).filter(client=>client.frameType==='top-level'&&new URL(client.url).origin===self.location.origin);const deadline=performance.now()+5000,client=await currentThreadClient(clients,target.threadId,deadline);return {accepted:!!client&&await deliverNotificationTarget(client,target,deadline),clientId:client?.id,creationUrl:client?.url};},target);assert.equal(result.accepted,true,'actual worker must probe the current route and receive its matching target acknowledgment');return result;};
+ const deliver=async(target,serviceWorker=worker)=>{const result=await serviceWorker.evaluate(async target=>{const clients=(await self.clients.matchAll({type:'window',includeUncontrolled:true})).filter(client=>client.frameType==='top-level'&&new URL(client.url).origin===self.location.origin);const deadline=performance.now()+5000,client=await currentThreadClient(clients,target,deadline);return {accepted:!!client&&await deliverNotificationTarget(client,target,deadline),clientId:client?.id,creationUrl:client?.url};},target);assert.equal(result.accepted,true,'actual worker must probe the current route and receive its matching target acknowledgment');return result;};
+ const modern=await browser.newContext({locale:'zh-CN',viewport:{width:390,height:844}});
+ await modern.addInitScript(()=>Object.defineProperty(navigator.serviceWorker,'startMessages',{value:undefined}));
+ const canonical=await modern.newPage();canonical.on('pageerror',e=>errors.push(e.message));
+ await canonical.goto(origin+canonicalPath+'?view=narrow&notification=1&turnId=current&itemId=item-4#reading');
+ assert.equal(await canonical.evaluate(()=>typeof navigator.serviceWorker.startMessages),'undefined');
+ await canonical.getByRole('alert').filter({hasText:'Fixture unavailable'}).waitFor({timeout:4000});
+ assert.equal(new URL(canonical.url()).searchParams.get('itemId'),'item-4');
+ assert.equal(requests.filter(row=>row.path==='/api/sessions/canonical-native').length,0);
+ canonicalUnavailable=false;
+ await canonical.getByRole('button',{name:'重试',exact:true}).click();
+ await until(async()=>await canonical.locator('[data-item-id="item-4"]').count()===1&&await canonical.locator('[data-item-id="item-4"]').evaluate(el=>el===document.activeElement),'the canonical deep link must locate its native item');
+ await consumed(canonical);
+ assert.equal(new URL(canonical.url()).search,'?view=narrow');assert.equal(new URL(canonical.url()).hash,'#reading');
+ await canonical.evaluate(()=>navigator.serviceWorker.register('/sw.js'));await until(async()=>modern.serviceWorkers().length===1,'modern service worker must start');const modernWorker=modern.serviceWorkers()[0];
+ await deliver({threadId:'canonical-native',conversationId:canonicalId,turnId:'current',itemId:'item-9',kind:'complete'},modernWorker);
+ await until(async()=>await canonical.locator('[data-item-id="item-9"]').evaluate(el=>el===document.activeElement),'service worker must target the verified native thread on its canonical URL');
+ await consumed(canonical);
+ await canonical.screenshot({path:evidence+'/canonical-native-390.png'});
+ const sameRaw=await modern.newPage();
+ await sameRaw.goto(origin+reusedPath);await sameRaw.locator('[data-item-id="item-24"]').waitFor();
+ assert.ok((await deliver({threadId:'canonical-native',conversationId:canonicalId,turnId:'current',itemId:'item-3'},modernWorker)).creationUrl.includes(canonicalPath));
+ assert.equal(await sameRaw.locator('.notification-target').count(),0);
+ assert.equal(await modernWorker.evaluate(async()=>await currentThreadClient(await self.clients.matchAll({type:'window',includeUncontrolled:true}),'canonical-native',performance.now()+500)===null),true,'a legacy notification for a known same-ID collision must not choose a tab');
+ assert.equal(await modernWorker.evaluate(()=>legacyRoutingAllowed()),false,'modern service worker must not assume a domain for old native notices');
+ await sameRaw.close();await canonical.bringToFront();
+ const clickDestination=async(data)=>modernWorker.evaluate(async data=>{
+  const original=self.clients.openWindow,opened=[];
+  self.clients.openWindow=async url=>{opened.push(url);return null;};
+  try{
+   const event=new ExtendableEvent('notificationclick');
+   Object.defineProperty(event,'notification',{value:{data,close(){}}});
+   const complete=new Promise(resolve=>{event.waitUntil=promise=>resolve(promise);});
+   self.dispatchEvent(event);await complete;
+   return opened.map(url=>new URL(url).pathname);
+  }finally{self.clients.openWindow=original;}
+ },data);
+ assert.deepEqual(await clickDestination({threadId:'missing-legacy',turnId:'current'}),['/']);
+ assert.deepEqual(await clickDestination({openWorkbench:true,url:'https://external.invalid/path'}),['/']);
+ assert.deepEqual(await clickDestination({threadId:'canonical-native',conversationId:reusedId}),[reusedPath]);
+ await canonical.locator('.composer textarea').fill('Write under the canonical binding');
+ await canonical.getByRole('button',{name:'发送',exact:true}).click();
+ await until(async()=>requests.some(row=>row.path==='/api/sessions/canonical-native/messages'),'the native conversation must accept a write');
+ assert.ok(requests.some(row=>row.path==='/api/sessions/canonical-native/messages'&&row.identity===canonicalId));
+ assert.ok(requests.some(row=>row.path==='/api/sessions/canonical-native/events'&&new URLSearchParams(row.query).get('webConversation')===canonicalId));
+ await canonical.locator('.composer textarea').fill('Keep this native draft');
+ await move(canonical,'/sessions/canonical-native');
+ assert.equal(await canonical.locator('.composer textarea').inputValue(),'Keep this native draft');
+ await canonical.goBack();
+ await canonical.locator('.composer textarea').waitFor();
+ assert.equal(await canonical.locator('.composer textarea').inputValue(),'Keep this native draft');
+ assert.equal(requests.filter(row=>row.path==='/api/sessions/canonical-native/release-on-leave').length,0);
+ await move(canonical,'/sessions/other');
+ await until(async()=>requests.some(row=>row.path==='/api/sessions/canonical-native/release-on-leave'&&row.identity===canonicalId),'leaving for a different native thread must release the verified conversation');
+ await canonical.close();
+ const archive=await modern.newPage();
+ await archive.goto(origin+archivePath);await archive.locator('[data-item-id="item-24"]').waitFor();
+ await archive.getByRole('status').filter({hasText:'会话已归档'}).waitFor({timeout:4000});
+ assert.equal(await archive.locator('.composer textarea').count(),0);
+ assert.equal(await archive.getByRole('button',{name:'恢复写入',exact:true}).count(),0);
+ assert.equal(requests.filter(row=>row.path.startsWith('/api/sessions/canonical-archive/')&&row.method==='POST').length,0);
+ await archive.close();
+ identityCapable=true;
+ const oldBookmark=await modern.newPage();
+ await oldBookmark.goto(origin+'/sessions/canonical-native');await oldBookmark.locator('.composer textarea').waitFor();
+ await oldBookmark.locator('.composer textarea').fill('Write from a cold legacy bookmark');
+ const legacyPosts=requests.filter(row=>row.path==='/api/sessions/canonical-native/messages').length;
+ await oldBookmark.getByRole('button',{name:'发送',exact:true}).click();
+ await until(async()=>requests.filter(row=>row.path==='/api/sessions/canonical-native/messages').length===legacyPosts+1,'cold legacy bookmark must send via its verified native session');
+ assert.equal(requests.filter(row=>row.path==='/api/sessions/canonical-native/messages').at(-1).identity,canonicalId);
+ assert.equal(requests.filter(row=>row.path==='/api/conversation-aliases/native/canonical-native').length,1);
+ await oldBookmark.goto(origin+'/sessions/rejected-identity');
+ await oldBookmark.getByRole('alert').filter({hasText:'Unverified native alias'}).waitFor();
+ assert.equal(requests.filter(row=>row.path==='/api/sessions/rejected-identity').length,0);
+ await oldBookmark.close();
+ await modern.close();
+ identityCapable=false;
  const moved=await context.newPage();await moved.addInitScript(()=>{const delayed=new WeakSet();window.fixtureRouteDelay=0;navigator.serviceWorker.addEventListener('message',event=>{if(!window.fixtureRouteDelay||event.data?.type!=='codex-notification-route'||delayed.has(event))return;event.stopImmediatePropagation();const forwarded=new MessageEvent('message',{data:event.data,origin:event.origin,source:event.source,ports:[...event.ports]});delayed.add(forwarded);setTimeout(()=>navigator.serviceWorker.dispatchEvent(forwarded),window.fixtureRouteDelay);},{capture:true});});await moved.goto(origin+'/sessions/other');await moved.locator('.composer textarea').waitFor();
  await move(page,'/sessions/other');await page.getByRole('heading',{name:'隔离通知验证 other',exact:true}).waitFor();
  await move(moved,'/sessions/target');await moved.getByRole('heading',{name:'隔离通知验证 target',exact:true}).waitFor();
@@ -104,12 +190,12 @@ try{
  await worker.evaluate(async()=>{for(const notification of await self.registration.getNotifications())notification.close();});await foreground.close();await baseFocusCdp.send('Emulation.setFocusEmulationEnabled',{enabled:true});await page.bringToFront();
  const race=await context.newPage();await race.goto(origin+'/sessions/history-race');await race.locator('.composer textarea').waitFor();
  let heldHistory;await race.route('**/api/sessions/history-race/history?before=*',route=>{heldHistory=route;});
- const beginManual=async()=>{heldHistory=undefined;await race.getByRole('button',{name:'加载更早消息',exact:true}).click();await until(async()=>!!heldHistory,'manual history request must be held');};
+ const beginManual=async()=>{heldHistory=undefined;await race.locator('.timeline').press('Home');await until(async()=>!!heldHistory,'manual history request must be held');};
  const historyCount=()=>requests.filter(request=>request.path==='/api/sessions/history-race/history').length;
  await beginManual();await deliver({threadId:'history-race',turnId:'older-turn-1',itemId:'older-item-1',kind:'complete'});await new Promise(resolve=>setTimeout(resolve,150));assert.equal(new URL(race.url()).searchParams.get('itemId'),'older-item-1','pending history must retain its notification URL');assert.equal(await race.getByRole('status').filter({hasText:'未找到通知对应位置'}).count(),0,'a pending manual read must not be mistaken for an absent target');await heldHistory.continue();await until(async()=>await race.locator('[data-item-id="older-item-1"]').count()===1&&await race.locator('[data-item-id="older-item-1"]').evaluate(el=>el===document.activeElement),'notification must reuse and await the manual history job');await consumed(race);assert.equal(historyCount(),1);
  await beginManual();await deliver({threadId:'history-race',turnId:'older-turn-2',itemId:'older-item-2',kind:'complete'});await deliver({threadId:'history-race',turnId:'current',itemId:'item-4',kind:'complete'});await until(async()=>await race.locator('[data-item-id="item-4"]').evaluate(el=>el===document.activeElement),'new notification must cancel the old wait');await heldHistory.continue();await race.locator('[data-item-id="older-item-2"]').waitFor();await new Promise(resolve=>setTimeout(resolve,120));assert.equal(await race.locator('[data-item-id="item-4"]').evaluate(el=>el===document.activeElement),true,'settling a replaced wait must not steal focus');assert.equal(historyCount(),2);
  await beginManual();await deliver({threadId:'history-race',turnId:'older-turn-3',itemId:'older-item-3',kind:'complete'});await new Promise(resolve=>setTimeout(resolve,3100));assert.equal(new URL(race.url()).searchParams.get('itemId'),'older-item-3','the previous highlight timer must not consume a newer pending target');await race.evaluate(()=>window.dispatchEvent(new Event('pagehide')));await new Promise(resolve=>setTimeout(resolve,120));assert.equal(resources.filter(request=>request.path==='/api/sessions/history-race/history').length,3,'pagehide must not start a fourth history request while the notification wait settles');assert.equal(new URL(race.url()).searchParams.get('itemId'),'older-item-3','a paused notification must retain its unresolved target');assert.equal(await race.getByRole('status').filter({hasText:'未找到通知对应位置'}).count(),0,'pagehide must not report an unfinished target as absent');await race.goto(origin+'/');await heldHistory.continue().catch(()=>{});await new Promise(resolve=>setTimeout(resolve,120));assert.equal(new URL(race.url()).pathname,'/');assert.equal(historyCount(),2,'navigation must terminate the wait without issuing another history page');await race.close();
- const paused=await context.newPage();await paused.goto(origin+'/sessions/paused-history');await paused.locator('.composer textarea').waitFor();let pausedHistory;const pausedPattern='**/api/sessions/paused-history/history?before=*';await paused.route(pausedPattern,route=>{pausedHistory=route;});await paused.getByRole('button',{name:'加载更早消息',exact:true}).click();await until(async()=>!!pausedHistory,'paused manual read must be held');await deliver({threadId:'paused-history',turnId:'older-turn-1',itemId:'older-item-1',kind:'complete'});await paused.evaluate(()=>window.dispatchEvent(new Event('pagehide')));await new Promise(resolve=>setTimeout(resolve,120));assert.equal(new URL(paused.url()).searchParams.get('itemId'),'older-item-1','hidden unresolved notification target remains available for return');assert.equal(requests.filter(request=>request.path==='/api/sessions/paused-history/history').length,0,'hidden notification cannot send another history page');await pausedHistory.abort().catch(()=>{});await paused.unroute(pausedPattern);await paused.evaluate(()=>window.dispatchEvent(new Event('pageshow')));await until(async()=>await paused.locator('[data-item-id="older-item-1"]').count()===1&&await paused.locator('[data-item-id="older-item-1"]').evaluate(el=>el===document.activeElement),'returning viewer must resume its pending notification history lookup');await consumed(paused);assert.equal(requests.filter(request=>request.path==='/api/sessions/paused-history/history').length,1,'resumed lookup reads the missing page once');await paused.close();
+ const paused=await context.newPage();await paused.goto(origin+'/sessions/paused-history');await paused.locator('.composer textarea').waitFor();let pausedHistory;const pausedPattern='**/api/sessions/paused-history/history?before=*';await paused.route(pausedPattern,route=>{pausedHistory=route;});await paused.locator('.timeline').press('Home');await until(async()=>!!pausedHistory,'paused manual read must be held');await deliver({threadId:'paused-history',turnId:'older-turn-1',itemId:'older-item-1',kind:'complete'});await paused.evaluate(()=>window.dispatchEvent(new Event('pagehide')));await new Promise(resolve=>setTimeout(resolve,120));assert.equal(new URL(paused.url()).searchParams.get('itemId'),'older-item-1','hidden unresolved notification target remains available for return');assert.equal(requests.filter(request=>request.path==='/api/sessions/paused-history/history').length,0,'hidden notification cannot send another history page');await pausedHistory.abort().catch(()=>{});await paused.unroute(pausedPattern);await paused.evaluate(()=>window.dispatchEvent(new Event('pageshow')));await until(async()=>await paused.locator('[data-item-id="older-item-1"]').count()===1&&await paused.locator('[data-item-id="older-item-1"]').evaluate(el=>el===document.activeElement),'returning viewer must resume its pending notification history lookup');await consumed(paused);assert.equal(requests.filter(request=>request.path==='/api/sessions/paused-history/history').length,1,'resumed lookup reads the missing page once');await paused.close();
  const refreshing=await context.newPage();await refreshing.goto(origin+'/sessions/refresh-race');await refreshing.locator('.composer textarea').waitFor();let heldRead;await refreshing.route(url=>url.pathname==='/api/sessions/refresh-race'&&url.searchParams.get('restartHistory')==='true',route=>{heldRead=route;});await refreshing.getByRole('button',{name:'操作',exact:true}).click();await refreshing.getByRole('button',{name:'刷新当前会话'}).click();await until(async()=>!!heldRead,'full snapshot read must be held');await deliver({threadId:'refresh-race',turnId:'current',itemId:'refreshed-item',kind:'complete'});await new Promise(resolve=>setTimeout(resolve,150));assert.equal(await refreshing.getByRole('status').filter({hasText:'未找到通知对应位置'}).count(),0);const fresh=snapshot('refresh-race');fresh.thread.turns[0].items=[...items,{id:'refreshed-item',type:'agentMessage',phase:'final_answer',text:'刷新中到达的通知目标'}];await heldRead.fulfill({json:fresh});await until(async()=>await refreshing.locator('[data-item-id="refreshed-item"]').count()===1&&await refreshing.locator('[data-item-id="refreshed-item"]').evaluate(el=>el===document.activeElement),'notification must recheck the completed full snapshot');assert.equal(requests.filter(request=>request.path==='/api/sessions/refresh-race/history').length,0);await refreshing.close();
  await page.evaluate(()=>history.replaceState({...history.state,fixture:'worker-preserved'},'','?view=worker#worker-reading'));await deliver({threadId:'target',turnId:'current',itemId:'item-9',kind:'complete'});await until(async()=>await page.locator('[data-item-id="item-9"]').evaluate(el=>el===document.activeElement),'existing tab ServiceWorker target must focus new item');
  await consumed(page);assert.equal(new URL(page.url()).search,'?view=worker');assert.equal(new URL(page.url()).hash,'#worker-reading');assert.equal(await page.evaluate(()=>history.state.fixture),'worker-preserved');assert.deepEqual(await page.evaluate(()=>history.state.fixtureData),{reading:['item-0',7]});

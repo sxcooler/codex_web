@@ -1,3 +1,5 @@
+import {chooseWorkspaceModel} from './fixtures/workspace-picker.mjs';
+import {nativeAgent} from './fixtures/native-agent.ts';
 import { test, expect } from '@playwright/test';
 
 test('switching back to a session recovers usage and a rejected image can be edited and sent again',async({page},testInfo)=>{
@@ -7,6 +9,7 @@ test('switching back to a session recovers usage and a rejected image can be edi
  await page.route('**/api/**',async route=>{
   const path=new URL(route.request().url()).pathname;let json:any={},status=200;
   if(path==='/api/auth/session')json={authenticated:true,csrfToken:'test'};
+  else if(path==='/api/agents')json={agents:[nativeAgent]};
   else if(path==='/api/projects')json={projects:[]};
   else if(path==='/api/project-catalog')json={state:'ready',projects:[],workspaces:[]};
   else if(path==='/api/sessions')json={data:[{id:'a',name:'会话 A'},{id:'b',name:'会话 B'}],nextCursor:null};
@@ -180,8 +183,9 @@ test('file diff and an attachment-only task use the selected options',async({pag
  let sent:any;
  await page.addInitScript(()=>{window.EventSource=class extends EventTarget{constructor(){super();queueMicrotask(()=>this.dispatchEvent(new Event('ready')));}close(){}} as any;});
  await page.route('**/api/**',async route=>{const path=new URL(route.request().url()).pathname;let data:any={};
-  if(path==='/api/auth/session')data={authenticated:true,csrfToken:'test'};
+  if(path==='/api/auth/session')data={authenticated:true,activityWorkbench:true,csrfToken:'test'};
   else if(path==='/api/projects')data={projects:[{id:'p',name:'project',path:'C:/project'}],workRoot:'C:/work'};
+  else if(path==='/api/project-catalog')data={state:'ready',projects:[],workspaces:[]};
   else if(path==='/api/sessions'&&route.request().method()==='GET')data={data:[],nextCursor:null};
   else if(path==='/api/sessions'){sent=route.request().postDataJSON();data={threadId:'files'};}
   else if(path==='/api/models')data={data:[{id:'m',model:'m',displayName:'测试模型',supportedReasoningEfforts:[{reasoningEffort:'high'}],isDefault:true}]};
@@ -193,7 +197,7 @@ test('file diff and an attachment-only task use the selected options',async({pag
   else if(path.endsWith('/git/diff'))data={hunks:[{oldStart:1,oldLines:1,newStart:1,newLines:1,lines:[{kind:'delete',text:'before',oldLine:1},{kind:'add',text:'after',newLine:1}]}]};
   await route.fulfill({json:data});
  });
- await page.goto('/');
+ await page.goto('/new');
  for(const [sizes,message] of [
   [[1,1,1,1,1,1],'附件数量超限：每条消息最多 5 个附件。'],
   [[15*1024*1024+1],'单个文件过大：“file-0.png”超过 15 MiB，请压缩后重试。'],
@@ -209,14 +213,14 @@ test('file diff and an attachment-only task use the selected options',async({pag
  await page.locator('input[type=file]').setInputFiles({name:'note.txt',mimeType:'text/plain',buffer:Buffer.from('hello')});
  await expect(page.getByText(/KiB · 就绪/)).toBeVisible();
  await expect(page.locator('.attachments [role=alert]')).toHaveCount(0);
- await page.getByRole('combobox',{name:'模型',exact:true}).selectOption('m');
- await page.getByRole('combobox',{name:'推理强度'}).selectOption('high');
+ await chooseWorkspaceModel(page,'codex','m','high');
  await page.getByRole('button',{name:'开始任务 →'}).click();
  await expect(page.getByRole('heading',{name:'文件测试'})).toBeVisible();
  await expect(page.locator('.connection')).toContainText('历史浏览');
  await expect(page.getByRole('status').filter({hasText:/会话已从运行时卸载/})).toHaveCount(0);
  expect(sent.model).toBe('m');expect(sent.effort).toBe('high');expect(sent.attachmentIds).toEqual(['00000000-0000-4000-8000-000000000011']);expect(sent).not.toHaveProperty('prompt');
- await page.getByRole('button',{name:/^note\.txt\b/}).click();
+ await page.getByRole('button',{name:/^未提交变更/}).click();
+ await page.getByRole('treeitem',{name:/^note\.txt\b/}).click();
  await expect(page.locator('.unified-cell code').filter({hasText:'before'})).toBeVisible();
  await page.getByRole('button',{name:'并排视图'}).click();
  await expect(page.locator('.split-cell code').filter({hasText:'after'})).toBeVisible();
@@ -226,7 +230,7 @@ test('file diff and an attachment-only task use the selected options',async({pag
  await page.setViewportSize({width:390,height:844});
  await page.getByRole('button',{name:'展开右侧栏'}).click();
  await expect(page.getByRole('complementary',{name:'项目面板'})).toBeVisible();
- await expect(page.getByRole('complementary',{name:'项目面板'}).getByRole('button',{name:/^note\.txt\b/})).toBeVisible();
+ await expect(page.getByRole('complementary',{name:'项目面板'}).getByRole('treeitem',{name:/^note\.txt\b/,selected:true})).toBeVisible();
  await expect(page.getByText('Invalid request',{exact:true})).toHaveCount(0);
  await page.screenshot({path:'output/playwright/mobile-project-drawer.png'});
  await page.getByRole('button',{name:'收起右侧栏'}).click();

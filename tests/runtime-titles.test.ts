@@ -100,6 +100,59 @@ test('invalid output leaves preview and unsubscribes without inference retry',as
   assert.equal(calls.filter(c=>c.method==='thread/unsubscribe').length,1);
 });
 
+test('project summary uses a separate read-only structured turn and requires valid citations',async t=>{
+  const {runtime,server,calls,changes}=setup(t);
+  const original=server.request;
+  let citation=1,tool=false;
+  server.request=async(method:string,params:any)=>{
+    if(method==='config/read')return {config:{model_provider:'selected-provider',mcp_servers:{sample:{command:'never use this'}}}};
+    if(method==='turn/start'&&params.outputSchema?.properties.sentences){
+      calls.push({method,params});
+      const id=`turn-${params.threadId}`;
+      if(tool){
+        server.emit('notification',{method:'item/started',params:{threadId:params.threadId,turnId:id,item:{type:'commandExecution'}}});
+        return {turn:{id,status:'inProgress',items:[]}};
+      }
+      return {turn:{id,status:'completed',items:[{type:'agentMessage',text:JSON.stringify({sentences:[{text:'Offline checks passed.',evidence:[citation]}]})}]}};
+    }
+    return original(method,params);
+  };
+  const summarize=()=>runtime.summarizeActivity(process.cwd(),'Sample offline checks',1,new AbortController().signal);
+  assert.deepEqual(await summarize(),[{text:'Offline checks passed.',evidence:[1]}]);
+  const started=calls.find(call=>call.method==='thread/start');
+  const turn=calls.find(call=>call.method==='turn/start');
+  assert.equal(started.params.ephemeral,true);
+  assert.equal(started.params.model,'gpt-6-luna');
+  assert.equal(started.params.config.model_reasoning_effort,'low');
+  assert.equal(started.params.config['features.shell_tool'],false);
+  assert.equal(started.params.config['features.unified_exec'],false);
+  assert.deepEqual(started.params.config.mcp_servers,{sample:{enabled:false}});
+  assert.deepEqual(turn.params.sandboxPolicy,{type:'readOnly',networkAccess:false});
+  assert.equal(changes.length,0);
+  citation=2;
+  assert.equal(await summarize(),null);
+  tool=true;citation=1;
+  assert.equal(await summarize(),null);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.ok(calls.some(call=>call.method==='turn/interrupt'));
+  assert.equal(changes.length,0);
+});
+
+test('activity metadata distinguishes an internal lineage, ordinary fork and temporary thread',t=>{
+  const {runtime}=setup(t);
+  const internal=runtime as any;
+  internal.conversationHost={server:internal.server,scope:process.cwd()};
+  internal.rememberThreadSource({id:'parent',cwd:process.cwd(),name:'Root',source:'appServer',ephemeral:false});
+  internal.rememberThreadSource({id:'child',source:{subAgent:{thread_spawn:{parent_thread_id:'parent'}}}});
+  internal.rememberThreadSource({id:'fork',source:'appServer',forkedFromId:'parent',ephemeral:false});
+  internal.rememberThreadSource({id:'summary',source:'appServer',ephemeral:true});
+  assert.equal(runtime.activityHeader('parent')?.visibility,'user');
+  assert.equal(runtime.activityHeader('child')?.visibility,'child');
+  assert.equal(runtime.activityHeader('child')?.parentThreadId,'parent');
+  assert.equal(runtime.activityHeader('fork')?.visibility,'user');
+  assert.equal(runtime.activityHeader('summary'),undefined);
+});
+
 test('release cancels generation, interrupts and unsubscribes before handing ownership off',async t=>{
   const {runtime,calls,threads}=setup(t,'hold');
   const {threadId}=await runtime.create({cwd:process.cwd(),clientRequestId:'create',prompt:'task'});

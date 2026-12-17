@@ -4,7 +4,7 @@ import {fileURLToPath} from 'node:url';
 import {Runtime} from '../src/codex/runtime.ts';
 
 async function staleCompletion(t:any,source='history'){
-  const runtime=new Runtime({executable:process.execPath,args:[fileURLToPath(new URL('./fixtures/runtime-server.mjs',import.meta.url)),'steering'],cwd:fileURLToPath(new URL('..',import.meta.url)),sandbox:'danger-full-access'});
+  const runtime=new Runtime({executable:process.execPath,args:[fileURLToPath(new URL('./fixtures/runtime-server.mjs',import.meta.url)),'steering'],cwd:fileURLToPath(new URL('..',import.meta.url))});
   t.after(()=>runtime.close());
   const {threadId,turnId}=await runtime.create({cwd:fileURLToPath(new URL('..',import.meta.url)),clientRequestId:'create',prompt:'hold'});
   const native=(await runtime.snapshot(threadId)).thread;
@@ -74,7 +74,7 @@ test('active recovery refuses external, released and ambiguous history and prese
 });
 
 test('reopening during send and after turn start preserves one native turn',async t=>{
-  const runtime=new Runtime({executable:process.execPath,args:[fileURLToPath(new URL('./fixtures/runtime-server.mjs',import.meta.url)),'steering'],cwd:fileURLToPath(new URL('..',import.meta.url)),sandbox:'danger-full-access'});
+  const runtime=new Runtime({executable:process.execPath,args:[fileURLToPath(new URL('./fixtures/runtime-server.mjs',import.meta.url)),'steering'],cwd:fileURLToPath(new URL('..',import.meta.url))});
   t.after(()=>runtime.close());
   const {threadId}=await runtime.create({cwd:fileURLToPath(new URL('..',import.meta.url)),clientRequestId:'create'});
   const gate=Promise.withResolvers<void>(),entered=Promise.withResolvers<void>();

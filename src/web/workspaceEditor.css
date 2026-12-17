@@ -1,7 +1,9 @@
 .directory-row{display:flex;align-items:stretch;gap:4px;min-width:0;border-radius:5px}
 .directory-row.active{background:#293a33}
-.directory-row .directory-entry{display:flex;align-items:center;flex:1;min-width:0;text-align:left;padding:4px;border:0;background:transparent;font-size:12px}
-.directory-row .file-name-text{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.directory-row .directory-entry{display:flex;align-items:center;gap:6px;flex:1;min-width:0;text-align:left;padding:5px 4px;padding-inline-start:min(calc(4px + var(--tree-depth) * 14px),35%);border:0;background:transparent;font-size:12px}
+.git-panel .directory-row .file-name-text{flex-shrink:1;overflow:hidden;white-space:pre;text-overflow:ellipsis}
+.directory-row [role=treeitem]:focus-visible{outline-offset:-2px}
+@media(max-width:700px),(pointer:coarse){.directory-row .directory-entry{min-height:44px}}
 .directory-action{flex:none;display:grid;place-items:center;width:32px;min-height:32px;padding:0;background:transparent;border-color:transparent;color:#abb9be}
 .directory-action svg{width:16px;height:16px}
 .directory-row button:hover:enabled,.entry-operations button:hover{background:#303940}

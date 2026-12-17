@@ -6,6 +6,13 @@ import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createServer,get} from 'node:http';
+import {mkdir} from 'node:fs/promises';
+import {fileURLToPath} from 'node:url';
+import {randomUUID} from 'node:crypto';
+import {Runtime} from '../src/codex/runtime.ts';
+import {Projects} from '../src/projects.ts';
+import {initializeAuth} from '../src/server/auth.ts';
+import {buildServer} from '../src/server/app.ts';
 
 const workspace=(id:string,path='/work/'+id,name=id)=>({id,path,name});
 const native=(id:string,path:string,name=id)=>({id,name,roots:[{path}]});
@@ -103,4 +110,110 @@ test('read recovery after a lost native creation receipt reuses persisted key an
     const result=await reopened.read();assert.equal(result.workspaces[0].status,'synced');assert.equal(f.calls.length,2);assert.equal(f.calls[0].idempotencyKey,f.calls[1].idempotencyKey);assert.equal(actual,1);
     await reopened.read();assert.equal(f.calls.length,2,'an already synchronized catalog performs no native creation');await reopened.close();
   }finally{await f.catalog.close();f.metadata.close();}
+});
+
+for(const boundary of ['list','write'] as const)test(`account change during association ${boundary} defers the pass and rereads safely`,async()=>{
+  const f=fixture([workspace('one')],[native('official','/work/one')]);
+  const projectContext=f.runtime.projectContext,assertProjectContext=f.runtime.assertProjectContext;
+  let revision=0;
+  const verifiedWrites:number[]=[];
+  f.runtime.projectContext=async()=>({...await projectContext(),accountRevision:revision});
+  f.runtime.assertProjectContext=(context:any)=>{
+    assertProjectContext(context);
+    if(context.accountRevision!==revision)throw Object.assign(Error('account changed'),{code:'RUNTIME_SYNC_RESTARTED',statusCode:503});
+  };
+  f.runtime.list=async(_cursor:unknown,archived:boolean)=>{
+    if(boundary==='list'&&revision===0)revision++;
+    return {data:archived?[]:[{id:'existing',projectId:null,cwd:'/work/one'}],nextCursor:null};
+  };
+  f.runtime.setThreadProject=async(_id:string,_projectId:string,{context}:any)=>{
+    if(boundary==='write'&&revision===0)revision++;
+    f.runtime.assertProjectContext(context);
+    verifiedWrites.push(revision);
+  };
+  try{
+    await f.catalog.maintain();
+    assert.equal(f.catalog.snapshot().sessionSync?.failed??0,0);
+    assert.deepEqual(verifiedWrites,[]);
+    await f.catalog.maintain();
+    assert.deepEqual(verifiedWrites,[1]);
+    assert.deepEqual(f.catalog.snapshot().sessionSync,{pending:0,failed:0});
+  }finally{await f.catalog.close();f.metadata.close();}
+});
+
+for(const scenario of ['foreground-catalog','cold','replacement','new-home','exhaustion','concurrent'] as const)test(`Codex first creation preserves the dispatch boundary with ${scenario} directory resolution`,async t=>{
+  const root=await mkdtemp(join(tmpdir(),'creation-directory-')),work=join(root,'work'),dataDir=join(root,'web'),alternate=join(root,'other-home');
+  await Promise.all([work,dataDir,alternate].map(path=>mkdir(path)));
+  const projects=new Projects(work),project=await projects.create({name:'Creation directory',folderName:'fixture'});
+  const peer=fileURLToPath(new URL('./fixtures/runtime-server.mjs',import.meta.url));
+  const runtime=new Runtime({executable:process.execPath,args:[peer,'project-restart'],cwd:work,idleMs:60_000}),internal=runtime as any;
+  const password='isolated-first-creation-password',origin='http://localhost:3000';
+  await initializeAuth(dataDir,password);
+  const app=await buildServer({dataDir,origin,runtime,projects});
+  t.after(async()=>{await app.close();await rm(root,{recursive:true,force:true});});
+  assert.equal(runtime.isRunning(),false);
+  const csrf=await app.inject({url:'/api/auth/session',headers:{host:'localhost:3000'}});
+  const headers={host:'localhost:3000',origin,'x-csrf-token':csrf.json().csrfToken,cookie:csrf.cookies.map(c=>c.name+'='+c.value).join('; ')};
+  const login=await app.inject({url:'/api/auth/login',method:'POST',headers,payload:{password}});
+  assert.equal(login.statusCode,200);
+  headers.cookie+='; '+login.cookies.map(c=>c.name+'='+c.value).join('; ');
+  const attachmentIds:string[]=[];
+  if(scenario==='exhaustion'){
+    const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64');
+    const form=new FormData();form.append('file',new Blob([new Uint8Array(png)],{type:'image/png'}),'first-turn.png');
+    const request=new Request(origin+'/api/uploads',{method:'POST',body:form});
+    const upload=await app.inject({method:'POST',url:'/api/uploads',headers:{...headers,'content-type':request.headers.get('content-type')!},payload:Buffer.from(await request.arrayBuffer())});
+    assert.equal(upload.statusCode,200,upload.body);
+    attachmentIds.push(upload.json().uploadId);
+  }
+  const input={projectId:project.id,clientRequestId:randomUUID(),prompt:'Fixture first task.',recoverCreation:false,attachmentIds};
+  const post=()=>app.inject({url:'/api/sessions',method:'POST',headers,payload:input});
+  const listProjects=runtime.listProjects.bind(runtime),create=runtime.create.bind(runtime),createProject=runtime.createProject.bind(runtime);
+  const keys:string[]=[];
+  runtime.createProject=(...args)=>{keys.push(args[0].idempotencyKey);return createProject(...args);};
+  let held=0,replace=scenario==='exhaustion'?3:scenario==='replacement'||scenario==='new-home'?1:0;
+  runtime.listProjects=async(...args)=>{
+    const rows=await listProjects(...args);
+    assert.equal((await runtime.reclaim('manual')).outcome,'blocked');
+    held++;
+    return rows;
+  };
+  runtime.create=async(...args)=>{
+    if(replace>0){
+      replace--;
+      assert.equal((await internal.server.request('fixture/stats',{})).turnStarts,0);
+      if(scenario==='new-home')internal.options.cwd=alternate;
+      await internal.shutdownServer(internal.server);
+    }
+    return create(...args);
+  };
+  if(scenario==='foreground-catalog'){
+    const passive=await app.inject({url:'/api/project-catalog',headers:{...headers,'x-codex-read-mode':'passive'}});
+    assert.equal(passive.json().stale,true);
+    assert.equal(runtime.isRunning(),false);
+    const foreground=await app.inject({url:'/api/project-catalog',headers});
+    assert.equal(foreground.json().state,'ready',foreground.body);
+    assert.equal(foreground.json().workspaces[0].status,'synced');
+    const retry=await app.inject({url:'/api/project-catalog/'+project.id+'/retry',method:'POST',headers,payload:{}});
+    assert.equal(retry.statusCode,200,retry.body);
+    assert.equal(retry.json().state,'ready');
+    assert.equal(retry.json().workspaces[0].status,'synced');
+  }
+  const responses=await Promise.all([post(),...(scenario==='concurrent'?[post()]:[])]);
+  if(scenario==='exhaustion'){
+    assert.equal(responses[0].statusCode,503,responses[0].body);
+    assert.equal(responses[0].json().dispatch,'not-started');
+    assert.equal(responses[0].json().code,'RUNTIME_PROJECT_SYNC_FAILED');
+    responses.push(await post());
+  }
+  for(const response of responses.slice(scenario==='exhaustion'?1:0)){
+    assert.equal(response.statusCode,200,response.body);
+    assert.equal(response.json().threadId,responses.at(-1)!.json().threadId);
+  }
+  const stats=await internal.server.request('fixture/stats',{});
+  assert.equal(stats.turnStarts,1);
+  assert.equal(stats.lastTurn.input[0].text,input.prompt);
+  if(scenario==='exhaustion')assert.deepEqual(stats.lastTurn.input.slice(1).map((item:any)=>item.type),['localImage']);
+  assert.ok(held>=1);
+  assert.equal(new Set(keys).size,scenario==='new-home'?2:1);
 });

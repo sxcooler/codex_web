@@ -221,7 +221,7 @@ test('history, warning, interruption and unknown submissions preserve their mean
  await expect(page.locator('.turn-outcome[data-kind=warning]')).toHaveCount(1);await expect(page.locator('.turn-outcome[data-kind=interrupted]')).toHaveCount(1);await expect(page.locator('.turn-outcome[data-kind=failed]')).toHaveCount(0);
  await expect(page.locator('.execution-process > summary')).toContainText('Contains issues');
  const first=page.locator('#turn-outcome-complete');await first.locator('summary').click();await expect(first.locator('pre')).toContainText('<img');await expect(first.locator('img')).toHaveCount(0);
- f.state.history={nextCursor:'older'};await f.update({});await page.getByRole('button',{name:'Load earlier messages',exact:true}).click();await expect(page.locator('#turn-outcome-historical')).toBeVisible();await expect(page.locator('.turn-announcement')).toBeEmpty();
+ f.state.history={nextCursor:'older'};await f.update({});await page.locator('.timeline').press('Home');await expect(page.locator('#turn-outcome-historical')).toBeVisible();await expect(page.locator('.turn-announcement')).toBeEmpty();
  await page.locator('#message').fill('Do not resend');await page.getByRole('button',{name:'Send',exact:true}).click();await expect(page.locator('.outgoing-status')).toContainText('unconfirmed');await expect(page.locator('.session-outcome-link')).toHaveCount(0);
 });
 
@@ -289,19 +289,89 @@ for(const width of [1440,390])for(const english of [false,true])test('same ID co
  await page.screenshot({path:info.outputPath('conflict-recovered.png'),fullPage:true});
 });
 
-test('self-conflicting full read stays pending once and manual same-revision resync recovers',async({page})=>{
- const f=await fixture(page,[{id:'current',status:'interrupted',items:[user('current')]}]);await page.locator('#english').click();
+test('quick state verification locks sending without flashing a red alert',async({page})=>{
+ const current={id:'current',status:'interrupted',items:[user('current')]};
+ const f=await fixture(page,[current]);
+ await page.locator('#message').fill('Keep this draft');
+ await page.evaluate(()=>{
+  (window as any).verificationAlerts=[];
+  new MutationObserver(()=>{
+   const alert=document.querySelector('.composer [role="alert"]');
+   if(alert)(window as any).verificationAlerts.push(alert.textContent);
+  }).observe(document.querySelector('.composer')!,{childList:true,subtree:true});
+ });
+ const gate=Promise.withResolvers<void>();
+ f.reads.gate=gate.promise;
+ f.state.thread.turns=[{...current,status:'inProgress'}];f.state.phase='RUNNING';f.state.activeTurnId='current';
+ try{
+  await f.change({state:{phase:'RUNNING',activeTurnId:'current'}});
+  await expect(page.getByRole('button',{name:'发送',exact:true})).toBeDisabled();
+ }finally{gate.resolve();}
+ await expect(page.getByRole('button',{name:'插话',exact:true})).toBeEnabled();
+ expect(await page.evaluate(()=>(window as any).verificationAlerts)).toEqual([]);
+});
+
+for(const narrow of [false,true])test('first streamed reply follows a sent message until the reader scrolls up '+(narrow?390:1440),async({page},info)=>{
+ await page.setViewportSize({width:narrow?390:1440,height:900});
+ const f=await fixture(page,[{id:'history',status:'completed',items:[{id:'old',type:'agentMessage',text:'Earlier paragraph.\n\n'.repeat(60)}]}]);
+ if(narrow)await page.locator('#english').click();
+ await page.route('**/api/sessions/i18n-test/messages',route=>route.fulfill({json:{}}));
+ const timeline=page.locator('.timeline'),button=page.locator('.timeline-return');
+ const position=()=>timeline.evaluate(el=>el.scrollTop);
+ const remaining=()=>timeline.evaluate(el=>el.scrollHeight-el.scrollTop-el.clientHeight);
+ const request='Summarize the conversation';
+ await page.locator('#message').fill(request);
+ await page.getByRole('button',{name:narrow?'Send':'发送',exact:true}).click();
+ const clientId=await page.locator('[data-client-id]').getAttribute('data-client-id');
+ const followFrames=await timeline.evaluateHandle(el=>{
+  const sample={maxGap:0,sawButton:false,frame:0};
+  const observe=()=>{
+   sample.maxGap=Math.max(sample.maxGap,el.scrollHeight-el.clientHeight-el.scrollTop);
+   sample.sawButton ||= !!document.querySelector('.timeline-return');
+   sample.frame=requestAnimationFrame(observe);
+  };
+  observe();return sample;
+ });
+ const turn={id:'current',status:'inProgress',items:[{id:'sent',clientId,type:'userMessage',content:[{type:'text',text:request}]}]};
+ await f.change({turn,state:{phase:'RUNNING',activeTurnId:'current'}});
+ await expect(page.locator('[data-item-id="sent"]')).toBeVisible();
+ const reply='First streamed paragraph.\n\n'.repeat(9);
+ await f.change({delta:{turnId:'current',itemId:'reply',field:'text',offset:0,text:reply}});
+ await expect(page.locator('[data-item-id="reply"]')).toContainText('First streamed paragraph.');
+ await expect.poll(remaining).toBeLessThanOrEqual(1);
+ await expect(button).toHaveCount(0);
+ await page.screenshot({path:info.outputPath('first-response.png')});
+ const trace=await followFrames.evaluate(sample=>{
+  cancelAnimationFrame(sample.frame);return {gap:sample.maxGap,button:sample.sawButton};
+ });
+ expect(trace.gap).toBeLessThanOrEqual(1);
+ expect(trace.button).toBe(false);
+ await timeline.focus();await page.keyboard.press('Home');
+ await expect(button).toBeVisible();
+ await expect.poll(remaining).toBeGreaterThan(150);
+ const reading=await position();
+ await f.change({delta:{turnId:'current',itemId:'reply',field:'text',offset:reply.length,text:'Another paragraph.'}});
+ await expect(page.locator('[data-item-id="reply"]')).toContainText('Another paragraph.');
+ expect(Math.abs(await position()-reading)).toBeLessThanOrEqual(1);
+ await button.click();await expect.poll(remaining).toBeLessThanOrEqual(1);
+});
+
+for(const english of [false,true])test('self-conflicting full read stays pending once and manual same-revision resync recovers '+(english?'en':'zh'),async({page},info)=>{
+ const f=await fixture(page,[{id:'current',status:'interrupted',items:[user('current')]}]);
+ if(english)await page.locator('#english').click();
  await page.locator('#message').fill('Keep draft');const writes=f.calls.filter(c=>c.startsWith('POST '));
  f.state.phase='RUNNING';f.state.activeTurnId='current';
  await f.change({state:{phase:'RUNNING',activeTurnId:'current'}});
- await expect(page.getByRole('alert')).toContainText('State needs verification');
+ await expect(page.getByRole('alert')).toContainText(english?'State needs verification':'状态待核对，重新同步成功前暂不能发送。已有内容和草稿已保留。');
+ await page.screenshot({path:info.outputPath('persistent-verification.png')});
  await expect(page.locator('#turn-outcome-current')).toHaveCount(0);
  for(let i=0;i<8;i++)await f.change({delta:{turnId:'current',itemId:'late',field:'text',offset:0,text:'late'},state:{phase:'RUNNING',activeTurnId:'current'}});
  await page.waitForTimeout(600);expect(f.reads.count).toBe(2);
- await expect(page.getByRole('button',{name:'Send',exact:true})).toBeDisabled();
+ await expect(page.getByRole('button',{name:english?'Send':'发送',exact:true})).toBeDisabled();
  f.state.thread.turns[0].status='inProgress';
- await page.getByRole('button',{name:'Resync',exact:true}).click();
- await expect(page.getByRole('button',{name:'Steer',exact:true})).toBeEnabled();
+ await page.getByRole('button',{name:english?'Resync':'重新同步',exact:true}).click();
+ await expect(page.getByRole('button',{name:english?'Steer':'插话',exact:true})).toBeEnabled();
+ await expect(page.getByRole('alert')).toHaveCount(0);
  await expect(page.locator('#message')).toHaveValue('Keep draft');
  expect(f.reads.count).toBe(3);expect(f.calls.filter(c=>c.startsWith('POST '))).toEqual(writes);
 });

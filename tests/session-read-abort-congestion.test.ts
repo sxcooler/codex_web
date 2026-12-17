@@ -10,6 +10,7 @@ import {Runtime} from '../src/codex/runtime.ts';
 import {registerApi} from '../src/server/api.ts';
 import {MetadataStore} from '../src/server/metadata.ts';
 import {SharedClientState} from '../src/server/shared-client-state.ts';
+import {conversationDataKey} from '../src/orchestration/conversation-identities.ts';
 
 for(const survivor of [false,true])test(`cancelled session-list HTTP leaves one bounded backend job ${survivor?'shared with a surviving client':'to complete without a surviving client'} and caches its final result`,{timeout:15_000},async t=>{
   const dir=await mkdtemp(join(tmpdir(),'session-read-abort-'));
@@ -31,7 +32,10 @@ for(const survivor of [false,true])test(`cancelled session-list HTTP leaves one 
     const result=await request('thread/read',{threadId,includeTurns:false},timeout);
     return {thread:{...result.thread,preview:'',forkedFromId:'source',updatedAt:2,recencyAt:2},archived:false};
   });
-  const store=new MetadataStore(join(dir,'metadata.sqlite'));store.update('hidden',{hidden:true});store.registerFork({id:'fork',cwd:dir,forkedFromId:'source'});store.close();
+  const store=new MetadataStore(join(dir,'metadata.sqlite')),scope=runtime.currentConversationScope();
+  assert.ok(scope);
+  const [{conversationId}]=store.conversations.bindBatch([{source:'native',scope,sourceId:'hidden',agentId:'codex'}]);
+  store.update(conversationDataKey(conversationId),{hidden:true});store.registerFork({id:'fork',cwd:dir,forkedFromId:'source'});store.close();
   const app=Fastify();app.addHook('onRequest',async(request,reply)=>{paths.push(request.method+' '+request.url);reply.raw.once('close',()=>closed.resolve());});
   registerApi(app,{dataDir:dir,runtime,projects:{root:dir,list:async()=>[]} as any,authenticated:()=>()=>true});runtime.setViewerCount(1); // This HTTP fixture represents a visible client.
   await app.listen({host:'127.0.0.1',port:0});

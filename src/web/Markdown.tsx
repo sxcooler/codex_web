@@ -1,6 +1,6 @@
 import {useLocale} from './i18n/LocaleProvider.tsx';
 import {msg,type UiText} from './i18n/text.ts';
-import {useEffect,useId,useMemo,useRef,useState,type ReactNode,type ComponentProps} from 'react';
+import {createContext,useCallback,useContext,useEffect,useId,useLayoutEffect,useMemo,useRef,useState,type ReactNode,type ComponentProps} from 'react';
 import {Streamdown,CodeBlock,defaultRehypePlugins,useIsCodeFenceIncomplete,type Components} from 'streamdown';
 import {code} from '@streamdown/code';
 import {linkFragment} from './fileLinks.ts';
@@ -73,10 +73,25 @@ function Copy({text,label}:{text:string;label:string}){
 function MarkdownImage({src,alt,title,width,height}:ComponentProps<'img'>){const {t}=useLocale();const [failed,setFailed]=useState(false);useEffect(()=>setFailed(false),[src]);return failed?<span className="muted" role="status">{t('panels.markdown.imageFailed',alt||t('panels.markdown.imageReason'))}</span>:<img className="markdown-image" src={src} alt={alt??''} title={title} width={width} height={height} style={height?{height}:undefined} loading="lazy" decoding="async" onError={()=>setFailed(true)}/>;}
 function MarkdownImageNode(props:ComponentProps<'img'>|Record<string,unknown>){return <MarkdownImage {...props as ComponentProps<'img'>}/>;}
 function MarkdownCode(props:ComponentProps<'code'>&{node?:MarkdownNode;'data-block'?:string}){const {t}=useLocale();const incomplete=useIsCodeFenceIncomplete();if(!('data-block' in props))return <code>{props.children}</code>;const text=String(props.children??''),language=/language-([^\s]+)/.exec(props.className??'')?.[1]??'text';return <div data-source-start={props.node?.position?.start.line} data-source-end={props.node?.position?.end.line}>{language==='mermaid'?<MermaidBlock text={text} incomplete={incomplete}><Copy text={text} label={t('panels.markdown.copySource')}/></MermaidBlock>:<CodeBlock key={text} code={text} language={language} isIncomplete={incomplete} lineNumbers={false}><Copy text={text} label={t('panels.markdown.copyCode')}/></CodeBlock>}</div>;}
+const LinkActions=createContext<{open:(href:string)=>boolean|undefined;jump:(fragment:string)=>void}>(null!);
+function MarkdownLink(props:ComponentProps<'a'>|Record<string,unknown>){
+ const {href,children}=props as ComponentProps<'a'>;
+ const {open,jump}=useContext(LinkActions),url=safeRemote(href??''),local=url.startsWith('#');
+ return url?<a href={url} onClick={event=>{
+  if(open(href??''))event.preventDefault();
+  else if(local){event.preventDefault();jump(linkFragment(url));}
+ }} {...(local?{}:{target:'_blank',rel:'noopener noreferrer'})}>{children}</a>:<span>{children}</span>;
+}
+function MarkdownCheckbox(props:ComponentProps<'input'>|Record<string,unknown>){
+ const {checked}=props as ComponentProps<'input'>;
+ const {t}=useLocale();return <input type="checkbox" checked={!!checked} disabled aria-label={checked?t('panels.markdown.completed'):t('panels.markdown.incomplete')}/>;
+}
+const components:Components={code:MarkdownCode,strong:({children})=><strong>{children}</strong>,a:MarkdownLink,img:MarkdownImageNode,input:MarkdownCheckbox};
+const controls={code:false,table:false,image:false,mermaid:false};
 export function Markdown({text,streaming=false,resolveUrl=safeRemote,resolveImage,onLink,anchor,linkScope='chat',actions}:{text:string;streaming?:boolean;resolveUrl?:(url:string)=>string;resolveImage?:(url:string)=>string;onLink?:(url:string)=>boolean;anchor?:{fragment?:string};linkScope?:string;actions?:ReactNode}){
  const {locale,t}=useLocale();
  const root=useRef<HTMLDivElement>(null),scope=useId();
- const jump=(fragment:string)=>{
+ const jump=useCallback((fragment:string)=>{
   const line=/^L([1-9]\d*)(?:C\d+)?(?:-L?\d+(?:C\d+)?)?$/.exec(fragment);
   let target:HTMLElement|undefined;
   if(line){
@@ -85,7 +100,10 @@ export function Markdown({text,streaming=false,resolveUrl=safeRemote,resolveImag
     ??blocks.find(node=>Number(node.dataset.sourceStart)>=number)??blocks.at(-1);
   }else target=Array.from(root.current?.querySelectorAll<HTMLElement>('[data-anchor]')??[]).find(node=>node.dataset.anchor===fragment);
   target?.scrollIntoView({block:'start'});
- };
+ },[]);
+ const onLinkRef=useRef(onLink);
+ useLayoutEffect(()=>{onLinkRef.current=onLink;},[onLink]);
+ const linkActions=useMemo(()=>({open:(href:string)=>onLinkRef.current?.(href),jump}),[jump]);
  useEffect(()=>{
   const used=new Set<string>();
   for(const heading of root.current?.querySelectorAll<HTMLElement>('h1,h2,h3,h4,h5,h6')??[]){
@@ -95,5 +113,16 @@ export function Markdown({text,streaming=false,resolveUrl=safeRemote,resolveImag
   }
   if(root.current?.closest('.preview-shell'))for(const scroll of root.current.querySelectorAll<HTMLElement>('[data-streamdown="table-wrapper"]>div:last-child'))scroll.tabIndex=0;
   if(anchor?.fragment)jump(anchor.fragment);
- },[text,linkScope,anchor,scope]);
- const rehypePlugins=useMemo(()=>[imageHtmlPlugin,defaultRehypePlugins.raw,[linkPlugin,{resolve:resolveUrl,image:resolveImage,scope:linkScope,locale}] as [typeof linkPlugin,LinkOptions],defaultRehypePlugins.sanitize,sourcePositionPlugin,defaultRehypePlugins.harden],[resolveUrl,resolveImage,linkScope,locale]);const components:Components={code:MarkdownCode,strong:({children})=><strong>{children}</strong>,a:({href,children})=>{const url=safeRemote(href??'');return url?<a href={url} onClick={event=>{if(onLink?.(href??''))event.preventDefault();else if(url.startsWith('#')){event.preventDefault();jump(linkFragment(url));}}} {...(url.startsWith('#')?{}:{target:'_blank',rel:'noopener noreferrer'})}>{children}</a>:<span>{children}</span>;},img:MarkdownImageNode,input:({checked})=><input type="checkbox" checked={!!checked} disabled aria-label={checked?t('panels.markdown.completed'):t('panels.markdown.incomplete')}/>};return <div ref={root} className="markdown-message" data-streaming={streaming}><Streamdown key={linkScope} mode={streaming?'streaming':'static'} isAnimating={streaming} parseIncompleteMarkdown={streaming} plugins={streaming?{}:{code:checkedCode}} shikiTheme={theme} components={components} rehypePlugins={rehypePlugins} skipHtml urlTransform={safeRemote} controls={{code:false,table:false,image:false,mermaid:false}} lineNumbers={false} tableMaxHeight={0} codeBlockMaxHeight={0}>{text}</Streamdown><div className="message-actions"><Copy text={text} label={t('panels.markdown.copy')}/>{actions}</div></div>;}
+ },[text,linkScope,anchor,scope,jump]);
+ const {rehypePlugins,plugins}=useMemo(()=>({
+  rehypePlugins:[imageHtmlPlugin,defaultRehypePlugins.raw,[linkPlugin,{resolve:resolveUrl,image:resolveImage,scope:linkScope,locale}] as [typeof linkPlugin,LinkOptions],defaultRehypePlugins.sanitize,sourcePositionPlugin,defaultRehypePlugins.harden],
+  // Streamdown's outer memo compares plugins, so a resolver change also invalidates it.
+  plugins:streaming?{}:{code:checkedCode},
+ }),[resolveUrl,resolveImage,linkScope,locale,streaming]);
+ return <div ref={root} className="markdown-message" data-streaming={streaming}>
+  <LinkActions.Provider value={linkActions}>
+   <Streamdown key={linkScope} mode={streaming?'streaming':'static'} isAnimating={streaming} parseIncompleteMarkdown={streaming} plugins={plugins} shikiTheme={theme} components={components} rehypePlugins={rehypePlugins} skipHtml urlTransform={safeRemote} controls={controls} lineNumbers={false} tableMaxHeight={0} codeBlockMaxHeight={0}>{text}</Streamdown>
+  </LinkActions.Provider>
+  <div className="message-actions"><Copy text={text} label={t('panels.markdown.copy')}/>{actions}</div>
+ </div>;
+}

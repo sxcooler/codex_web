@@ -24,15 +24,17 @@ export class Lifecycle {
   this.diagnosticsEnabled=diagnosticsEnabled;
   this.directory=directory;
   const reports=join(directory,'crash-reports');
-  const nativePrivacy=process.execArgv.includes('--report-exclude-env')&&process.execArgv.includes('--report-exclude-network')&&process.report.excludeEnv&&process.report.excludeNetwork;
-  process.report.directory=reports;
-  process.report.filename='';
-  process.report.excludeEnv=true;
-  process.report.excludeNetwork=true;
+  const report=process.report;
+  const hasNetworkExclusion='excludeNetwork' in report&&typeof report.excludeNetwork==='boolean';
+  const nativePrivacy=process.execArgv.includes('--report-exclude-env')&&process.execArgv.includes('--report-exclude-network')&&report.excludeEnv&&hasNetworkExclusion&&report.excludeNetwork===true;
+  report.directory=reports;
+  report.filename='';
+  report.excludeEnv=true;
+  if(hasNetworkExclusion)report.excludeNetwork=true;
   // Native OOM reports require startup flags; runtime excludeEnv only protects JS writeReport.
-  process.report.reportOnFatalError=nativePrivacy;
+  report.reportOnFatalError=nativePrivacy;
   // JS errors use a sanitized Error below; automatic uncaught reports would retain the original.
-  process.report.reportOnUncaughtException=false;
+  report.reportOnUncaughtException=false;
   try{
    mkdirSync(reports,{recursive:true,mode:0o700});
    const files=readdirSync(reports,{withFileTypes:true}).filter(file=>file.isFile()&&/^report\..*\.json$/.test(file.name))
@@ -42,10 +44,11 @@ export class Lifecycle {
   }catch{/* Report retention failure must not stop the service. */}
   process.on('uncaughtExceptionMonitor',(error,origin)=>{
    this.record('fatal',{reason:'uncaught_exception',origin},error);
+   if(!hasNetworkExclusion)return;
    try{
     const safe=new Error(text(error.message,2048));
     safe.name=text(error.name,128)??'Error';safe.stack=text(error.stack,8192)??safe.stack;
-    process.report.writeReport(undefined,safe);
+    report.writeReport(undefined,safe);
    }catch{/* Reporting failure must preserve Node's default fatal exit. */}
   });
   process.once('exit',exitCode=>this.record('exit',{reason:'node_exit',exitCode}));

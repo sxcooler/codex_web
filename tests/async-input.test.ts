@@ -18,6 +18,11 @@ test('async questions use native content, deduplicate concurrent answers and pre
     assert.equal(inputs.states('s')['t:q2'].status,'unknown');
     await assert.rejects(inputs.answer('s','t','q2',request),/already|已经/);assert.equal(sends,2);
     inputs.reconcile('s',{thread:{turns:[{items:[{type:'userMessage',clientId:'answer-123'}]}]}});
+    assert.equal(inputs.states('s')['t:q2'].status,'unknown');
+    inputs.reconcile('s',{thread:{turns:[
+      {id:'t',items:[{id:'q2',type:'agentMessage',delivery:'async',questions:[{title:'Continue?'}]}]},
+      {id:'follow-up',items:[{id:'a',type:'userMessage',clientId:'answer-123',content:[{type:'text',text:'关于你的提问：\n1. Continue?\n回答：Yes'}]}]},
+    ]}});
     assert.equal(inputs.states('s')['t:q2'].status,'accepted');assert.equal(sends,2);
     await assert.rejects(inputs.answer('s','t','q3',{...request,answers:[]}),/answer|回答/);
   }finally{db.close();}

@@ -1,3 +1,4 @@
+import {requireNative} from '../adapters/codex/registration.ts';
 import {createHash} from 'node:crypto';
 import {EventEmitter} from 'node:events';
 import type {DatabaseSync} from 'node:sqlite';
@@ -18,7 +19,7 @@ const readFailureCodes=new Set(['ACCOUNT_IDENTITY_UNVERIFIED','ACCOUNT_USAGE_UNA
 const identityUnverified=(status=503)=>error(status,'ACCOUNT_IDENTITY_UNVERIFIED','暂时无法核实 Codex 账户，请稍后重读用量。');
 
 export class AccountUsage extends EventEmitter {
-  private runtime:Runtime;
+  private runtime?:Runtime;
   private db:DatabaseSync;
   private cache?:{identity:string;data:Usage};
   private loading?:Promise<Usage>;
@@ -30,13 +31,13 @@ export class AccountUsage extends EventEmitter {
   private closed=false;
   private failure?:{at:number;cause:unknown;retryable:boolean};
   private operations=new Map<string,{key:string;credit:string;promise:Promise<any>}>();
-  constructor(runtime:Runtime,db:DatabaseSync){
+  constructor(runtime:Runtime|undefined,db:DatabaseSync){
     super();
     this.runtime=runtime;this.db=db;
     db.exec('CREATE TABLE IF NOT EXISTS account_reset_operations(idempotency_key TEXT PRIMARY KEY,account_id TEXT NOT NULL,credit_id TEXT NOT NULL,outcome TEXT,created_at INTEGER NOT NULL); CREATE UNIQUE INDEX IF NOT EXISTS account_reset_pending ON account_reset_operations(account_id) WHERE outcome IS NULL');
     db.exec('CREATE TABLE IF NOT EXISTS account_usage_display(slot INTEGER PRIMARY KEY CHECK(slot=1),scope TEXT NOT NULL,account_id TEXT NOT NULL,updated_at INTEGER NOT NULL,windows TEXT NOT NULL)');
-    runtime.on('accountChanged',this.accountChanged);
-    runtime.on('nativeAccountContextStarted',this.nativeStarted);
+    runtime?.on('accountChanged',this.accountChanged);
+    runtime?.on('nativeAccountContextStarted',this.nativeStarted);
   }
   private nativeStarted=()=>{if(this.cache||this.loading)this.unverify();};
   private accountChanged=(event?:{method?:string;signedOut?:boolean})=>{
@@ -51,7 +52,7 @@ export class AccountUsage extends EventEmitter {
   };
   private unverify(refresh=true){this.cache=undefined;this.failure=undefined;this.accountUnverified=true;this.generation++;if(!this.closed)this.emit('invalidated',{refresh});}
   invalidate=(refresh=true)=>{this.db.prepare('DELETE FROM account_usage_display').run();this.unverify(refresh);};
-  close(){this.closed=true;this.loadingController?.abort(error(503,'ACCOUNT_USAGE_UNAVAILABLE','用量服务已关闭。'));this.runtime.off('accountChanged',this.accountChanged);this.runtime.off('nativeAccountContextStarted',this.nativeStarted);this.unverify(false);this.removeAllListeners();}
+  close(){this.closed=true;this.loadingController?.abort(error(503,'ACCOUNT_USAGE_UNAVAILABLE','用量服务已关闭。'));this.runtime?.off('accountChanged',this.accountChanged);this.runtime?.off('nativeAccountContextStarted',this.nativeStarted);this.unverify(false);this.removeAllListeners();}
   snapshot(){return !this.accountUnverified&&this.cache?this.withPending(this.cache.data):undefined;}
   refreshBackground():Promise<Usage>{return this.loading??this.read(true);}
 
@@ -75,7 +76,7 @@ export class AccountUsage extends EventEmitter {
     },30_000);timeout.unref();
     const stopped=new Promise<never>((_,reject)=>controller.signal.addEventListener('abort',()=>reject(controller.signal.reason),{once:true}));
     const readIdentity=async()=>{
-      try{return await this.runtime.accountIdentity();}catch(cause){
+      try{return await requireNative(this.runtime).accountIdentity();}catch(cause){
         if((cause as any)?.code==='RUNTIME_BACKGROUND_DEFERRED')throw cause;
         controller.signal.throwIfAborted();
         if(generation===this.generation)this.unverify(false);
@@ -102,7 +103,7 @@ export class AccountUsage extends EventEmitter {
       }
       let raw;
       readingQuota=true;
-      try{raw=await this.runtime.readAccountUsage();}catch(cause){
+      try{raw=await requireNative(this.runtime).readAccountUsage();}catch(cause){
         if((cause as any)?.code==='RUNTIME_BACKGROUND_DEFERRED')throw cause;
         if(generation!==this.generation||this.accountUnverified&&!verifiedWorkspace)throw identityUnverified();
         throw error(503,'ACCOUNT_USAGE_UNAVAILABLE','暂时无法读取 Codex 用量，请稍后重试。');
@@ -205,7 +206,7 @@ export class AccountUsage extends EventEmitter {
       this.db.prepare('INSERT INTO account_reset_operations VALUES(?,?,?,NULL,?)').run(input.idempotencyKey,input.accountId,input.creditId,Date.now());
     }
     try {
-      const result=await this.runtime.consumeAccountReset({creditId:input.creditId,idempotencyKey:input.idempotencyKey},input.accountId);
+      const result=await requireNative(this.runtime).consumeAccountReset({creditId:input.creditId,idempotencyKey:input.idempotencyKey},input.accountId);
       if(!outcomes.has(result?.outcome))throw error(504,'ACCOUNT_RESET_UNKNOWN','重置结果待核实，请重试本次操作。');
       this.db.prepare('UPDATE account_reset_operations SET outcome=? WHERE idempotency_key=?').run(result.outcome,input.idempotencyKey);
       return {outcome:result.outcome};

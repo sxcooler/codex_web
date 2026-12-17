@@ -6,7 +6,7 @@ export type StorageLike=Pick<Storage,'getItem'|'setItem'>;
 // ponytail: panel responses are refetchable; keep 20 recent entries unless measured navigation needs more.
 export function cacheEntry<T>(cache:Record<string,T>,entryKey:string,value:T,limit=20):Record<string,T>{const next={...cache};delete next[entryKey];next[entryKey]=value;for(const key of Object.keys(next).slice(0,-limit))delete next[key];return next;}
 export const initialGitChanges=():PanelState['history']['changes']=>({collapsed:false,staged:false,path:'',split:false,listScroll:0,contentScroll:0});
-const initial=():PanelState=>({tab:'history',files:{collapsed:false,directory:'',path:'',fragment:'',back:[],forward:[],recent:[],mode:'preview',listScroll:0,contentScroll:0},history:{repository:'',listCollapsed:false,filesCollapsed:false,filesScroll:0,ref:'HEAD',commit:'',parent:'',path:'',scroll:0,listScroll:0,pages:1,uncommitted:true,changes:initialGitChanges()}});
+const initial=():PanelState=>({tab:'history',files:{collapsed:false,directory:'',path:'',fragment:'',back:[],forward:[],recent:[],mode:'preview',listScroll:0,contentScroll:0},history:{repository:'',listCollapsed:false,filesCollapsed:false,filesScroll:0,ref:'HEAD',commit:'',parent:'',path:'',scroll:0,listScroll:0,pages:1,uncommitted:false,changes:initialGitChanges()}});
 const key=(projectId:string)=>'codex.project-panel.'+projectId;
 const string=(value:unknown,fallback='')=>typeof value==='string'?value:fallback;
 const number=(value:unknown)=>typeof value==='number'&&Number.isFinite(value)&&value>=0?value:0;

@@ -6,6 +6,8 @@ test('native admission blocks permit editing while lost and malformed receipts r
   assert.equal(submissionUnknown({status:409,data:{code:'RUNTIME_RESULT_UNKNOWN'}}),true);
   assert.equal(submissionUnknown({status:400,i18n:{key:'api.submit.invalidJson'}}),true);
   assert.equal(submissionUnknown({status:502}),true);assert.equal(submissionUnknown({}),true);
+  assert.equal(submissionUnknown({status:503,data:{code:'RUNTIME_PROJECT_SYNC_FAILED',dispatch:'not-started'}}),false);
+  assert.equal(submissionUnknown({status:503,data:{code:'RUNTIME_PROJECT_SYNC_FAILED'}}),true);
 });
 test('an ambiguous submission keeps its identity; an edited or confirmed new intent gets a new id',()=>{
   const ref:Submission={current:null};

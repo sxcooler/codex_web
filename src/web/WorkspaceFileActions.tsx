@@ -1,5 +1,6 @@
-import {createContext,lazy,Suspense,useContext,useEffect,useId,useLayoutEffect,useRef,useState,useSyncExternalStore,type ReactNode} from 'react';
-import {api,authenticationVersion} from './api.ts';
+import {createContext,lazy,Suspense,useContext,useEffect,useId,useLayoutEffect,useRef,useState,useSyncExternalStore,type MouseEvent,type ReactNode} from 'react';
+import {authenticationVersion} from './api.ts';
+import {useConversationScope} from './conversationScope.ts';
 import {setNavigationFallback} from './navigation.ts';
 import {useLocale} from './i18n/LocaleProvider.tsx';
 import {msg,type UiText} from './i18n/text.ts';
@@ -48,7 +49,9 @@ export function WorkspaceFileDrafts({children}:{children:ReactNode}){
 
 export function useFileEditing(base:string,workspaceId:string|undefined,projectRoot:string|undefined,onSelected:(path:string,fromTree?:boolean)=>void,onSaved:()=>void){
   const drafts=useContext(FileDrafts);
-  const scope=JSON.stringify([base,workspaceId,projectRoot?projectRootKey(projectRoot):null]),login=authenticationVersion();
+  const {api,target}=useConversationScope();
+  const identity=base.startsWith('/sessions/')?target?.conversationId:undefined;
+  const scope=JSON.stringify([base,workspaceId,projectRoot?projectRootKey(projectRoot):null,identity]),login=authenticationVersion();
   const [draft,setDraft]=useState<Draft|null>(()=>drafts?.drafts.get(scope)?.draft??null);
   const current=useRef(draft),alive=useRef(true),request=useRef<AbortController|undefined>(undefined),sequence=useRef(draft?.key??0);
   const [loading,setLoading]=useState(false),[saving,setSaving]=useState(false),[error,setError]=useState<UiText>(''),[conflict,setConflict]=useState(false);
@@ -205,6 +208,7 @@ export function UnsavedFileDialog({editor}:{editor:Editor}){
 }
 
 export function FileOperationDialog({operation,base,workspaceId,editor,onClose,onChanged}:{operation:FileOperation;base:string;workspaceId:string;editor:Editor;onClose:()=>void;onChanged:(change:FileMutation)=>void}){
+  const {api}=useConversationScope();
   const {t,text}=useLocale(),[name,setName]=useState(operation.action==='rename'?operation.path.split('/').at(-1)??'':'');
   const [type,setType]=useState('file'),[busy,setBusy]=useState(false),[error,setError]=useState<UiText>('');
   const inflight=useRef(false),alive=useRef(true);
@@ -235,20 +239,18 @@ export function FileOperationDialog({operation,base,workspaceId,editor,onClose,o
   </form></Modal>;
 }
 
-export function EditFileButton({label,id,className='directory-action',describedBy,onClick}:{label:string;id?:string;className?:string;describedBy?:string;onClick:()=>void}){
+export function EditFileButton({label,id,className='directory-action',describedBy,onClick}:{label:string;id?:string;className?:string;describedBy?:string;onClick:(event:MouseEvent<HTMLButtonElement>)=>void}){
   return <button type="button" id={id} className={className} title={label} aria-label={label} aria-describedby={describedBy} onClick={onClick}>
     <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.75"><path d="m4 16-1 5 5-1L20 8l-4-4L4 16ZM13 7l4 4"/></svg>
   </button>;
 }
 
-export function DirectoryFileRow({path,type,active,writable,onOpen,onEdit,onAction}:{path:string;type:string;active:boolean;writable:boolean;onOpen:()=>void;onEdit:()=>void;onAction:(op:FileOperation)=>void}){
+export function DirectoryFileActions({path,type,onEdit,onAction}:{path:string;type:string;onEdit:(event:MouseEvent<HTMLButtonElement>)=>void;onAction:(op:FileOperation)=>void}){
   const {t}=useLocale(),id=useId(),popover=useRef<HTMLDivElement>(null);
   const choose=(action:'rename'|'delete')=>{popover.current?.hidePopover();onAction({action,path,type});};
-  const entry=<button type="button" className={'directory-entry'+(active?' active':'')} title={path} onClick={onOpen}><span className="file-name"><span className="file-kind" aria-hidden="true">{type==='directory'?'▸':''}</span><span className="file-name-text">{path.split('/').at(-1)}</span></span></button>;
-  if(!writable)return entry;
-  return <div className={'directory-row'+(active?' active':'')}>{entry}
+  return <>
     {type==='file'?<EditFileButton label={t('editor.editPath',path)} onClick={onEdit}/>:null}
     <button type="button" className="directory-action" popoverTarget={id} aria-label={t('editor.actions',path)} title={t('editor.more')}>⋯</button>
     <div id={id} ref={popover} popover="auto" className="entry-operations" aria-label={t('editor.actions',path)}><button type="button" onClick={()=>choose('rename')}>{t('editor.rename')}</button><button type="button" onClick={()=>choose('delete')}>{t('editor.delete')}</button></div>
-  </div>;
+  </>;
 }

@@ -22,7 +22,7 @@ try{
    root.render(h('div',null,h('div',{style:{height:'2200px'}},'屏外流程图不应提前加载'),h(MarkdownView,{text:markdown})));
    await until(()=>document.querySelector('.mermaid-placeholder'),'Lazy placeholder missing');await tick();
    check(!svg(),'Offscreen diagram rendered');
-   check(!performance.getEntriesByType('resource').some(entry=>entry.name.includes('streamdown_mermaid')),'Offscreen Mermaid library loaded');
+   check(!performance.getEntriesByType('resource').some(entry=>entry.name.includes('/src/web/mermaidPlugin.ts')),'Offscreen Mermaid library loaded');
    document.querySelector('.mermaid-preview').scrollIntoView();await until(svg,'Visible diagram did not render');
    document.querySelector('#result').textContent='PASS · 屏外不加载，进入视口后渲染';
  }else if(new URLSearchParams(location.search).has('blocked')){
@@ -47,6 +47,14 @@ try{
  render(fence+'mermaid\nflowchart TD\n A -->',true);await until(()=>document.querySelector('.mermaid-source'),'Incomplete diagram must show source');check(!svg(),'Incomplete diagram rendered');
  render(markdown,true);await until(svg,'Closed streaming diagram did not render');
  render(fence+'mermaid\nnot_a_diagram ! !\n'+fence);await until(()=>document.querySelector('.mermaid-error'),'Invalid syntax has no fallback');check(document.querySelector('.mermaid-error pre')?.textContent.includes('not_a_diagram'),'Invalid source lost');
+ check(!document.querySelector('.mermaid-measure'),'Failed render left a measurement host behind');
+ const {mermaidPlugin}=await import('/src/web/mermaidPlugin.ts');
+ const renderer=mermaidPlugin.getMermaid({theme:'dark',htmlLabels:false});
+ const pending=[renderer.render('mermaid-test-first',chart),renderer.render('mermaid-test-second',chart)];
+ check(document.querySelectorAll('body > .mermaid-measure').length===2,'Concurrent renders must own separate measurement hosts');
+ const [first,second]=await Promise.all(pending);
+ check(first.svg.includes('mermaid-test-first')&&second.svg.includes('mermaid-test-second'),'Concurrent render outputs were mixed');
+ check(!document.querySelector('.mermaid-measure'),'Completed renders left measurement hosts behind');
  render(fence+'mermaid\n'+ 'x'.repeat(20001)+'\n'+fence);await until(()=>document.querySelector('.mermaid-source'),'Oversized diagram source missing');check(!svg(),'Oversized diagram rendered');
  render(fence+'mermaid\n%%{init: {"securityLevel":"loose","flowchart":{"htmlLabels":true}}}%%\nflowchart LR\n A["<img src=x onerror=alert(1)>"] --> B[安全]\n click A "javascript:alert(1)"\n'+fence);
  await until(()=>svg()||document.querySelector('.mermaid-error'),'Hostile diagram stuck');

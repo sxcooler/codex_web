@@ -39,7 +39,7 @@ export const MermaidBlock=memo(function MermaidBlock({text,incomplete,children}:
   useEffect(()=>{
     if(!visible||incomplete||oversized||plugins)return;
     let cancelled=false;
-    void import('@streamdown/mermaid').then(module=>{if(!cancelled)setPlugins({mermaid:module.mermaid});}).catch(()=>{if(!cancelled)setFailed(true);});
+    void import('./mermaidPlugin.ts').then(module=>{if(!cancelled)setPlugins({mermaid:module.mermaidPlugin});}).catch(()=>{if(!cancelled)setFailed(true);});
     return ()=>{cancelled=true;};
   },[visible,incomplete,oversized,plugins]);
   const showSource=source||incomplete||oversized||failed;

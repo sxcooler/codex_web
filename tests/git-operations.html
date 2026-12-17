@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Git operations</title>
+<div id="root" class="shell" data-right-open="true" style="grid-template-columns:minmax(0,1fr);margin:auto;height:100dvh;max-width:490px"></div>
+<script type="module">
+import React from 'react';
+import {createRoot} from 'react-dom/client';
+import '/src/web/style.css';
+import {LocaleProvider} from '/src/web/i18n/LocaleProvider.tsx';
+import {forwardSharedState} from '/src/web/sharedState.ts';
+import {GitPanel} from '/src/web/GitPanel.tsx';
+const params=new URLSearchParams(location.search);
+if(params.get('compact'))document.getElementById('root').style.maxWidth='296px';
+const source=new EventTarget();
+const stop=forwardSharedState(source);
+const ready=(instance,git)=>source.dispatchEvent(new MessageEvent('ready',{data:JSON.stringify({instance,git,sessions:0,projectCatalog:0,usage:0})}));
+ready('previous');
+window.upgradeGit=()=>ready('updated',0);
+window.addEventListener('pagehide',stop);
+createRoot(document.getElementById('root')).render(React.createElement(LocaleProvider,null,
+  React.createElement(GitPanel,{id:'test',projectId:'fixture',workspaceId:params.get('id'),webConversation:'fixture-proof',
+    onAddToChat:text=>window.draft=text,visible:true,tick:0})));
+</script></html>

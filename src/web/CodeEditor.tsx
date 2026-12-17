@@ -75,11 +75,22 @@ export default function CodeEditor({path,initialText,dirty,saving,onChange,onSav
     ]})});
     const shell=host.current?.closest('dialog');
     const controls=(event:KeyboardEvent)=>{
-      if(event.defaultPrevented||event.isComposing||!(event.target instanceof Node)||editor.dom.contains(event.target))return;
+      if(event.defaultPrevented||event.isComposing||event.keyCode===229||!(event.target instanceof Node))return;
+      const inside=editor.dom.contains(event.target);
+      if(event.key==='Escape'&&!shell?.querySelector(':popover-open')){
+        const closeDialog=editor.dom.querySelector<HTMLButtonElement>('.cm-dialog-close');
+        if(closeDialog){event.preventDefault();closeDialog.click();return;}
+        if(!inside&&editor.dom.querySelector('.cm-panel,.cm-tooltip-autocomplete')&&runScopeHandlers(editor,event,'editor')){
+          event.preventDefault();
+          return;
+        }
+      }
+      if(inside)return;
       if(runScopeHandlers(editor,event,'editor-controls'))event.preventDefault();
     };
     shell?.addEventListener('keydown',controls);
-    view.current=editor;editor.focus();
+    view.current=editor;
+    if(!shell?.querySelector('.editor-tree-separator:focus'))editor.focus();
     return()=>{shell?.removeEventListener('keydown',controls);view.current=null;editor.destroy();};
   },[path]);
   useLayoutEffect(()=>{view.current?.dispatch({effects:phrases.reconfigure(languageSettings())});},[locale]);

@@ -19,6 +19,8 @@ window.fetch=async(path,options={})=>{
  const url=String(path);state.calls.push({url,method:options.method||'GET',body:options.body});
  if(url==='/api/sessions/rich-session/rich-preview')return state.snapshotFails?response({error:'Fixture snapshot unavailable'},503):response({path:'C:/fixture/preview.html',source:state.source,digest:'a'.repeat(64),readAt:'2026-10-28T12:00:00.000Z'});
  if(url==='/api/auth/session')return response({authenticated:true,csrfToken:'fixture'});
+ if(url==='/api/last-task-settings'&&(!options.method||options.method==='GET'))return response({revision:0,lastUsed:null});
+ if(url==='/api/harness/v1/conversations/rich-session'&&(!options.method||options.method==='GET'))return response({kind:'legacy_native',conversationId:'rich-session'});
  if(url==='/api/account/usage')return response({accountId:null});
  if(url==='/api/models')return response({data:[{id:'fixture',model:'fixture',displayName:'Fixture model',supportedReasoningEfforts:['high']}]});
  if(url.startsWith('/api/permission-modes'))return response({current:'ask',modes:[{id:'ask',available:true}]});

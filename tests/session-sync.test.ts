@@ -56,6 +56,57 @@ test('a gap larger than the recent window is filled in order up to the oldest vi
  assert.deepEqual(cursors,['g','e']);assert.deepEqual(result.thread.turns,'abcdefghi'.split('').map(turn));assert.equal(result.history.nextCursor,null);
 });
 
+test('filling the gap and checking a retained running turn share five reads',async()=>{
+ const turn=(id:string,status='completed')=>({id,status,items:[]});
+ const previous={...baseline(),activeTurnId:'p2',history:{nextCursor:null},thread:{id:'thread',turns:[turn('p1'),turn('p2','inProgress'),...['p3','p4','p5','p6'].map(id=>turn(id))]}};
+ const next={...previous,epoch:'replacement',revision:0,syncCursor:'replacement:0',activeTurnId:'fresh',history:{nextCursor:'fresh'},thread:{id:'thread',turns:[turn('fresh','inProgress')]}};
+ const cursors:string[]=[];
+ const pages:Record<string,string>={fresh:'g2',g2:'g1',g1:'p6',p6:'p5',p5:'p4',p4:'p3',p3:'p2'};
+ const result=await sync.refreshRetainedHistory(previous,next,async cursor=>{
+   cursors.push(cursor);const id=pages[cursor];assert.ok(id);return {turns:[turn(id)],nextCursor:id};
+ });
+ assert.deepEqual(cursors,['fresh','g2','g1','p6','p5']);
+ assert.equal(result.activeTurnId,'fresh');assert.equal(result.syncCursor,'replacement:0');assert.equal(hasActiveTurnConflict(result),false);
+ assert.equal(result.thread.turns.find((value:any)=>value.id==='p2')?.status,'inProgress');
+ assert.equal(result.history.nextCursor,'p4');
+ const linked=prependHistory(result,{turns:[turn('p1'),turn('p2','failed'),turn('p3')],nextCursor:null},'p4');
+ assert.equal(linked.history.gap,undefined);assert.equal(linked.thread.turns.find((value:any)=>value.id==='p2')?.status,'failed');
+ assert.equal(linked.syncCursor,'replacement:0');assert.equal(hasActiveTurnConflict(linked),false);
+});
+
+test('the same five-second deadline cancels a hanging page and excludes a late reply',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const turn=(id:string)=>({id,status:'completed',items:[]});
+ const previous={...baseline(),phase:'IDLE',activeTurnId:null,history:{nextCursor:null},thread:{id:'thread',turns:[turn('old')]}};
+ const next={...previous,epoch:'replacement',syncCursor:'replacement:0',history:{nextCursor:'fresh'},thread:{id:'thread',turns:[turn('fresh')]}};
+ const started=Promise.withResolvers<AbortSignal>(),late=Promise.withResolvers<any>();
+ const cursors:string[]=[];
+ const pending=sync.refreshRetainedHistory(previous,next,async(cursor,signal)=>{
+   cursors.push(cursor);
+   if(cursor==='fresh')return {turns:[turn('bridge')],nextCursor:'bridge'};
+   started.resolve(signal);return late.promise;
+ });
+ const signal=await started.promise;t.mock.timers.tick(4999);assert.equal(signal.aborted,false);
+ t.mock.timers.tick(1);const partial=await pending;
+ assert.equal(signal.aborted,true);assert.deepEqual(cursors,['fresh','bridge']);
+ assert.deepEqual(partial.thread.turns.map((value:any)=>value.id),['old','bridge','fresh']);
+ assert.equal(partial.history.nextCursor,'bridge');assert.equal(partial.syncCursor,'replacement:0');
+ late.resolve({turns:[turn('late'),turn('old')],nextCursor:null});await late.promise;
+ assert.equal(partial.thread.turns.some((value:any)=>value.id==='late'),false);
+});
+
+test('suspending history recovery propagates cancellation and discards late pages',async()=>{
+ const turn=(id:string)=>({id,status:'completed',items:[]});
+ const previous={...baseline(),history:{nextCursor:null},thread:{id:'thread',turns:[turn('old')]}};
+ const next={...previous,history:{nextCursor:'fresh'},thread:{id:'thread',turns:[turn('fresh')]}};
+ const started=Promise.withResolvers<AbortSignal>(),late=Promise.withResolvers<any>(),controller=new AbortController();
+ const result=sync.refreshRetainedHistory(previous,next,async(_cursor,signal)=>{started.resolve(signal);return late.promise;},controller.signal);
+ const signal=await started.promise;controller.abort();
+ await assert.rejects(result,{name:'AbortError'});assert.equal(signal.aborted,true);
+ late.resolve({turns:[turn('old')],nextCursor:null});await late.promise;
+ assert.deepEqual(next.thread.turns,[turn('fresh')]);
+});
+
 test('fresh history can end before the old boundary and a failed restore never mutates either snapshot',async()=>{
  const previous={...baseline(),history:{nextCursor:null}};
  const turn={id:'replacement-turn',status:'completed',items:[]};
@@ -73,7 +124,7 @@ test('missing, cyclic or failed history verification preserves the previous cont
  assert.equal(typeof sync.refreshRetainedHistory,'function');
  const previous:any={...baseline(),history:{nextCursor:null}};previous.thread.turns[0].status='inProgress';
  const next:any={...baseline(),history:{nextCursor:'turn'},thread:{id:'thread',turns:[{id:'turn',status:'completed',items:[]}]}};
- for(const page of [{turns:[],nextCursor:null},{turns:[],nextCursor:'turn'},{turns:[{id:'old'}],nextCursor:null},{turns:[previous.thread.turns[0]],nextCursor:null}])await assert.rejects(sync.refreshRetainedHistory(previous,next,async()=>page));
+ for(const page of [{turns:[],nextCursor:null},{turns:[],nextCursor:'turn'},{turns:[{id:'old'}],nextCursor:null},{turns:[{...previous.thread.turns[0],status:'invalid'}],nextCursor:null}])await assert.rejects(sync.refreshRetainedHistory(previous,next,async()=>page));
  const unavailable=Error('history temporarily unavailable');await assert.rejects(sync.refreshRetainedHistory(previous,next,async()=>{throw unavailable;}),error=>error===unavailable);
  assert.equal(previous.thread.turns[0].status,'inProgress');assert.equal(previous.thread.turns[0].items[0].text,'old history');
 });
@@ -163,6 +214,30 @@ test('full snapshots detect current terminal conflict but allow a different acti
  assert.equal(hasActiveTurnConflict({...before,activeTurnId:'new'}),false);
  assert.equal(hasActiveTurnConflict({...before,activeTurnId:null,phase:'IDLE'}),false);
  assert.equal(hasActiveTurnConflict({...baseline(),syncConflict:true}),true);
+});
+test('unfinished earlier turns allow ordered content updates while the snapshot stays conflicted',()=>{
+ const before=baseline();
+ before.thread.turns[0].status='inProgress';
+ assert.equal(sync.activeTurnConflict(before),'unfinished');
+ assert.equal(sync.activeTurnConflict({...before,syncConflict:true}),'unverified');
+ const next=applyChange(before,event(6,delta(5,' world')))!;
+ assert.equal(next.thread.turns[1].items[0].text,'hello world');
+ assert.equal(hasActiveTurnConflict(next),true);
+ assert.equal(applyChange(before,event(7,delta(5,' gap'))),null);
+ const finished=applyChange(next,event(7,{turn:{id:'turn',status:'completed'},state:{activeTurnId:null,phase:'IDLE'}}))!;
+ assert.equal(sync.activeTurnConflict(finished),'unfinished');
+ finished.thread.turns[0]={...finished.thread.turns[0],status:'interrupted'};
+ assert.equal(hasActiveTurnConflict(finished),false);
+});
+test('a verified older page keeps an unfinished turn readable when the current window moves on',async()=>{
+ const previous={...baseline(),history:{nextCursor:null}};
+ previous.thread.turns[0].status='inProgress';
+ const recent={...previous,revision:9,history:{nextCursor:'turn'},unfinishedEarlierTurnId:'old',
+   thread:{id:'thread',turns:previous.thread.turns.slice(1)}};
+ assert.equal(sync.activeTurnConflict(recent),'unfinished');
+ const expanded=await sync.refreshRetainedHistory(previous,recent,async()=>({turns:[previous.thread.turns[0]],nextCursor:null}));
+ assert.deepEqual(expanded.thread.turns,previous.thread.turns);
+ assert.equal(sync.activeTurnConflict(expanded),'unfinished');
 });
 test('confirmed historical terminals resist late starts and deltas while newer turns keep streaming',()=>{
  for(const status of ['completed','interrupted','failed']){

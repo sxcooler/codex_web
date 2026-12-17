@@ -193,7 +193,7 @@ export class AuthStore {
   }
 
   authenticateSessionId(tokenHash: string): boolean {
-    if (!/^[a-f0-9]{64}$/.test(tokenHash)) return false;
+    if (!this.#database.isOpen || !/^[a-f0-9]{64}$/.test(tokenHash)) return false;
     const row = this.#database.prepare('SELECT expires_at FROM sessions WHERE token_hash = ?').get(tokenHash) as
       | { expires_at: number }
       | undefined;

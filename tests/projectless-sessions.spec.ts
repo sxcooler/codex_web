@@ -60,6 +60,8 @@ for (const width of [1440,390]) for (const locale of ['zh-CN','en'] as const) {
       switch (path) {
         case '/api/auth/session': json={authenticated:true,csrfToken:'fixture'};break;
         case '/api/auth/renew': json={};break;
+        case '/api/agents': json={agents:[]};break;
+        case '/api/conversation-attention': json={coverage:{native:'observed',editor:'observed',canonical:'observed'},items:[]};break;
         case '/api/projects': json={projects:[workspace],workRoot:'C:/QA/work',desktopProjectlessRoot:'C:/QA/Documents/Codex'};break;
         case '/api/project-catalog': json={state:'ready',projects:[{id:'native-web',name:workspace.name,roots:[{path:workspace.path,workspaceId:workspace.id,available:true}]}],workspaces:[{workspaceId:workspace.id,nativeProjectId:'native-web',status:'synced'}]};break;
         case '/api/sessions': json={data:rows,nextCursor:null};break;
@@ -69,6 +71,11 @@ for (const width of [1440,390]) for (const locale of ['zh-CN','en'] as const) {
         case '/api/last-task-settings': json={revision:0,lastUsed:null};break;
         case '/api/files': json={files:[]};break;
         default: {
+          const binding=/^\/api\/harness\/v1\/conversations\/(qa-\d+)$/.exec(path);
+          if(binding&&rows.some(row=>row.id===binding[1])){
+            json={kind:'legacy_native',conversationId:binding[1]};
+            break;
+          }
           const match = /^\/api\/sessions\/(qa-\d+)(?:\/(open|cancel-release|release-on-leave|status))?$/.exec(path);
           const thread = rows.find(row=>row.id===match?.[1]);
           if (!thread) {
@@ -109,7 +116,7 @@ for (const width of [1440,390]) for (const locale of ['zh-CN','en'] as const) {
     await expect(group('real-project').getByRole('link',{name:'External CLI task'})).toBeVisible();
     await expect(group('legacy-web').getByRole('link',{name:'Legacy Web task'})).toBeVisible();
 
-    const summary = projectless.locator('summary');
+    const summary = projectless.getByRole('button',{name:l.none,exact:true});
     await summary.focus();
     await page.keyboard.press('Enter');
     await expect(summary).toHaveAttribute('aria-expanded','false');

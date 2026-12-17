@@ -1,5 +1,5 @@
 export type GraphLine={from:number;to:number;incoming:boolean;toRow?:number;via?:number};
-export function layoutGitGraph(commits:readonly {id:string;parents:readonly string[]}[]){
+export function layoutGitGraph(commits:readonly {id:string;parents:readonly string[]}[],worktreeHead?:string|null){
   const lanes:(string|null)[]=[],rows:{column:number;lines:GraphLine[]}[]=[],seen=new Map<string,number>();let columns=0;
   for(const commit of commits){
     const lines:GraphLine[]=[];let column=lanes.indexOf(commit.id);
@@ -17,5 +17,14 @@ export function layoutGitGraph(commits:readonly {id:string;parents:readonly stri
   }
   // Route upward edges beside all node lanes so they cannot imply a link to intervening nodes.
   for(const row of rows)for(const line of row.lines)if(line.toRow!==undefined)line.via=columns++;
-  return {rows,columns,pending:lanes.filter((id):id is string=>id!==null)};
+  const pending=lanes.filter((id):id is string=>id!==null);
+  if(worktreeHead===undefined)return {rows,columns,pending};
+  const headRow=worktreeHead===null?-1:seen.get(worktreeHead)??-1;
+  if(headRow>0){
+    // Leave a lane at the left so the worktree edge can reach HEAD past unrelated commits.
+    for(const row of rows){++row.column;for(const line of row.lines){++line.from;++line.to;if(line.via!==undefined)++line.via;}}
+    ++columns;
+  }
+  const target=headRow<0?null:{row:headRow+1,column:rows[headRow].column};
+  return {rows,columns:Math.max(1,columns),pending,worktree:{column:headRow===0?rows[0].column:0,target}};
 }

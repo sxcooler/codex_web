@@ -22,7 +22,7 @@
 
 验证截图保存在隔离测试记录中，不随公开源码分发。
 
-[手机目录示意](../assets/2026-10-09-file-preview-directory-mobile.png) · [手机源码示意](../assets/2026-10-09-file-preview-source-mobile.png)
+手机目录示意（未随源码发布） · 手机源码示意（未随源码发布）
 
 ## 目录链接
 

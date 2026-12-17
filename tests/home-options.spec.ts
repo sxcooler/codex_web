@@ -1,3 +1,4 @@
+import {chooseWorkspaceModel,openWorkspaceModels,pickerTrigger} from './fixtures/workspace-picker.mjs';
 import {test,expect} from '@playwright/test';
 
 const workRoot='C:/isolated';
@@ -10,7 +11,7 @@ test('recent sessions are links and new task settings merge with native defaults
   await page.addInitScript(()=>{window.EventSource=class extends EventTarget{constructor(){super();queueMicrotask(()=>this.dispatchEvent(new Event('ready')));}close(){}} as any;});
   await page.route('**/api/**',async route=>{
     const url=new URL(route.request().url()),path=url.pathname;let data:any={};
-    if(path==='/api/auth/session')data={authenticated:true,csrfToken:'test'};
+    if(path==='/api/auth/session')data={authenticated:true,activityWorkbench:true,csrfToken:'test'};
     else if(path==='/api/projects')data={projects:[],workRoot};
     else if(path==='/api/project-catalog')data=emptyProjectCatalog;
     else if(path==='/api/last-task-settings')data=created.length?{revision:1,lastUsed:{model:'model-b',effort:'high'}}:{revision:0,lastUsed:null};
@@ -24,19 +25,23 @@ test('recent sessions are links and new task settings merge with native defaults
     else if(path.endsWith('/release-on-leave'))data={status:'released',handoffReady:true};
     await route.fulfill({json:data});
   });
-  await page.goto('/');
-  const model=page.getByRole('combobox',{name:'模型',exact:true}),effort=page.getByRole('combobox',{name:'推理强度'});
-  await expect(model).toHaveValue('model-a');await expect(effort).toHaveValue('high');
-  await expect(model.locator('option[value="model-a"]')).toHaveCount(1);
-  await expect(effort.locator('option[value="high"]')).toHaveCount(1);
+  await page.goto('/new');
+  const model=pickerTrigger(page,'model'),effort=pickerTrigger(page,'effort');
+  await expect(model).toHaveText('model-a');await expect(effort).toHaveText('high');
+  const list=await openWorkspaceModels(page);
+  await expect(list.locator('[data-model="model-a"]')).toHaveAttribute('aria-checked','true');
+  await page.keyboard.press('Escape');
+  await effort.press('Enter');
+  await expect(page.locator('[data-effort="high"]')).toHaveAttribute('aria-checked','true');
+  await page.keyboard.press('Escape');
   const link=page.getByRole('link',{name:'已有会话',exact:true});
   await expect(link).toHaveAttribute('href','/sessions/old');
   await link.click();await expect(page).toHaveURL(/\/sessions\/old$/);await expect(link).toHaveAttribute('aria-current','page');
-  await model.selectOption('model-b');await expect(effort).toHaveValue('low');
+  await chooseWorkspaceModel(page,'codex','model-b','low');await expect(effort).toHaveText('low');
   expect(writes).toHaveLength(0);
   await page.getByRole('link',{name:'＋ 新任务',exact:true}).click();
-  await expect(model).toHaveValue('model-a');
-  await model.selectOption('model-b');await effort.selectOption('high');
+  await expect(model).toHaveText('model-a');
+  await chooseWorkspaceModel(page,'codex','model-b','high');
   await page.getByRole('textbox',{name:'任务',exact:true}).fill('开始');
   await page.getByRole('button',{name:'开始任务 →'}).click();
   await expect(page).toHaveURL(/\/sessions\/new$/);
@@ -45,9 +50,9 @@ test('recent sessions are links and new task settings merge with native defaults
   expect(writes[0]).toEqual({model:'model-b',effort:'high',expectedVersion:'user-v1',lastTaskRevision:1});
   expect(created[0]).toMatchObject({model:'model-b',effort:'high'});
   await page.getByRole('link',{name:'＋ 新任务',exact:true}).click();
-  await expect(model).toHaveValue('model-b');
-  await expect(model.locator('option[value="model-b"]')).toHaveText('model-b（上一次）');
-  await expect(effort.locator('option[value="high"]')).toHaveText('high（上一次）');
+  await expect(model).toHaveText('model-b');
+  await expect(effort).toHaveText('high');
+  await expect(page.locator('.codex-turn-options')).toHaveAttribute('data-shows-last-used','true');
   await page.setViewportSize({width:390,height:844});
   expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
   expect(errors).toEqual([]);
@@ -58,7 +63,7 @@ for(const version of ['user-v1',null])test('created task survives '+(version?'de
  await page.addInitScript(()=>{window.EventSource=class extends EventTarget{constructor(){super();queueMicrotask(()=>this.dispatchEvent(new Event('ready')));}close(){}} as any;});
  await page.route('**/api/**',async route=>{
   const path=new URL(route.request().url()).pathname;let data:any={};
-  if(path==='/api/auth/session')data={authenticated:true,csrfToken:'test'};
+  if(path==='/api/auth/session')data={authenticated:true,activityWorkbench:true,csrfToken:'test'};
   else if(path==='/api/projects')data={projects:[],workRoot};
   else if(path==='/api/project-catalog')data=emptyProjectCatalog;
   else if(path==='/api/last-task-settings')data=creates?{revision:1,lastUsed:{model:'model-a',effort:'high'}}:{revision:0,lastUsed:null};
@@ -70,13 +75,14 @@ for(const version of ['user-v1',null])test('created task survives '+(version?'de
   else if(path==='/api/sessions/new')data={thread:{id:'new',turns:[]},phase:'IDLE',pending:[]};
   await route.fulfill({json:data});
  });
- await page.goto('/');await expect(page.getByRole('combobox',{name:'模型',exact:true})).toHaveValue('model-a');
+ await page.goto('/new');await expect(pickerTrigger(page,'model')).toHaveText('model-a');
  await page.getByRole('textbox',{name:'任务',exact:true}).fill('开始');await page.getByRole('button',{name:'开始任务 →'}).click();
  await expect(page).toHaveURL(/\/sessions\/new$/);await expect(page.getByRole('status').filter({hasText:'任务已创建，但'})).toBeVisible();
  expect(creates).toBe(1);expect(writes).toBe(version?1:0);expect(reads).toBe(1);
  await page.getByRole('link',{name:'＋ 新任务',exact:true}).click();
- await expect(page.getByRole('combobox',{name:'模型',exact:true}).locator('option[value="model-a"]')).toHaveText('model-a（上一次）');
- await expect(page.getByRole('combobox',{name:'推理强度'}).locator('option[value="high"]')).toHaveText('high（上一次）');
+ await expect(pickerTrigger(page,'model')).toHaveText('model-a');
+ await expect(pickerTrigger(page,'effort')).toHaveText('high');
+ await expect(page.locator('.codex-turn-options')).toHaveAttribute('data-shows-last-used','true');
 });
 
 test('confirmed first message remains visible when history temporarily fails and dedupes after recovery',async({page})=>{
@@ -192,7 +198,8 @@ test('signing out cancels a project retry from the previous login',async({page},
   await page.locator('.catalog-status button').click();
   await expect.poll(()=>typeof finishRetry).toBe('function');
   try{
-    await page.locator('.side-footer button').click();
+    await page.getByRole('button',{name:'设置菜单',exact:true}).click();
+    await page.getByRole('button',{name:'退出',exact:true}).click();
     await page.locator('.login input').fill('fixture-password');
     await page.locator('.login button.primary').click();
     const project=page.locator('.native-project-picker select').first().locator('option[value="workspace:new"]');

@@ -1,7 +1,8 @@
 import {test,expect,type Page} from '@playwright/test';
+import {settingsKeys} from '../src/codex/settings.ts';
 
 async function setup(page:Page,{locale='zh-CN',width=1440,initial='failed'}={}){
- let state:any={available:true,status:initial,scheduledAt:'2026-10-14T10:38:27.000Z',finishedAt:'2026-10-14T10:38:29.000Z',reason:'Native shutdown was refused.'};
+ let state:any={available:true,status:initial,scheduledAt:'2026-10-14T10:38:27.000Z',finishedAt:'2026-10-14T10:38:29.000Z',legacy:initial==='failed'};
  const writes:string[]=[],errors:string[]=[];let reads=0,offline=false,holdRead=false,releaseRead:(value:any)=>void=()=>{};
  await page.addInitScript(value=>localStorage.setItem('codex-web:locale:v1',value),locale);
  await page.setViewportSize({width,height:900});
@@ -11,17 +12,20 @@ async function setup(page:Page,{locale='zh-CN',width=1440,initial='failed'}={}){
   if(path==='/api/auth/session')data={authenticated:true,csrfToken:'test'};
   else if(path==='/api/projects')data={projects:[]};
   else if(path==='/api/sessions')data={data:[],nextCursor:null};
-  else if(path==='/api/settings')data={appVersion:'test',nodeVersion:'test',runtime:{},webRestart:state};
+  else if(path==='/api/codex/settings')data={supported:false,writable:false,userFile:null,userVersion:null,
+   fields:Object.fromEntries(settingsKeys.map(key=>[key,{userValue:null,effectiveValue:null,origin:null,writable:false,reason:null}]))};
+  else if(path==='/api/models')data={data:[]};
+  else if(path==='/api/settings')data={appVersion:state.status==='success'?'0.1.11':'0.1.10',nodeVersion:'test',runtime:{},webRestart:state};
   else if(path==='/api/runtime/restart-check')data={checkedAt:'2026-10-22T06:00:00Z',complete:true,sessions:[],blockers:[],issues:[],canRestart:true,canForce:false,version:'a'.repeat(64)};
   else if(path==='/api/models/reload'){writes.push(path);data={data:[]};}
   else if(path==='/api/server/restart'){
-   if(route.request().method()==='POST'){writes.push(path);state={available:true,status:'scheduled',scheduledAt:new Date(await page.evaluate(()=>Date.now())+90000).toISOString()};}
+   if(route.request().method()==='POST'){writes.push(path);state={available:true,status:'scheduled',attemptId:route.request().postDataJSON().attemptId,scheduledAt:new Date(await page.evaluate(()=>Date.now())+90000).toISOString()};}
    else {reads++;if(offline)return route.abort('failed');if(holdRead){const held=await new Promise<any>(resolve=>releaseRead=resolve);return route.fulfill({json:held});}}
    data=state;
   }
   await route.fulfill({json:data});
  });
- return {writes,errors,reads:()=>reads,state:(value:any)=>{state=value;},offline:(value:boolean)=>{offline=value;},holdRead:()=>{holdRead=true;},releaseRead:(value:any)=>{holdRead=false;releaseRead(value);}};
+ return {writes,errors,reads:()=>reads,state:(value:any)=>{state={attemptId:state.attemptId,...value};},offline:(value:boolean)=>{offline=value;},holdRead:()=>{holdRead=true;},releaseRead:(value:any)=>{holdRead=false;releaseRead(value);}};
 }
 
 for(const width of [390,1440])for(const locale of ['zh-CN','en'])test(`historical restart failure is a dated record, not a current alarm: ${locale} ${width}`,async({page},info)=>{
@@ -31,7 +35,7 @@ for(const width of [390,1440])for(const locale of ['zh-CN','en'])test(`historica
  const history=page.locator('.web-restart-history');await expect(history).toBeVisible();
  await expect(history.locator('summary')).toContainText(locale==='en'?'Last Web restart':'上次 Web 重启');
  await expect(page.getByRole('button',{name:locale==='en'?'Check restart result':'检查重启结果',exact:true})).toHaveCount(0);
- await history.locator('summary').focus();await page.keyboard.press('Enter');await expect(history).toContainText('Native shutdown was refused.');
+ await history.locator('summary').focus();await page.keyboard.press('Enter');await expect(history).toContainText(locale==='en'?'This older receipt':'旧版回执保留原结果');
  await expect(page.getByRole('button',{name:locale==='en'?'Restart Web service':'重启 Web 服务',exact:true})).toBeEnabled();
  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
  await page.screenshot({path:info.outputPath('historical-restart.png'),fullPage:true});
@@ -42,9 +46,9 @@ test('a new failed restart is visible once, dismissible, and never resubmitted',
  const fixture=await setup(page,{initial:'idle'});await page.clock.install();await page.goto('/settings?section=web');
  await page.getByRole('button',{name:'重启 Web 服务',exact:true}).click();
  await page.getByRole('button',{name:'重启',exact:true}).click();await expect(page.getByRole('dialog')).not.toBeVisible();
- fixture.state({available:true,status:'failed',scheduledAt:new Date(await page.evaluate(()=>Date.now())+90000).toISOString(),finishedAt:new Date().toISOString(),reason:'Idle check refused the stop.'});
+ fixture.state({available:true,status:'failed',scheduledAt:new Date(await page.evaluate(()=>Date.now())+90000).toISOString(),finishedAt:new Date().toISOString(),stage:'not-stopped',reasonCode:'activity'});
  await page.clock.fastForward(90000);
- const current=page.locator('.web-restart-current');await expect(current).toContainText('Idle check refused the stop.');
+ const current=page.locator('.web-restart-current');await expect(current).toContainText('停止前的活动或维护检查阻止了重启');
  await page.clock.fastForward(6000);await expect(current).toBeVisible();
  await current.getByRole('button',{name:'关闭此提示',exact:true}).click();await expect(current).toHaveCount(0);
  await expect(page.getByRole('button',{name:'重启 Web 服务',exact:true})).toBeFocused();
@@ -68,11 +72,15 @@ test('scheduled and unknown restart outcomes keep verification and safety gates'
 
 test('confirmed restart and native reload success expire without erasing history',async({page})=>{
  const fixture=await setup(page,{initial:'idle'});await page.clock.install();await page.goto('/settings?section=web');
+ const version=page.locator('.settings-status dt:text-is("Codex Web") + dd');
+ await expect(version).toHaveText('0.1.10');
  await page.getByRole('button',{name:'重启Codex',exact:true}).click();await page.getByRole('button',{name:'重启',exact:true}).click();
  await expect(page.locator('.settings-maintenance')).toContainText('Codex 已重启');await page.clock.fastForward(5000);await expect(page.locator('.settings-maintenance')).not.toContainText('Codex 已重启');
  await page.getByRole('button',{name:'重启 Web 服务',exact:true}).click();await page.getByRole('button',{name:'重启',exact:true}).click();
  fixture.state({available:true,status:'success',scheduledAt:new Date(await page.evaluate(()=>Date.now())+90000).toISOString()});await page.clock.fastForward(90000);
-  await expect(page.locator('.web-restart-current')).toContainText('Web 服务已重启');await page.clock.fastForward(5000);await expect(page.locator('.web-restart-current')).toHaveCount(0);
+ await expect(page.locator('.web-restart-current')).toContainText('Web 服务已重启');
+ await expect(version).toHaveText('0.1.11');
+ await page.clock.fastForward(5000);await expect(page.locator('.web-restart-current')).toHaveCount(0);
  await expect(page.locator('.web-restart-history')).toBeVisible();expect(fixture.writes).toEqual(['/api/models/reload','/api/server/restart']);
 });
 
@@ -113,10 +121,11 @@ test('a response from a previous settings page cannot replace a newer receipt',a
  const fixture=await setup(page);const epoch=new Date('2026-10-15T03:00:00Z');await page.clock.install({time:epoch});
  fixture.state({available:true,status:'scheduled',scheduledAt:epoch.toISOString()});fixture.holdRead();await page.goto('/settings?section=web');
  await expect.poll(fixture.reads).toBe(1);await page.goto('/settings?section=general');
- fixture.state({available:true,status:'failed',scheduledAt:new Date(epoch.getTime()+1000).toISOString(),reason:'New receipt failure'});await page.goto('/settings?section=web');
- const history=page.locator('.web-restart-history');await history.locator('summary').click();await expect(history).toContainText('New receipt failure');
+ await expect(page.getByLabel('速度',{exact:true})).toBeDisabled();
+ fixture.state({available:true,status:'failed',scheduledAt:new Date(epoch.getTime()+1000).toISOString(),stage:'verification'});await page.goto('/settings?section=web');
+ const history=page.locator('.web-restart-history');await history.locator('summary').click();await expect(history).toContainText('新实例未通过验证');
  fixture.releaseRead({available:true,status:'success',scheduledAt:epoch.toISOString()});await page.clock.fastForward(6000);
- await expect(history).toContainText('New receipt failure');expect(fixture.writes).toEqual([]);expect(fixture.errors).toEqual([]);
+ await expect(history).toContainText('新实例未通过验证');expect(fixture.writes).toEqual([]);expect(fixture.errors).toEqual([]);
 });
 
 test('a hanging verification cannot keep the restart scheduled beyond its deadline',async({page})=>{

@@ -5,7 +5,8 @@ import {join} from 'node:path';
 import {mkdtemp,mkdir,writeFile,rename,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import test from 'node:test';
-import { Runtime } from '../src/codex/runtime.ts';
+import { Runtime,nativeConversationScope } from '../src/codex/runtime.ts';
+import {Maintenance} from '../src/server/maintenance.ts';
 
 const fixture = fileURLToPath(new URL('./fixtures/runtime-server.mjs', import.meta.url));
 const cwd = fileURLToPath(new URL('..', import.meta.url));
@@ -46,10 +47,30 @@ test('fork list header reads no turns and fails closed for external archive/dele
 });
 
 function start(t: { after: (fn: () => Promise<void>) => void }, idleMs = 60_000, mode = 'normal') {
-  const runtime = new Runtime({ executable: process.execPath, args: [fixture, mode], cwd, idleMs, sandbox: 'danger-full-access' });
+  const runtime = new Runtime({ executable: process.execPath, args: [fixture, mode], cwd, idleMs });
   t.after(() => runtime.close().catch(() => {}));
   return runtime;
 }
+
+test('a disconnected timeline read retries once after its own peer exits and preserves other errors',async t=>{
+  const runtime=start(t),original=await (runtime as any).getServer();
+  const unavailable=Object.assign(new Error('read disconnected'),{code:'RUNTIME_UNAVAILABLE'});
+  let calls=0;
+  const recovered=await runtime.readAcrossNativeExit(async()=>{
+    if(++calls===1){
+      const failed=once(original,'failure');
+      original.child.kill();
+      await failed;
+      throw unavailable;
+    }
+    return (await (runtime as any).getServer())!==original;
+  });
+  assert.equal(recovered,true);
+  assert.equal(calls,2);
+  calls=0;
+  await assert.rejects(runtime.readAcrossNativeExit(async()=>{calls++;throw unavailable;}),error=>error===unavailable);
+  assert.equal(calls,1);
+});
 
 for (const phase of ['starting', 'stopping']) test(`cancelled snapshots release listeners while runtime is ${phase}`, async t => {
   const runtime = start(t);
@@ -778,6 +799,8 @@ test('terminal history wins over a same-turn late delta during snapshot paginati
   const snapshot = await runtime.snapshot(threadId);
   assert.equal(snapshot.phase, 'IDLE');
   assert.equal(snapshot.activeTurnId, null);
+  assert.ok(runtime.currentConversationScope());
+  assert.equal(nativeConversationScope(snapshot),runtime.currentConversationScope(),'terminal reconciliation retains the native scope on the merged snapshot');
 });
 
 test('already released threads can repeat release without leaving a permanent operation lock', async (t) => {
@@ -1063,7 +1086,9 @@ test('native async question metadata survives live items and safe reload rejects
   assert.equal((await runtime.question('existing','question-turn','question-item')).questions[0].options[0],'Yes');
   (runtime as any).states.get('existing').activeTurnId='active';
   await assert.rejects(runtime.reloadModels(),{code:'RUNTIME_THREAD_BUSY'});
-  assert.throws(()=>runtime.prepareUpdate(),{code:'RUNTIME_THREAD_BUSY'});
+  const maintenance=new Maintenance(runtime);
+  await assert.rejects(maintenance.beginMaintenance(undefined,'update'),{code:'RUNTIME_THREAD_BUSY'});
+  assert.equal(maintenance.accepting,true);
   assert.throws(()=>runtime.assertIdle(),{code:'RUNTIME_THREAD_BUSY'});
   (runtime as any).states.get('existing').activeTurnId=null;
   (runtime as any).states.get('existing').releasePromise=Promise.resolve();

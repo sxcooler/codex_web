@@ -54,10 +54,11 @@ function openBrowser(url: string) {
   } catch { process.stdout.write(`请手动打开：${url}\n`); }
 }
 
-async function chooseCodex(terminal: Terminal): Promise<string> {
+async function chooseCodex(terminal: Terminal): Promise<string|undefined> {
   while (true) {
-    process.stdout.write(`未找到满足最低版本要求的 Codex CLI。${codexUpgradeMessage}\n官方安装说明：${installPage}\n1. 打开官方安装页面，手动安装（默认）\n2. 同意下载并运行 Codex 官方安装脚本\n3. 指定已安装的 Codex 可执行文件\n0. 退出\n选项 2 会联网下载并执行 ${installerUrl}，在当前用户下安装，安装器可能更新用户 PATH。\n`);
-    let choice = (await terminal.question('请选择 [1]: ')).trim() || '1';
+    process.stdout.write(`未找到满足最低版本要求的 Codex CLI。${codexUpgradeMessage}\n官方安装说明：${installPage}\n1. 打开官方安装页面，手动安装\n2. 同意下载并运行 Codex 官方安装脚本\n3. 指定已安装的 Codex 可执行文件\n4. 跳过 Codex，继续使用 Web（默认）\n0. 退出\n选项 2 会联网下载并执行 ${installerUrl}，在当前用户下安装，安装器可能更新用户 PATH。\n`);
+    let choice = (await terminal.question('请选择 [4]: ')).trim() || '4';
+    if(choice==='4')return;
     if (choice === '1') {
       openBrowser(installPage);
       choice = (await terminal.question('手动安装完成后：回车重新检测 / 3 指定路径 / 0 退出: ')).trim();
@@ -93,13 +94,13 @@ async function chooseCodex(terminal: Terminal): Promise<string> {
   }
 }
 
-export async function loadPortableConfig(dataDir: string, terminal?: Terminal) {
+export async function loadPortableConfig(dataDir: string, terminal?: Terminal, configureCodex=false) {
   const configPath = join(dataDir, 'config.json');
   await mkdir(dataDir, { recursive: true });
   const saved = await exists(configPath) ? JSON.parse(await readFile(configPath, 'utf8')) : undefined;
   const detected = await discoverPortableCodex(saved?.codexBin);
-  if (!saved || !detected) {
-    if (!terminal && !process.stdin.isTTY) throw new Error(`${codexUpgradeMessage}\n请运行 ${launcher}，在交互终端完成配置或修复 Codex CLI 路径；不会自动安装。`);
+  if (!saved || configureCodex) {
+    if (!terminal && !process.stdin.isTTY) throw new Error(`请运行 ${launcher}，在交互终端完成工作目录与端口配置。`);
     // Release stdin and raw mode before an interactive child installer runs.
     terminal ??= { async question(prompt) {
       const reader = createInterface({ input: process.stdin, output: process.stdout });
@@ -123,12 +124,12 @@ export async function loadPortableConfig(dataDir: string, terminal?: Terminal) {
       } catch { process.stdout.write('请输入域名或完整 HTTP/HTTPS 站点地址，不含路径、通配符或账号密码。\n'); }
     }
   }
-  const codexBin = detected ?? await chooseCodex(terminal!);
+  const codexBin = detected ?? ((!saved||configureCodex)&&terminal?await chooseCodex(terminal):undefined) ?? saved?.codexBin;
   if (!saved) {
     if (!await portAvailable(config.port)) throw new Error(`端口 ${config.port} 已占用；请重新启动并选择其他端口。`);
     await mkdir(config.workRoot, { recursive: true });
   }
-  if (config.codexBin !== codexBin) {
+  if (!saved || config.codexBin !== codexBin) {
     config.codexBin = codexBin;
     await writeFile(configPath, JSON.stringify(config, null, 2), { flag: saved ? 'w' : 'wx', mode: 0o600 });
   }
@@ -148,7 +149,7 @@ export async function launchPreference(config: { background?: boolean }, termina
 
 async function main() {
   const args = process.argv.slice(2);
-  if (args.some(arg => !['--no-browser', '--foreground', '--background', '--configure-startup', '--configure-tailscale', '--stop', '--status', '--diagnostics'].includes(arg)) || (args.includes('--foreground') && args.includes('--background')) || (args.includes('--stop') && args.includes('--status')) || (args.includes('--configure-tailscale') && args.some(arg=>['--stop','--status','--configure-startup','--foreground','--background','--diagnostics'].includes(arg)))) throw new Error('支持 --no-browser / --foreground / --background / --configure-startup / --configure-tailscale / --stop / --status / --diagnostics。');
+  if (args.some(arg => !['--no-browser', '--foreground', '--background', '--configure-startup', '--configure-codex', '--configure-tailscale', '--stop', '--status', '--diagnostics'].includes(arg)) || (args.includes('--foreground') && args.includes('--background')) || (args.includes('--stop') && args.includes('--status')) || (args.includes('--configure-tailscale') && args.some(arg=>['--stop','--status','--configure-startup','--foreground','--background','--diagnostics'].includes(arg)))) throw new Error('支持 --no-browser / --foreground / --background / --configure-startup / --configure-tailscale / --stop / --status / --diagnostics。');
   if (args.includes('--stop')) return stopServer();
   if (args.includes('--status')) { const state = await managedServer(); process.stdout.write(state ? `运行中：${state.origin}（diagnostics: ${state.diagnosticsEnabled?'on':'off'}）\n` : '没有由此入口管理的运行实例。\n'); return; }
   if (args.includes('--configure-startup') && !process.stdin.isTTY) throw new Error('请在交互终端修改启动偏好。');
@@ -156,10 +157,9 @@ async function main() {
   if (args.includes('--configure-tailscale') && await managedServer()) throw new Error('请先结束活动任务并用 Stop 入口停止 Web，再配置 Tailscale；不会自动重启。');
   const dataDir = join(root, '.local', 'web');
   const firstConfiguration = !await exists(join(dataDir,'config.json'));
-  let config = await loadPortableConfig(dataDir);
+  let config = await loadPortableConfig(dataDir,undefined,args.includes('--configure-codex'));
   const port = parsePort(String(config.port ?? 3000));
   if (!(await stat(config.workRoot).catch(() => null))?.isDirectory()) throw new Error('工作目录不存在，请检查 .local/web/config.json。');
-  if (!(await stat(config.codexBin).catch(() => null))?.isFile()) throw new Error('Codex 路径不存在，请检查 .local/web/config.json。');
   const existing = await managedServer();
   if (args.includes('--configure-tailscale') && existing) throw new Error('请先结束活动任务并用 Stop 入口停止 Web，再配置 Tailscale；不会自动重启。');
   if ((firstConfiguration || args.includes('--configure-tailscale')) && process.stdin.isTTY && !existing) {

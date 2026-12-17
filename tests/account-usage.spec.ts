@@ -1,6 +1,9 @@
 import {expect,test,type Page} from '@playwright/test';
 
-async function fixture(page:Page,locale='zh-CN'){
+import {nativeAgent} from './fixtures/native-agent.ts';
+import {openWorkspaceModels} from './fixtures/workspace-picker.mjs';
+
+async function fixture(page:Page,locale='zh-CN',agents:object[]=[nativeAgent]){
   const errors:string[]=[],resets:unknown[]=[];
   let usedPercent=29,updatedAt=Date.now(),holdAll=false;
   let refresh:ReturnType<typeof Promise.withResolvers<{error:string;code:string}|null>>|undefined;
@@ -16,6 +19,7 @@ async function fixture(page:Page,locale='zh-CN'){
     const url=new URL(route.request().url()),path=url.pathname;
     let json:unknown={};
     if(path==='/api/auth/session')json={authenticated:true,csrfToken:'test'};
+    else if(path==='/api/agents')json={agents};
     else if(path==='/api/projects')json={projects:[]};
     else if(path==='/api/project-catalog')json={state:'ready',projects:[],workspaces:[]};
     else if(path==='/api/sessions')json={data:[],nextCursor:null};
@@ -37,6 +41,49 @@ async function fixture(page:Page,locale='zh-CN'){
     refresh?.resolve(typeof next==='number'?null:next);refresh=undefined;
   }};
 }
+
+test('native account usage remains available in settings with the older registry',async({page})=>{
+  await fixture(page,'en');
+  await page.goto('/settings?section=usage');
+  await expect(page.locator('.settings-content').getByRole('progressbar')).toHaveAttribute('value','71');
+});
+
+test('an explicit native account capability uses the existing quota route',async({page},info)=>{
+  await fixture(page,'en',[{...nativeAgent,operations:{...nativeAgent.operations,usage:{state:'supported',source:'native-account'}}}]);
+  await page.goto('/sessions/usage');
+  const badge=page.getByRole('button',{name:'Account usage, 71% remaining',exact:true});
+  await badge.click();
+  const dialog=page.getByRole('dialog',{name:'Account usage',exact:true});
+  await expect(dialog.getByRole('progressbar')).toHaveAttribute('value','71');
+  await page.screenshot({path:info.outputPath('native-account-dialog.png')});
+});
+
+test('nonzero ready keeps cold reads and a usage change recovers without a subsequent push',async({page},info)=>{
+  await fixture(page);
+  const counts=new Map<string,number>();
+  let generation=4,account='a',percent=29;
+  const responses:Record<string,object>={
+    '/api/project-catalog':{state:'ready',projects:[],workspaces:[]},'/api/projects':{projects:[]},'/api/sessions':{data:[],nextCursor:null},
+  };
+  await page.route('**/api/**',async route=>{
+    const path=new URL(route.request().url()).pathname;
+    if(!responses[path]&&path!=='/api/account/usage')return route.fallback();
+    counts.set(path,(counts.get(path)??0)+1);
+    await route.fulfill({headers:{'x-codex-state-instance':'test-versions','x-codex-state-version':String(path==='/api/account/usage'?generation:4)},json:responses[path]??{accountId:account,updatedAt:generation,rateLimits:{limitId:'codex',primary:{usedPercent:percent}}}});
+  });
+  await page.goto('/');
+  const badge=page.locator('.account-usage-button');
+  await expect(badge).toHaveAccessibleName(/71%/);
+  await expect.poll(()=>counts.size).toBe(4);
+  const send=(kind:string,value:unknown)=>page.evaluate(({kind,value})=>(window as any).usageSource.dispatchEvent(new MessageEvent(kind,{data:JSON.stringify(value)})),{kind,value});
+  await send('ready',{instance:'test-versions',projectCatalog:4,sessions:4,usage:4});
+  percent=58;generation=5;account='b';
+  await send('usage-invalidated',{generation});
+  await expect(badge).toHaveAccessibleName(/42%/);
+  await send('usage-invalidated',{generation});
+  expect(Object.fromEntries(counts)).toEqual({'/api/projects':1,'/api/project-catalog':1,'/api/sessions':1,'/api/account/usage':2});
+  await page.screenshot({path:info.outputPath('reconciled-usage.png')});
+});
 
 for(const locale of ['zh-CN','en'])for(const width of [1440,390])test(`usage remains visible through refresh and failure in ${locale} at ${width}px`,async({page},testInfo)=>{
   const state=await fixture(page,locale),english=locale==='en';
@@ -123,27 +170,34 @@ for(const locale of ['zh-CN','en'])for(const width of [1440,390])test(`the relea
   const nativeModel='session-model', recoveredModel='another-current-model';
   const model=(id:string)=>({id,model:id,displayName:id,supportedReasoningEfforts:[{reasoningEffort:'high'}],defaultReasoningEffort:'high'});
   const catalog=(revision:number,ids:string[])=>({instance:'history-web',revision,data:ids.map(model),nextCursor:null,source:{readAt:Date.now(),remote:'unknown'}});
-  const response=Promise.withResolvers<void>();let refreshes=0,opens=0;
+  const response=Promise.withResolvers<void>();let reads=0,refreshes=0,opens=0;
   await page.route('**/api/sessions/usage',route=>route.fulfill({json:{thread:{id:'usage',name:'History',status:{type:'notLoaded'},model:nativeModel,reasoningEffort:'high',turns:[]},model:nativeModel,reasoningEffort:'high',phase:'RELEASED',release:{requested:true,handoffReady:true,inProgress:false},pending:[],epoch:'usage',revision:0,syncCursor:'usage:0'}}));
   await page.route('**/api/sessions/usage/open',async route=>{opens++;await route.fulfill({json:{}});});
   await page.route('**/api/models*',async route=>{
     const forced=new URL(route.request().url()).searchParams.has('refresh');
-    if(forced){refreshes++;expect(route.request().headers()['x-codex-read-mode']).toBe('passive');await response.promise;}
+    reads++;
+    if(forced){refreshes++;await response.promise;}
     await route.fulfill({json:catalog(forced?2:1,forced&&width===1440?[nativeModel,recoveredModel]:['bundled-model'])});
   });
   await page.goto('/sessions/usage');
-  const picker=page.locator('.turn-options select').first(),effort=page.locator('.turn-options select').nth(1);
+  const picker=page.locator('[data-next-turn-trigger="model"]'),effort=page.locator('[data-next-turn-trigger="effort"]');
+  const permission=page.locator('[data-next-turn-trigger="permission"]');
   const expand=page.locator('.composer-expand');if(await expand.isVisible())await expand.click();
   await expect(page.getByText(locale==='en'?'Browsing history':'历史浏览',{exact:true})).toBeVisible();
-  await expect(picker).toBeVisible();await expect(picker).toHaveValue(nativeModel);await expect(effort).toHaveValue('high');
-  await expect(picker.locator('option:checked')).toHaveText(locale==='en'?'session-model (this conversation)':'session-model（本会话）');
-  await expect.poll(()=>refreshes,{timeout:4000}).toBe(1);
-  const status=page.locator('.turn-options [role=status]').filter({hasText:nativeModel});await expect(status).toBeVisible();
+  await expect(picker).toBeVisible();await expect(picker).toContainText(nativeModel);await expect(effort).toHaveText('high');
+  expect(reads).toBe(0);
+  const list=await openWorkspaceModels(page);
+  await expect(list.locator('[data-model="bundled-model"]')).toBeVisible();
+  expect(refreshes).toBe(0);
+  await list.locator('[data-catalog="refresh"]').press('Enter');
+  await expect.poll(()=>refreshes).toBe(1);
+  await page.keyboard.press('Escape');
+  const status=page.locator('.codex-turn-options [role=status]').filter({hasText:nativeModel});await expect(status).toBeVisible();
   const badge=page.locator('.account-usage-button');await expect(badge).toHaveAccessibleName(/71%/);
   const event=(kind:string,value:any)=>page.evaluate(({kind,value})=>(window as any).usageSource.dispatchEvent(new MessageEvent(kind,{data:JSON.stringify(value)})),{kind,value});
   await event('usage-invalidated',{});await expect(badge).toHaveAttribute('data-status','unknown');
   await event('usage',{accountId:'a',updatedAt:Date.now()-120000,stale:true,rateLimits:{limitId:'codex',primary:{usedPercent:29}}});await expect(badge).toHaveAccessibleName(/71%/);
-  await picker.focus();await page.keyboard.press('Tab');await expect(effort).toBeFocused();
+  await picker.focus();await page.keyboard.press('Tab');await expect(permission).toBeFocused();
   expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
   const first=await picker.boundingBox(),next=await effort.boundingBox();expect(first&&next&&(first.x+first.width<=next.x||first.y+first.height<=next.y)).toBeTruthy();
   await page.screenshot({path:testInfo.outputPath('history-stale.png')});
@@ -152,7 +206,10 @@ for(const locale of ['zh-CN','en'])for(const width of [1440,390])test(`the relea
     await event('models',catalog(3,['bundled-model']));await expect(status).toBeVisible();
     await event('models',catalog(4,[nativeModel,recoveredModel]));
   }
-  await expect(picker.locator('option').filter({hasText:recoveredModel})).toHaveCount(1);await expect(status).toHaveCount(0);
-  await expect(picker).toHaveValue(nativeModel);await expect(effort).toHaveValue('high');await expect(effort).toBeFocused();
+  await expect(status).toHaveCount(0);
+  await expect(picker).toContainText(nativeModel);await expect(effort).toHaveText('high');await expect(permission).toBeFocused();
+  await picker.press('Enter');
+  await expect(page.locator('.next-turn-models [role=menuitemradio]').filter({hasText:recoveredModel})).toHaveCount(1);
+  await page.keyboard.press('Escape');
   await page.screenshot({path:testInfo.outputPath('history-recovered.png')});expect(refreshes).toBe(1);expect(opens).toBe(0);
 });

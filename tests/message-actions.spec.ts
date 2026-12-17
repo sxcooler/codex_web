@@ -127,8 +127,26 @@ for(const width of [390,1440])for(const locale of ['zh-CN','en'] as const)test(`
   expect(posts).toHaveLength(2);expect(errors).toEqual([]);
 });
 
+test('an earlier running turn keeps the conversation read-only until resync',async({page})=>{
+  const {posts}=await fixture(page,{turns:[
+    completed,
+    {id:'running',status:'inProgress',items:[agent('live','正在生成')]},
+    {id:'failed',status:'failed',items:[agent('failed-agent','失败回答')]},
+  ]});
+  await expect(message(page,'最终回答')).toBeVisible();
+  await expect(page.getByText(/较早的轮次仍标为运行中/)).toBeVisible();
+  await expect(page.getByRole('button',{name:'重新同步',exact:true})).toBeVisible();
+  await expect(page.getByRole('button',{name:'分支到新聊天',exact:true})).toHaveCount(0);
+  expect(posts).toHaveLength(0);
+});
+
 test('fork appears only on the final ordinary assistant of completed turns',async({page})=>{
-  await fixture(page,{turns:[completed,{id:'running',status:'inProgress',items:[agent('live','正在生成',citation)]},{id:'failed',status:'failed',items:[agent('failed-agent','失败回答')]}]});
+  // A running turn followed by a terminal turn is a sync conflict and makes every turn read-only.
+  await fixture(page,{turns:[
+    completed,
+    {id:'failed',status:'failed',items:[agent('failed-agent','失败回答')]},
+    {id:'running',status:'inProgress',items:[agent('live','正在生成',citation)]},
+  ]});
   await expect(page.getByRole('button',{name:'分支到新聊天',exact:true})).toHaveCount(1);
   await expect(message(page,'最终回答').getByRole('button',{name:'分支到新聊天',exact:true})).toBeVisible();
   await expect(message(page,'中间说明')).toHaveCount(0);
@@ -136,7 +154,7 @@ test('fork appears only on the final ordinary assistant of completed turns',asyn
   await expect(message(page,'中间说明')).toBeVisible();
   await expect(message(page,'中间说明').getByRole('button',{name:'分支到新聊天',exact:true})).toHaveCount(0);
   await expect(message(page,'正在生成').getByRole('button',{name:'引用的记忆'})).toHaveCount(0);
-  await page.getByRole('button',{name:/加载更早/}).click();
+  await page.locator('.timeline').press('Home');
   await expect(message(page,'历史回答').getByRole('button',{name:'分支到新聊天',exact:true})).toBeVisible();
   await page.evaluate(({citation})=>(window as any).sources.findLast((source:any)=>!source.closed).dispatchEvent(new MessageEvent('change',{data:JSON.stringify({id:'actions:1',threadId:'source-thread',revision:1,kind:'turn',patch:{turn:{id:'running',status:'completed',items:[{id:'live',type:'agentMessage',text:'正在生成',memoryCitation:citation}]}}})})),{citation});
   await expect(message(page,'正在生成').getByRole('button',{name:'引用的记忆'})).toBeVisible();
@@ -235,7 +253,7 @@ for(const width of [390,1440])test(`citation panel uses safe text, keyboard dism
   await page.keyboard.press('Escape');await expect(panel).not.toBeVisible();await expect(button).toBeFocused();
   await button.click();await expect(panel).toBeVisible();await page.locator('#message').click();await expect(panel).not.toBeVisible();
   await message(page,'最终回答').getByRole('button',{name:'复制 Markdown'}).click();expect(await page.evaluate(()=>(window as any).copies)).toEqual(['**最终回答**']);
-  await page.getByRole('button',{name:/加载更早/}).click();await expect(message(page,'历史回答').getByRole('button',{name:'引用的记忆'})).toBeVisible();
+  await page.locator('.timeline').press('Home');await expect(message(page,'历史回答').getByRole('button',{name:'引用的记忆'})).toBeVisible();
   await page.reload();await expect(page.getByRole('button',{name:'引用的记忆'})).toHaveCount(1);
   expect(requests.some(path=>/memory|plugins|\/files\//.test(path))).toBe(false);expect(errors).toEqual([]);
 });

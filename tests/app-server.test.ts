@@ -21,26 +21,28 @@ function start(t: { after: (fn: () => Promise<void>) => void }, options = {}) {
   return server;
 }
 
-test('drops inherited client identity while preserving all other environment values', async (t) => {
+test('drops inherited client identity and MCP credentials while retaining the other environment values', async (t) => {
   const identities = ['CODEX_INTERNAL_ORIGINATOR_OVERRIDE', 'CODEX_THREAD_ID', 'CODEX_SESSION_ID'];
-  const original = identities.map((key) => process.env[key]);
+  const excluded = [...identities, 'harness_mcp_TEST_CREDENTIAL'];
+  const hidden = (key: string) => identities.includes(key) || /^HARNESS_MCP_/i.test(key);
+  const original = excluded.map((key) => process.env[key]);
   let server: AppServer;
   try {
-    identities.forEach((key) => { process.env[key] = 'fixture-host-identity'; });
+    excluded.forEach((key) => { process.env[key] = 'fixture-host-value'; });
     server = start(t);
-    assert.ok(identities.every((key) => process.env[key] === 'fixture-host-identity'), 'parent environment must stay intact');
+    assert.ok(excluded.every((key) => process.env[key] === 'fixture-host-value'), 'parent environment must stay intact');
   } finally {
-    identities.forEach((key, index) => {
+    excluded.forEach((key, index) => {
       if (original[index] === undefined) delete process.env[key];
       else process.env[key] = original[index];
     });
   }
   const inherited = await server!.request<Record<string, string>>('environment', {});
-  assert.ok(identities.every((key) => !(key in inherited)), 'child must not inherit another client identity');
+  assert.ok(!Object.keys(inherited).some(hidden), 'child must not inherit client identities or MCP tokens');
   const expected = Object.fromEntries(Object.entries(process.env)
-    .filter(([key]) => !identities.includes(key))
+    .filter(([key]) => !hidden(key))
     .map(([key, value]) => [key, createHash('sha256').update(value!).digest('hex')]));
-  assert.deepEqual(inherited, expected, 'preserve all other environment values including security restrictions and credentials');
+  assert.deepEqual(inherited, expected);
 });
 
 test('initialize completes before initialized is sent', async (t) => {

@@ -1,0 +1,98 @@
+.git-operations {
+  container-type: inline-size;
+  flex: none;
+  max-height: 36%;
+  overflow: auto;
+  padding: 3px 3px 8px;
+  margin: 0 -3px 6px;
+  border-bottom: 1px solid #343b42;
+}
+.git-work-actions, .git-action-message {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.git-work-actions > .git-branch-toolbar { flex: 1 1 170px; min-width: 0 }
+.git-history-controls { padding-inline: 5px }
+.git-history .git-return-log { width: auto; margin-inline: 5px }
+.git-change-group h4:has(.git-group-heading) { display: flex; align-items: center; gap: 8px }
+.git-panel .git-group-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  flex: 1;
+  padding: 5px 4px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+}
+.git-panel .git-group-heading:hover { background: #273034 }
+.git-row-menu:popover-open {
+  padding: 12px;
+  margin: auto;
+  width: fit-content;
+  max-width: min(360px,90vw);
+  color: #e7ecef;
+  background: #151a1d;
+  border: 1px solid #414951;
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+.git-row-menu > div { display: flex; margin-top: 10px; gap: 8px; justify-content: flex-end }
+.git-row-menu::backdrop { background: #0006 }
+.git-row-menu .git-file-open,.git-row-menu .git-file-edit { width: 44px; height: 44px }
+.git-row-more { padding: 0; min-width: 28px; min-height: 28px }
+.git-work-actions > .git-commit-toolbar { margin: 0; padding: 0 }
+.git-action-message, .git-restricted {
+  margin: 6px 0 0;
+  color: #e3c78a;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.git-action-message > span { min-width: 0; flex: 1 }
+.git-action-message[role=alert] { color: #ffafa7 }
+.git-operation-message button, .git-action-message button { padding: 4px 7px; font-size: 12px }
+.git-change-group h4:has(.git-stage-button), .git-change-tree-row:has(> .git-stage-button) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-right: 5px;
+}
+.git-change-tree-row:has(> .git-stage-button) > .git-change-directory { min-width: 0; flex: 1; margin-right: 0 }
+.git-panel .git-change-group .git-stage-button {
+  flex: none;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  width: 28px;
+  height: 28px;
+  font-size: 18px;
+  line-height: 1;
+  font-weight: 500;
+  border-color: #414951;
+  color: #dfebf1;
+}
+.git-change-group h4 .git-stage-button { margin-left: auto }
+.git-panel .git-stage-button:focus-visible, .git-work-actions button:focus-visible { outline-offset: 1px }
+.git-change-tree .git-file-row:has(.git-stage-button) {
+  grid-template-columns: minmax(0,1fr);
+  grid-auto-flow: column;
+  grid-auto-columns: auto;
+}
+.git-change-tree .git-file-row:has(.git-stage-button) > .notice { grid-row: 2; grid-column: 1 / -1 }
+.git-panel:has(.git-operations) .history-panel { container-type: inline-size }
+@container (max-width: 359px) {
+  .git-change-tree .git-file-row:has(.git-stage-button) .file-change-counts { display: none }
+  .git-change-tree-row:has(.git-stage-button) { padding-inline-start: min(16px,var(--git-tree-indent)) }
+  .git-work-actions > .git-commit-toolbar { gap: 6px }
+}
+@media(max-width:680px) {
+  .git-panel .git-change-group .git-stage-button { width: 44px; height: 44px }
+  .git-row-more { width: 44px; min-height: 44px }
+  .git-panel .git-work-actions button { min-height: 44px }
+  .git-panel .git-change-group .git-group-heading { min-height: 36px }
+  .git-change-group h4:has(.git-stage-button), .git-change-tree-row:has(> .git-stage-button) { gap: 6px }
+
+}

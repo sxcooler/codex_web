@@ -7,9 +7,11 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { Runtime } from '../src/codex/runtime.ts';
+import { nativeEditorAgent } from '../src/adapters/editor-registry.ts';
 import { Projects } from '../src/projects.ts';
 import { buildServer } from '../src/server/app.ts';
 import { initializeAuth } from '../src/server/auth.ts';
+import { openWorkspaceModels,pickerDialog,pickerTrigger } from './fixtures/workspace-picker.mjs';
 
 // Run after npm run build, on a desktop where the browser can activate native tabs.
 const out=resolve('.local/tab-switch-network');
@@ -36,8 +38,38 @@ const port=listener.address().port;
 await new Promise(resolve=>listener.close(resolve));
 const origin=`http://127.0.0.1:${port}`;
 const runtime=new Runtime({executable:process.execPath,cwd:native,args:[fileURLToPath(new URL('./fixtures/runtime-server.mjs',import.meta.url)),'recovery-browser']});
-const app=await buildServer({dataDir:data,projects:new Projects(work),runtime,origin,distDir:resolve('dist')});
+const agyCatalogCalls=[];
+const agyModel={id:'agy-fixture',label:'Fixture Antigravity',efforts:['low','high']};
+const readAgy=()=>({models:[agyModel],defaultModel:agyModel.id,defaultEffort:'low'});
+const app=await buildServer({dataDir:data,projects:new Projects(work),runtime,origin,distDir:resolve(process.env.CODEX_WEB_TEST_DIST_DIR??'dist'),editorAgents:[
+ nativeEditorAgent(runtime),{id:'antigravity',label:'Antigravity',view:'standard',available:async()=>true,
+  async discoverModels(){agyCatalogCalls.push('discovery');return readAgy();},
+  async models(){agyCatalogCalls.push('session');return readAgy();},
+  conversation:{inspect:async()=>({turns:[]}),release:async()=>true,
+   open:async()=>{throw Error('The directory fixture must never open an ACP session');},
+   run:async()=>{throw Error('The directory fixture must never send an ACP prompt');}},
+ },
+]});
 const requests=[],connections=new Set(),errors=[],scenarios=[],runtimeChanges=[],bundles=new Set();
+const isModelList=({method,path,query})=>method==='GET'&&(path.endsWith('/models')||path.endsWith('/capabilities'))&&
+ !new URLSearchParams(query).has('model')&&new URLSearchParams(query).get('mode')!=='controls';
+const transportRequests=rows=>rows.filter(({method,path})=>method!=='GET'||!['/api/agents','/api/conversation-attention'].includes(path));
+function sessionTransport(rows,threadPath){
+ const events=rows.find(({path})=>path===threadPath+'/events');
+ const platformId=new URLSearchParams(events?.query).get('webConversation');
+ const timelinePath=`/api/conversations/${platformId}/timeline`;
+ const timeline=rows.filter(({path})=>path===timelinePath);
+ assert.ok(timeline.length<=1);
+ for(const read of timeline){
+  assert.equal(read.method,'GET');
+  assert.equal(read.mode,'passive');
+  assert.equal(new URLSearchParams(read.query).get('window'),'latest');
+ }
+ return transportRequests(rows).filter(({path})=>path!==timelinePath);
+}
+const readNativeCalls=async()=>(await readFile(join(native,'rpc.jsonl'),'utf8').catch(error=>{if(error.code!=='ENOENT')throw error;return '';}))
+ .trim().split('\n').filter(Boolean).map(line=>JSON.parse(line));
+const catalogCounts=async()=>({codex:(await readNativeCalls()).filter(call=>call.method==='model/list').length,agy:agyCatalogCalls.length});
 runtime.on('change',change=>runtimeChanges.push({kind:change.kind,id:change.id,time:Date.now()}));
 app.addHook('onRequest',async(request,reply)=>{
  const url=new URL(request.url,origin);
@@ -56,7 +88,7 @@ const executable=process.env.CODEX_WEB_TEST_BROWSER??(process.platform==='win32'
  :chromium.executablePath());
 const displayArgs=process.env.CODEX_WEB_TEST_HEADLESS==='1'?['--headless=new']:[];
 const child=spawn(executable,[...displayArgs,`--user-data-dir=${profile}`,'--remote-debugging-address=127.0.0.1','--remote-debugging-port=0','--no-first-run','--no-default-browser-check','--disable-sync','--disable-extensions','--disable-background-networking','--disable-backgrounding-occluded-windows','--disable-features=CalculateNativeWinOcclusion','--no-proxy-server','--window-size=1560,1000','about:blank'],{windowsHide:true,stdio:'ignore'});
-let browser,launchError;
+let browser,page,launchError;
 child.on('error',error=>{launchError=error;});
 try{
  let debuggingPort='';
@@ -67,7 +99,7 @@ try{
   return /^\d+$/.test(debuggingPort);
  },'Dedicated browser did not expose a local debugging port');
  browser=await chromium.connectOverCDP(`http://127.0.0.1:${debuggingPort}`,{noDefaults:true});
- const context=browser.contexts()[0],page=context.pages()[0];
+ const context=browser.contexts()[0];page=context.pages()[0];
  page.on('pageerror',error=>errors.push(error.message));
  page.on('request',request=>{
   const path=new URL(request.url()).pathname;
@@ -98,16 +130,26 @@ try{
  await page.bringToFront();
 
  for(const [name,route,width] of [['home','/',1440],['home-narrow','/',390],['session',`/sessions/${threadId}`,1440]]){
+  const entryStart=requests.length,entryCalls=await catalogCounts();
   await page.setViewportSize({width,height:width===390?844:960});
   await page.goto(origin+route);
   const toggle=page.locator('[data-panel-toggle="right"]');
   await until(()=>toggle.isEnabled(),'File scope verified');
   if(await toggle.getAttribute('aria-expanded')!=='true')await toggle.click();
   const panel=page.locator('#right-sidebar');
-  await panel.getByRole('button',{name:/tab-check\.md/}).click();
+  await panel.getByRole('treeitem',{name:'tab-check.md',exact:true}).click();
   await panel.getByRole('heading',{name:previewTitle,exact:true}).waitFor();
   if(route!=='/')await page.locator('.connection.online').waitFor();
   await until(()=>connections.size>0&&Date.now()-requests.at(-1).time>650,'Initial API work settles before tab switching');
+  const initial=requests.slice(entryStart).filter(isModelList),initialCalls=await catalogCounts();
+  if(route==='/'){
+   assert.deepEqual(initial.map(({path,query})=>path+query).sort(),['/api/agents/antigravity/models?mode=discovery','/api/models']);
+   assert.equal(initialCalls.agy-entryCalls.agy,1);
+   assert.ok(initialCalls.codex-entryCalls.codex<=1,'Each home visit asks the native host for at most one catalog');
+  }else{
+   assert.deepEqual(initial,[]);
+   assert.deepEqual(initialCalls,entryCalls);
+  }
   await page.evaluate(title=>{
    window.tabSwitch={transitions:[],frames:[]};
    document.addEventListener('visibilitychange',event=>{
@@ -134,10 +176,13 @@ try{
   const state=await page.evaluate(()=>{window.tabSwitch.done=true;return window.tabSwitch;});
   const after=join(run,`${name}-after.png`);
   await page.screenshot({path:after});
-  scenarios.push({name,width,hidden,visible,state,after});
+  const resumedCalls=await catalogCounts();
+  scenarios.push({name,width,initial,entryCalls,initialCalls,resumedCalls,hidden,visible,state,after});
   assert.deepEqual(hidden,[],`${name} issues no API requests while hidden`);
-  assert.deepEqual(visible.map(({method,path})=>`${method} ${path}`),[`GET ${route==='/'?'/api/state/events':threadPath+'/events'}`],`${name} resumes only the matching SSE connection`);
-  if(route!=='/')assert.match(new URLSearchParams(visible[0].query).get('cursor'),/^[\w-]+:\d+$/);
+  const resumedTransport=route==='/'?transportRequests(visible):sessionTransport(visible,threadPath);
+  assert.deepEqual(resumedTransport.map(({method,path})=>`${method} ${path}`),[`GET ${route==='/'?'/api/state/events':threadPath+'/events'}`],`${name} resumes the matching SSE connection`);
+  assert.deepEqual(resumedCalls,initialCalls,`${name} resuming a tab does not enumerate either provider`);
+  if(route!=='/')assert.match(new URLSearchParams(resumedTransport[0].query).get('cursor'),/^[\w-]+:\d+$/);
   assert.deepEqual(state.transitions,['hidden','visible']);
   assert.ok(state.frames.length>2);
   const first=state.frames[0];
@@ -167,9 +212,31 @@ try{
    await delay(250);
    const invalidation=requests.slice(mark);
    scenarios.push({name:'session-list-invalidation',requests:invalidation,signals:await page.evaluate(time=>window.listSignals.filter(signal=>signal.time>=time),requests[mark].time)});
-   assert.deepEqual(invalidation.map(({method,path})=>`${method} ${path}`),[`POST ${threadPath}/metadata`,`GET ${threadPath}/events`,'GET /api/sessions']);
-   assert.equal(invalidation.at(-1).mode,'passive');
+   assert.deepEqual(sessionTransport(invalidation,threadPath).map(({method,path})=>`${method} ${path}`),[`POST ${threadPath}/metadata`,`GET ${threadPath}/events`,'GET /api/sessions']);
+   assert.equal(invalidation.find(({path})=>path==='/api/sessions')?.mode,'passive');
    await panel.getByRole('heading',{name:previewTitle,exact:true}).waitFor();
+   const beforeOptions=requests.length,beforeOptionsCalls=await catalogCounts();
+   await pickerTrigger(page,'permission').press('Enter');
+   await pickerDialog(page).locator('.next-turn-permissions').waitFor();
+   await page.keyboard.press('Escape');
+   if(await pickerTrigger(page,'effort').isEnabled()){
+    await pickerTrigger(page,'effort').press('Enter');
+    await pickerDialog(page).locator('.next-turn-efforts').waitFor();
+    await page.keyboard.press('Escape');
+   }
+   assert.deepEqual(requests.slice(beforeOptions).filter(isModelList),[]);
+   assert.deepEqual(await catalogCounts(),beforeOptionsCalls);
+   const list=await openWorkspaceModels(page);
+   await list.locator('[data-model="fixture"]').waitFor();
+   await list.locator('[data-model="agy-fixture"]').waitFor();
+   const opened=requests.slice(beforeOptions).filter(isModelList),openedCalls=await catalogCounts();
+   assert.equal(opened.filter(({path})=>path==='/api/models').length,1);
+   assert.equal(opened.filter(({query})=>query.includes('agentId=antigravity')&&query.includes('mode=discovery')).length,1);
+   assert.equal(openedCalls.agy-beforeOptionsCalls.agy,1);
+   assert.ok(openedCalls.codex-beforeOptionsCalls.codex<=1);
+   scenarios.push({name:'session-model-menu',opened,beforeOptionsCalls,openedCalls});
+   await page.screenshot({path:join(run,'session-model-menu.png')});
+   await page.keyboard.press('Escape');
   }
  }
  const input=page.locator('.composer textarea');
@@ -199,6 +266,7 @@ try{
  await page.evaluate(()=>{localStorage.setItem('codex-web:locale:v1','en');window.dispatchEvent(new Event('locale-changed'));});
  await page.setViewportSize({width:1440,height:960});
  await until(()=>requests.some((r,i)=>i>=beforeReturn&&r.path===threadPath+'/status')&&Date.now()-requests.at(-1).time>450,'The post-send read settles before leaving');
+ assert.deepEqual(requests.slice(beforeReturn).filter(isModelList),[],'Sending and generating without a model change make no display catalog request');
  await other.bringToFront();
  await until(()=>connections.size===0,'The active turn is no longer watched');
  const answer='Reply generated while this tab was away. '.repeat(6).trim();
@@ -241,7 +309,7 @@ try{
  assert.equal(requests.slice(beforeSilence).filter(r=>r.path===threadPath+'/events').length,1);
  assert.equal(requests.slice(beforeSilence).filter(r=>r.path===threadPath||r.path===threadPath+'/status').length,0,'Retained events restore the running turn without a REST probe');
  assert.equal(requests.slice(beforeReturn).filter(r=>r.method==='POST'&&r.path===threadPath+'/messages').length,2);
- const nativeCalls=(await readFile(join(native,'rpc.jsonl'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
+ const nativeCalls=await readNativeCalls();
  assert.equal(nativeCalls.filter(r=>r.threadId===threadId&&r.method==='turn/start').length,2);
  assert.equal(nativeCalls.filter(r=>r.threadId===threadId&&['turn/steer','turn/interrupt'].includes(r.method)).length,0);
  const old=await runtime.send(threadId,{text:'hold',clientRequestId:randomUUID()});
@@ -266,8 +334,14 @@ try{
  }finally{stale.write=forward;}
  assert.deepEqual(errors,[]);
  console.log(`PASS ${browser.version()}: warm tab return, missed list changes, idle shutdown and silent-stream recovery after send. Screenshots in ${run}`);
+}catch(error){
+ if(page){
+  await page.screenshot({path:join(run,'failure.png')}).catch(()=>{});
+  await writeFile(join(run,'failure.txt'),await page.locator('body').innerText().catch(()=>''));
+ }
+ throw error;
 }finally{
- await writeFile(join(run,'result.json'),JSON.stringify({browser:browser?.version(),bundles:[...bundles],scenarios,errors,runtimeChanges},null,2));
+ await writeFile(join(run,'result.json'),JSON.stringify({browser:browser?.version(),bundles:[...bundles],scenarios,errors,runtimeChanges,agyCatalogCalls,requests},null,2));
  if(browser){
   const connection=await browser.newBrowserCDPSession();
   await connection.send('Browser.close').catch(()=>{});

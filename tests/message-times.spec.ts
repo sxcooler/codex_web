@@ -48,7 +48,7 @@ for(const width of [1280,390])test(`historical item times, older pages and live 
   await expect(message('历史完成消息').locator('time')).toHaveAttribute('datetime',new Date(base+9000).toISOString());
   await expect(message('没有记录时间的中间消息').locator('time')).toHaveCount(0);
   await expect(message('无效时间不显示').locator('time')).toHaveCount(0);
-  await page.getByRole('button',{name:/加载更早/}).click();
+  await page.locator('.timeline').press('Home');
   await expect(message('旧协议用户消息').locator('time')).toHaveAttribute('title',/本轮开始/);
   await expect(message('旧协议完成消息').locator('time')).toHaveAttribute('title',/本轮完成/);
   const emit=async(revision:number,patch:any)=>page.evaluate(({id,epoch,revision,patch})=>{

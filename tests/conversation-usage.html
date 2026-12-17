@@ -1,0 +1,20 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Conversation usage fixture</title><meta name="viewport" content="width=device-width,initial-scale=1"><div id="root"></div>
+<script type="module">
+import '/src/web/style.css';
+import React,{useState} from 'react';
+import {createRoot} from 'react-dom/client';
+import {LocaleProvider} from '/src/web/i18n/LocaleProvider.tsx';
+import {PaneLayout,PaneSeparator,PaneToolbar} from '/src/web/PaneLayout.tsx';
+import {ConversationUsageButton} from '/src/web/ConversationUsage.tsx';
+
+const h=React.createElement;
+function Fixture(){
+  const [target,setTarget]=useState({agentId:'codex',label:'Codex',phase:'recent',model:'native-model'});
+  window.setUsageTarget=(model,phase='next',agentId='fixture')=>setTarget({agentId,label:agentId==='antigravity'?'Antigravity':'Fixture adapter',phase,model,
+    usage:{state:'supported',passiveSampling:agentId==='antigravity'?true:undefined}});
+  return h(PaneLayout,{className:'shell'},h('aside',{className:'sidebar',id:'left-sidebar'}),h(PaneSeparator,{side:'left'}),h('div',{className:'workspace'},
+    h(PaneToolbar,{usage:h(ConversationUsageButton,{target})},h('span',{className:'session-title'},'Fixture')),
+    h('textarea',{'aria-label':'Draft',defaultValue:'Unsent draft'})));
+}
+createRoot(document.querySelector('#root')).render(h(LocaleProvider,null,h(Fixture)));
+</script></html>

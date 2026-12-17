@@ -45,6 +45,13 @@ try{
   assert.equal(await page.locator('.fixture-code-regressions a').count(),0);
   assert.deepEqual(requests,[]);assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
   await page.locator('.fixture-code-regressions').screenshot({path:`.local/extensions/rich-code-literal-${locale}-${width}.png`});
-  assert.deepEqual(errors,[]);console.log(`${locale} ${width}: PASS (safe cards, code, draft callback/rejection/unavailable, file, fold, copy failure/retry, source, tool content, no passive requests)`);await page.close();
+  await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/tests/rich-content.html?locale=${locale}&streamFocus=1`);
+  const streamLink=page.getByRole('link',{name:'Open fixture file'});await streamLink.focus();
+  await page.keyboard.press('F2');await page.getByText('Appended streaming text',{exact:true}).waitFor();
+  assert.equal(await streamLink.evaluate(node=>node===document.activeElement),true,'link focus must survive changes in another streamed block');
+  await page.keyboard.press('Enter');assert.equal(await page.getByLabel('Opened file').textContent(),'Appended streaming text');
+  assert.deepEqual(requests,[]);
+  await page.screenshot({path:`.local/extensions/rich-stream-focus-${locale}-${width}.png`});
+  assert.deepEqual(errors,[]);console.log(`${locale} ${width}: PASS (safe cards, code, draft callback/rejection/unavailable, file, fold, copy failure/retry, source, tool content, streamed focus and activation, no passive requests)`);await page.close();
  }
 }finally{await browser?.close();await server.close();}

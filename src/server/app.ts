@@ -1,10 +1,18 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import packageInfo from '../../package.json' with { type: 'json' };
 
 import Fastify, { type FastifyError, type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 
 import { openAuth } from './auth.ts';
+import type {GitTextProvider} from './git-ai.ts';
 import { registerApi } from './api.ts';
+import type {ConversationAgent,ConversationDriver} from '../orchestration/conversation-turns.ts';
+import {editorDirectoryChanged,editorNotification} from '../orchestration/editor-conversations.ts';
+import { registerHarness } from './harness.ts';
+import {registerEditorConversations} from './editor-conversations.ts';
+import {editorAgents} from '../adapters/editor-registry.ts';
+import type {EditorAgent} from '../shared/agents.ts';
+import type { AgentExecutor } from '../harness.ts';
 import {registerCodexSettingsRoutes} from './codex-settings.ts';
 import {Instructions} from './instructions.ts';
 import type { Runtime } from '../codex/runtime.ts';
@@ -14,9 +22,12 @@ import { registerStatic } from './static.ts';
 import { registerResponseHooks } from './response.ts';
 import { createUploadService, registerUploadRoutes } from './uploads.ts';
 import { UPLOAD_VALIDATION_CODES } from './upload-formats.ts';
-import { createPushService, registerPushRoutes } from './push.ts';
+import { createPushService, registerPushRoutes, type PushNotice, type PushTransport } from './push.ts';
+import type {RoundNotification} from '../shared/conversation-turns.ts';
+import type {NativeFirstMemory} from '../shared/project-memory.ts';
 import { configuredOrigins } from './origins.ts';
 import type {Diagnostics} from './diagnostics.ts';
+import {Maintenance} from './maintenance.ts';
 import type {WebRestart} from './restart.ts';
 
 const CSRF_COOKIE = 'codex_csrf';
@@ -79,7 +90,7 @@ function passwordSchema(properties: Record<string, unknown>,required=Object.keys
 
 const passwordField = { type: 'string', minLength: 12, maxLength: 256 };
 
-export async function buildServer(options: { dataDir: string; origin: string; allowedOrigins?: unknown; runtime?: Runtime; projects?: Projects; distDir?: string;diagnostics?:Diagnostics;webRestart?:WebRestart }): Promise<FastifyInstance> {
+export async function buildServer(options: { dataDir: string; origin: string; allowedOrigins?: unknown; runtime?: Runtime; nativeUnavailableReason?:string; projects?: Projects; distDir?: string;diagnostics?:Diagnostics;webRestart?:WebRestart;harnessExecutors?:Record<'codex'|'antigravity'|'local',AgentExecutor>;editorAgents?:EditorAgent[];conversationDrivers?:Partial<Record<ConversationAgent,ConversationDriver>>;gitTextProvider?:GitTextProvider;pushTransport?:PushTransport;antigravityProxyFile?:string }): Promise<FastifyInstance> {
   const origins = configuredOrigins(options.origin, options.allowedOrigins);
   const originsByHost = new Map(origins.map(origin => [origin.host, origin]));
   const requestOrigins = new WeakMap<FastifyRequest, URL>();
@@ -90,6 +101,8 @@ export async function buildServer(options: { dataDir: string; origin: string; al
     bodyLimit: 128 * 1024, // 12,000 Unicode characters plus JSON escaping and envelope.
     ajv: { customOptions: { removeAdditional: false, coerceTypes: false } },
   });
+  const maintenance=new Maintenance(options.runtime);
+  app.decorate('maintenance',maintenance);
   options.diagnostics?.attach(app);
   registerResponseHooks(app);
   const requestCookies = new WeakMap<FastifyRequest, AuthCookies>();
@@ -99,6 +112,7 @@ export async function buildServer(options: { dataDir: string; origin: string; al
   let passwordChecks = 0;
   let closeInvalidStreams = () => {};
   let pruneSubscriptions: () => Promise<unknown> = async () => {};
+  let inspectAgents:(()=>Promise<{id:string;available:boolean;reason?:string}[]>)|undefined;
 
   function consumePasswordCheck(reply: FastifyReply): boolean {
     const now = Date.now();
@@ -120,7 +134,7 @@ export async function buildServer(options: { dataDir: string; origin: string; al
     reply.header('x-content-type-options', 'nosniff');
     reply.header('referrer-policy', 'same-origin');
     // Mermaid generates SVG styles and layout attributes; script sources remain self-only.
-    reply.header('content-security-policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://files.openai.com https://chatgpt.com; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+    reply.header('content-security-policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://files.openai.com https://chatgpt.com; media-src 'self' blob:; frame-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
     if (matchedApiRoute(request)) reply.header('cache-control', 'no-store');
     return payload;
   });
@@ -160,10 +174,10 @@ export async function buildServer(options: { dataDir: string; origin: string; al
       return reply.code(413).send({ error: 'Editable text is limited to 1 MiB and 20,000 lines.', code: 'FILE_TOO_LARGE' });
     }
     const uploadValidation = UPLOAD_VALIDATION_CODES.has(error.code ?? '');
-    if (error.validation || error.code === 'FST_ERR_CTP_BODY_TOO_LARGE' || (error.statusCode === 400 && !turnNotStartedErrors.has(error.code ?? '') && !uploadValidation)) {
+    if (error.validation || error.code === 'FST_ERR_CTP_BODY_TOO_LARGE' || (error.statusCode === 400 && error.code!=='AGENT_CHAT_ERROR' && !turnNotStartedErrors.has(error.code ?? '') && !uploadValidation)) {
       return reply.code(400).send({ error: 'Invalid request', code: 'REQUEST_VALIDATION_FAILED' });
     }
-    const known = uploadValidation || ['PROJECT_ERROR', 'RUNTIME_ERROR', 'UPLOAD_ERROR', 'PUSH_ERROR', 'REPORT_ERROR', 'WORKSPACE_CHANGED'].includes(error.code ?? '') || ['RUNTIME_', 'ACCOUNT_', 'SETTINGS_', 'INSTRUCTIONS_', 'PLUGINS_', 'EXTENSION_', 'SHARED_', 'RICH_', 'FILE_'].some(prefix => error.code?.startsWith(prefix));
+    const known = uploadValidation || ['PROJECT_ERROR', 'RUNTIME_ERROR', 'UPLOAD_ERROR', 'PUSH_ERROR', 'REPORT_ERROR', 'WORKSPACE_CHANGED','HARNESS_ERROR','AGENT_CHAT_ERROR'].includes(error.code ?? '') || ['RUNTIME_', 'ACCOUNT_', 'SETTINGS_', 'INSTRUCTIONS_', 'PLUGINS_', 'EXTENSION_', 'SHARED_', 'RICH_', 'FILE_', 'CONVERSATION_', 'HANDOFF_'].some(prefix => error.code?.startsWith(prefix));
     if (request.routeOptions.url?.startsWith('/api/') && (!known || (error.statusCode ?? 500) >= 500)) {
       try {
         const event = {event:'api_error',time:new Date().toISOString(),pid:process.pid,requestId:request.id,method:request.method,route:request.routeOptions.url,name:error.name,code:error.code,message:error.message,stack:error.stack};
@@ -172,7 +186,7 @@ export async function buildServer(options: { dataDir: string; origin: string; al
       } catch { /* An unreadable exception must still receive the safe error response. */ }
     }
     if (known) {
-      return reply.code(error.statusCode ?? 500).send({ error: error.message, code: error.code, partial: (error as any).partial, nativeReason:(error as any).nativeReason,...((error as any).inspection?{inspection:(error as any).inspection}:{}) });
+      return reply.code(error.statusCode ?? 500).send({ error: error.message, code: error.code, partial: (error as any).partial,nativeReason:(error as any).nativeReason,restartReason:(error as any).restartReason,...((error as any).inspection?{inspection:(error as any).inspection}:{}),...((error as any).dispatch==='not-started'?{dispatch:'not-started'}:{}) });
     }
     return reply.code(500).send({ error: 'Internal server error', code: 'INTERNAL_ERROR' });
   });
@@ -183,7 +197,10 @@ export async function buildServer(options: { dataDir: string; origin: string; al
     const csrfToken = cookies.csrf ?? randomBytes(32).toString('base64url');
     if (!cookies.csrf) setCookie(reply, CSRF_COOKIE, csrfToken, requestOrigin(request).protocol === 'https:');
     const authenticated = auth.authenticate(cookies.session);
-    return { authenticated, expired: !!cookies.session && !authenticated, csrfToken };
+    reply.header('cache-control','no-store');
+    return { authenticated, expired: !!cookies.session && !authenticated, csrfToken,
+      ...(authenticated?{roundDraftScope:createHash('sha256').update('round-draft-v1:').update(auth.sessionId(cookies.session!)).digest('hex')}:{}),
+      ...(options.projects?{conversationIdentity:true,activityWorkbench:true}:{}) };
   });
 
   app.post(
@@ -243,7 +260,7 @@ export async function buildServer(options: { dataDir: string; origin: string; al
   );
 
   app.addHook('onRoute',route=>{
-    if(!options.runtime||!route.url.startsWith('/api/')||route.url.endsWith('/events')||!(Array.isArray(route.method)?route.method.includes('GET'):route.method==='GET'))return;
+    if(!options.runtime||!route.url.startsWith('/api/')||/^\/api\/(harness\/|agents(?:\/|$)|agent-conversations(?:\/|$)|conversations\/|conversation-aliases\/)/.test(route.url)||route.url.endsWith('/events')||!(Array.isArray(route.method)?route.method.includes('GET'):route.method==='GET'))return;
     const handler=route.handler;
     route.handler=async function(request,reply){
       if(request.headers['x-codex-read-mode']!=='passive'){options.runtime!.touch();return handler.call(this,request,reply);}
@@ -252,44 +269,101 @@ export async function buildServer(options: { dataDir: string; origin: string; al
     };
   });
   app.get('/api/settings', async request => ({ origin: requestOrigin(request).origin, appVersion: packageInfo.version, nodeVersion: process.version,
-    workRoot: options.projects?.root, runtime: options.runtime ? await options.runtime.diagnostics({currentOnly:true}) : undefined,modelSource:options.runtime?.modelInfo?.(),
+    ...(inspectAgents&&{agents:await inspectAgents()}),
+    workRoot: options.projects?.root, ...(options.projects&&{nativeAvailable:!!options.runtime,nativeUnavailableReason:options.nativeUnavailableReason}), runtime: options.runtime ? await options.runtime.diagnostics({currentOnly:true}) : undefined,modelSource:options.runtime?.modelInfo?.(),
     diagnostics:options.diagnostics?.status()??{enabled:false,lastWriteAt:null,dropped:0,writeFailures:0},
-    webRestart: options.webRestart ? await options.webRestart.status() : {available:false,status:'idle',reason:'当前启动方式不支持从页面重启 Web 服务。'} }));
-  app.post('/api/server/restart', {schema:passwordSchema({confirmed:{type:'boolean',const:true},mode:{enum:['normal','force']},version:{type:'string',pattern:'^[a-f0-9]{64}$'}},['confirmed'])}, async request => {
-    if (!options.webRestart || !options.runtime) throw Object.assign(new Error('当前启动方式不支持从页面重启 Web 服务。'), {statusCode:503,code:'RUNTIME_RESTART_UNAVAILABLE'});
-    const {confirmed,...selection}=request.body as {confirmed:true;mode?:'normal'|'force';version?:string};
-    const scope=await options.runtime.authorizeRestart(selection);
-    return options.webRestart.schedule(scope);
+    webRestart: options.webRestart ? await options.webRestart.status() : {available:false,status:'idle',unavailableReason:'unmanaged'} }));
+  const restartAttempt={type:'string',pattern:'^[a-f0-9]{32}$'};
+  app.post('/api/server/restart', {schema:passwordSchema({confirmed:{type:'boolean',const:true},mode:{enum:['normal','force']},version:{type:'string',pattern:'^[a-f0-9]{64}$'},attemptId:restartAttempt,expectedInstance:{type:'string',pattern:'^[a-f0-9]{64}$'}},['confirmed'])}, async request => {
+    if (!options.webRestart) throw Object.assign(new Error('Web restart is unavailable.'), {statusCode:503,code:'RUNTIME_RESTART_UNAVAILABLE',restartReason:'unmanaged'});
+    const {confirmed,attemptId,expectedInstance,...selection}=request.body as {confirmed:true;mode?:'normal'|'force';version?:string;attemptId?:string;expectedInstance?:string};
+    const scope=await maintenance.authorizeRestart(selection);
+    return options.webRestart.schedule(scope,attemptId,expectedInstance);
   });
-  app.get('/api/server/restart', async () => options.webRestart ? options.webRestart.status() : {available:false,status:'idle'});
-  app.get('/api/runtime/restart-check', async () => {
-    if(!options.runtime)throw Object.assign(new Error('无法查询本机 Codex App Server 的活动状态。'),{statusCode:503,code:'RUNTIME_UNAVAILABLE'});
-    return options.runtime.inspectRestart();
+  app.get('/api/server/restart',{schema:{querystring:{type:'object',additionalProperties:false,properties:{attemptId:restartAttempt}}}}, async request =>
+    options.webRestart?options.webRestart.status((request.query as {attemptId?:string}).attemptId):{available:false,status:'idle',unavailableReason:'unmanaged'});
+  app.get('/api/runtime/restart-check',{schema:{querystring:{type:'object',additionalProperties:false,properties:{scope:{enum:['web','native']}}}}}, async request => {
+    if((request.query as {scope?:string}).scope==='native'){
+      if(!options.runtime)throw Object.assign(new Error(options.nativeUnavailableReason??'Codex CLI unavailable.'),{statusCode:503,code:'RUNTIME_UNAVAILABLE'});
+      return options.runtime.inspectRestart();
+    }
+    if(!options.runtime&&!options.projects)throw Object.assign(new Error('无法查询服务活动状态。'),{statusCode:503,code:'RUNTIME_UNAVAILABLE'});
+    return maintenance.inspectMaintenance();
   });
   try {
-  if (options.runtime && options.projects) {
-    const instructions=new Instructions({codexHome:()=>options.runtime!.configurationHome(),projects:options.projects});
-    registerCodexSettingsRoutes(app,{runtime:options.runtime,projects:options.projects,instructions});
+  if (options.projects) {
+    if(options.runtime){
+      const instructions=new Instructions({codexHome:()=>options.runtime!.configurationHome(),projects:options.projects});
+      registerCodexSettingsRoutes(app,{runtime:options.runtime,projects:options.projects,instructions});
+    }else{
+      app.route({method:['GET','POST'],url:'/api/codex/*',handler:async(_req,reply)=>reply.code(503).send({code:'RUNTIME_UNAVAILABLE',error:options.nativeUnavailableReason??'Codex CLI unavailable.'})});
+    }
     const uploads = await createUploadService({dataDir:options.dataDir});
     app.addHook('onClose',async()=>uploads.close());
     const access={authenticated:(request:FastifyRequest)=>auth.authenticate(authenticatedTokens.get(request)),owner:(request:FastifyRequest)=>auth.sessionId(authenticatedTokens.get(request)!)};
     // This application has one administrator; attachments survive login renewal and password changes.
     const uploadAccess={...access,owner:(_request:FastifyRequest)=>'administrator'};
     await registerUploadRoutes(app,uploads,uploadAccess);
-    const push=await createPushService({dataDir:options.dataDir,origin:(origins.find(origin=>origin.protocol==='https:')??origins[0]).origin,sessionValid:id=>auth.authenticateSessionId(id),diagnostic:options.diagnostics?.record});
+    const push=await createPushService({dataDir:options.dataDir,origin:(origins.find(origin=>origin.protocol==='https:')??origins[0]).origin,sessionValid:id=>auth.authenticateSessionId(id),diagnostic:options.diagnostics?.record,...options.pushTransport});
     app.addHook('onClose',async()=>push.close());
     pruneSubscriptions=()=>push.pruneInvalid();
     registerPushRoutes(app,push,{...access,secure:request=>requestOrigin(request).protocol==='https:'});
     const jobs=new Set<Promise<unknown>>();let closing=false;
-    const notify=(event:any)=>{if(closing)return;const job=push.notify(event).catch(()=>{});jobs.add(job);void job.finally(()=>jobs.delete(job));};
-    options.runtime.on('notification',notify);
+    const enqueue=(build:()=>PushNotice|undefined|Promise<PushNotice|undefined>)=>{
+      if(closing||!push.available)return;
+      const job=Promise.resolve().then(build).then(notice=>notice&&push.notify(notice)).catch(()=>{});
+      jobs.add(job);void job.finally(()=>jobs.delete(job));
+    };
+    const notifyNative=(event:Parameters<ReturnType<typeof registerApi>['notificationNative']>[0])=>enqueue(()=>api.notificationNative(event));
+    const notifyEditor=(id:string,notice:RoundNotification)=>enqueue(()=>api.notificationEditor(id,notice));
     const cleanup=setInterval(()=>{if(!closing)void uploads.cleanup().catch(()=>{});},60*60_000);cleanup.unref();
-    app.addHook('preClose',async()=>{closing=true;clearInterval(cleanup);options.runtime!.off('notification',notify);await Promise.allSettled([...jobs]);});
-    const api = registerApi(app, { dataDir: options.dataDir, runtime: options.runtime, projects: options.projects,
+    app.addHook('preClose',async()=>{closing=true;clearInterval(cleanup);options.runtime?.off('notification',notifyNative);await Promise.allSettled([...jobs]);});
+    const agents=editorAgents(options.runtime,{
+      dataDir:options.dataDir,nativeUnavailableReason:options.nativeUnavailableReason,warn:message=>console.warn(message),agents:options.editorAgents,drivers:options.conversationDrivers,
+        antigravityProxyFile:options.antigravityProxyFile,
+      verifyAcpProbe:(agentId,scope,nativeSessionId):void=>api.verifyAcpProbe(agentId,scope,nativeSessionId),
+      firstNativeMemory:(scope,id):NativeFirstMemory|undefined=>api.nativeFirstMemory(scope,id),
+      nativeUploadSources:clientId=>uploads.nativeSources('administrator',clientId),
+      legacy:{
+        scope:()=>editor.chats.conversationScope,
+        releaseLegacy:async target=>!!target.legacyId&&await editor.chats.releaseForConversation(target.legacyId),
+        legacyCatalog:id=>editor.chats.conversationCatalog(id),
+        legacyLiveCatalog:id=>editor.chats.connectedConversationCatalog(id),
+      },
+    });
+    const drivers={...options.conversationDrivers,...Object.fromEntries(agents.flatMap(agent=>agent.conversation?[[agent.id,agent.conversation]]:[]))};
+    const api = registerApi(app, { maintenance,dataDir: options.dataDir, runtime: options.runtime, projects: options.projects,
+      createEditorSession:input=>editor.chats.create(input),
+      editorConversations:()=>editor.chats,
+      conversationDrivers:drivers,
+      gitTextProvider:options.gitTextProvider,
+      projectMemorySnapshot:(id,previous)=>harness.projectMemorySnapshot(id,previous),
+      recordAgentConversationMemory:(id,source)=>harness.recordAgentConversationMemory(id,source),
+      notifyRound:(id,notice)=>enqueue(()=>api.notificationRound(id,notice)),
       authenticated: request => { const token = authenticatedTokens.get(request); return () => auth.authenticate(token); },
+      catalogOwner:access.owner,
       uploads,uploadOwner:uploadAccess.owner,diagnostic:options.diagnostics?.record,
     });
-    closeInvalidStreams = api.closeInvalid;
+    options.runtime?.on('notification',notifyNative);
+    const harness=registerHarness(app,{maintenance,dataDir:options.dataDir,runtime:options.runtime,projects:options.projects,editorBusy:()=>editor.chats.busy()||api.conversationBusy(),
+      antigravityProxyFile:options.antigravityProxyFile,
+      verifyProjectMemorySource:api.verifyProjectMemorySource,
+      authenticated:access.authenticated,executors:options.harnessExecutors,notify:notice=>enqueue(()=>notice)});
+    const editor=registerEditorConversations(app,{maintenance,dataDir:options.dataDir,projects:options.projects,agents,...access,
+      uploads,uploadOwner:uploadAccess.owner,
+      acpOwner:api.editorAcpOwner,reserveAcpModelProbe:api.reserveAcpModelProbe});
+    inspectAgents=async()=>{
+      const sources=(await editor.chats.registry.list()).map(({id,available,reason})=>({id,available,reason}));
+      options.diagnostics?.observeAgents(sources);
+      return sources;
+    };
+    if(options.diagnostics)app.addHook('onReady',async()=>{await inspectAgents!();});
+    editor.chats.restoreAcpOwners();
+    api.workbench.connect(editor.chats,harness.ownsNativeThread);
+    editor.chats.changes.on(editorDirectoryChanged,api.editorSessionsChanged);
+    editor.chats.changes.on(editorNotification,notifyEditor);
+    app.addHook('preClose',async()=>{editor.chats.changes.off(editorDirectoryChanged,api.editorSessionsChanged);editor.chats.changes.off(editorNotification,notifyEditor);});
+    closeInvalidStreams = ()=>{api.closeInvalid();harness.closeInvalid();editor.closeInvalid();};
   }
   if (options.distDir) registerStatic(app, options.distDir);
 

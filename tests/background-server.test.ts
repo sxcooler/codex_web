@@ -15,7 +15,7 @@ test('managed worker close failure releases HTTP, control and its record while p
   await copyFile(new URL('../scripts/server-control.ts',import.meta.url),join(root,'scripts/server-control.ts'));
   await copyFile(new URL('../scripts/managed-instance.ts',import.meta.url),join(root,'scripts/managed-instance.ts'));
   await copyFile(new URL('../src/server/lifecycle.ts',import.meta.url),join(root,'src/server/lifecycle.ts'));
-  await writeFile(join(root,'src/server/main.ts'),`import {createServer} from 'node:http';import {writeFile} from 'node:fs/promises';export async function startServer(){const server=createServer((req,res)=>res.end('fixture'));await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));await writeFile(new URL('../../.local/web/fixture-port.json',import.meta.url),JSON.stringify(server.address().port));return {prepareRestart:async()=>{},close:async()=>{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));throw Error('native-close-failure');}};}`);
+  await writeFile(join(root,'src/server/main.ts'),`import {createServer} from 'node:http';import {writeFile} from 'node:fs/promises';export async function startServer(){const server=createServer((req,res)=>res.end('fixture'));await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));await writeFile(new URL('../../.local/web/fixture-port.json',import.meta.url),JSON.stringify(server.address().port));return {maintenance:{beginMaintenance:async()=>{}},close:async()=>{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));throw Error('native-close-failure');}};}`);
   worker=spawn(process.execPath,[join(root,'scripts/server-control.ts'),'--worker'],{cwd:root,windowsHide:true});
   let stderr='';worker.stderr!.on('data',chunk=>stderr+=chunk);const exited=Promise.withResolvers<number|null>();worker.once('close',code=>exited.resolve(code));
   const record=join(root,'.local/web/server-control.json');let state:any;
@@ -103,10 +103,27 @@ test('background startup survives launcher exit, authenticates control, reuses a
     await copyFile(new URL('../scripts/server-control.ts',import.meta.url),join(root,'scripts/server-control.ts'));
     await copyFile(new URL('../scripts/managed-instance.ts',import.meta.url),join(root,'scripts/managed-instance.ts'));
     await copyFile(new URL('../src/server/lifecycle.ts',import.meta.url),join(root,'src/server/lifecycle.ts'));
+    await copyFile(new URL('../src/server/maintenance.ts',import.meta.url),join(root,'src/server/maintenance.ts'));
     await mkdir(join(root,'scripts/windows'),{recursive:true});
     await copyFile(new URL('../scripts/windows/background-host.ps1',import.meta.url),join(root,'scripts/windows/background-host.ps1'));
     await writeFile(join(root,'.local/web/config.json'),JSON.stringify({origin:`http://localhost:${port}`}));
-    await writeFile(join(root,'src/server/main.ts'),`import {createServer} from 'node:http'; import {existsSync} from 'node:fs'; export async function startServer(diagnosticsEnabled=false){ const app=createServer((req,res)=>res.end(diagnosticsEnabled?'diagnostics':'fixture')); await new Promise((resolve,reject)=>{app.once('error',reject);app.listen(${port},'127.0.0.1',resolve)}); const check=()=>{if(existsSync(new URL('../../busy',import.meta.url)))throw Error('busy');}; return {prepareUpdate:check,async prepareRestart(){await new Promise(resolve=>setTimeout(resolve,20));check();if(existsSync(new URL('../../nativebusy',import.meta.url)))throw Object.assign(Error('native busy'),{code:'RUNTIME_UNAVAILABLE',inspection:{issues:[{threadId:'fixture-system-error',stage:'thread/turns/list',message:'Native systemError has not been verified as terminal and owned; token=FAKE_CONTROL_SECRET'}]},private:'FAKE_PRIVATE_MUST_NOT_APPEAR'});},close:()=>new Promise(resolve=>{app.closeAllConnections();app.close(resolve)})}; }`);
+    await writeFile(join(root,'src/server/main.ts'),`import {createServer} from 'node:http';
+import {existsSync,readFileSync} from 'node:fs';
+import {Maintenance} from './maintenance.ts';
+export async function startServer(diagnosticsEnabled=false){
+  const busy=new URL('../../busy',import.meta.url),nativeBusy=new URL('../../nativebusy',import.meta.url);
+  const maintenance=new Maintenance({
+    async inspectRestart(){
+      if(existsSync(nativeBusy))throw Object.assign(Error('native busy'),{code:'RUNTIME_UNAVAILABLE',inspection:{issues:[{threadId:'fixture-system-error',stage:'thread/turns/list',message:'Native systemError has not been verified as terminal and owned; token=FAKE_CONTROL_SECRET'}]},private:'FAKE_PRIVATE_MUST_NOT_APPEAR'});
+      return {checkedAt:'',complete:true,sessions:[],blockers:[],issues:[],canRestart:true,canForce:false,version:'idle'};
+    },
+    async prepareRestart(){},async authorizeRestart(){},
+  });
+  maintenance.register(()=>existsSync(busy)&&readFileSync(busy,'utf8')==='active'?[{source:'antigravity',operationId:'isolated-task',kind:'input'}]:[]);
+  const app=createServer((req,res)=>res.end(diagnosticsEnabled?'diagnostics':'fixture'));
+  await new Promise((resolve,reject)=>{app.once('error',reject);app.listen(${port},'127.0.0.1',resolve)});
+  return {maintenance,close:()=>new Promise(resolve=>{app.closeAllConnections();app.close(resolve)})};
+}`);
     const starts=await Promise.all([run('--background'),run('--background')]);
     for(const start of starts) assert.equal(start.code,0,start.output);
     const state=JSON.parse(await readFile(join(root,'.local/web/server-control.json'),'utf8'));
@@ -122,11 +139,14 @@ test('background startup survives launcher exit, authenticates control, reuses a
     const status=await run('--status'); assert.match(status.output,/Running:/);
     await writeFile(join(root,'busy'),'active');
     const refused=await run('--stop-if-idle'); assert.notEqual(refused.code,0,refused.output);
-    assert.match(refused.output,/busy/);
+    assert.match(refused.output,/活动任务/);
+    const stopRefused=await run('--stop'); assert.notEqual(stopRefused.code,0,stopRefused.output);
+    assert.match(stopRefused.output,/活动任务/);
     const prepareRefused=await fetch(`http://127.0.0.1:${state.port}/prepare-update`,{method:'POST',headers:{Authorization:`Bearer ${state.token}`}});
-    assert.equal(prepareRefused.status,409);assert.match(await prepareRefused.text(),/busy/);
+    assert.equal(prepareRefused.status,409);assert.match(await prepareRefused.text(),/RUNTIME_THREAD_BUSY/);
     assert.equal((await fetch(`http://127.0.0.1:${port}`)).status,200,'new activity cancels delayed restart');
-    await rm(join(root,'busy'));
+    assert.equal(JSON.parse(await readFile(join(root,'.local/web/server-control.json'),'utf8')).pid,state.pid);
+    await writeFile(join(root,'busy'),'completed');
     await writeFile(join(root,'nativebusy'),'native task');
     const nativeResponse=await fetch(`http://127.0.0.1:${state.port}/stop-idle`,{method:'POST',headers:{Authorization:`Bearer ${state.token}`}}),nativeError=await nativeResponse.json() as any;
     assert.equal(nativeResponse.status,409);assert.equal(nativeError.code,'RUNTIME_UNAVAILABLE');assert.ok(nativeError.error.length<=1000);
@@ -141,11 +161,17 @@ test('background startup survives launcher exit, authenticates control, reuses a
     assert.doesNotMatch(lifecycle,/FAKE_CONTROL_SECRET|FAKE_PRIVATE_MUST_NOT_APPEAR/);
     assert.ok(lifecycleEvents.filter(event=>event.pid===state.pid).every(event=>!['shutdown_begin','exit'].includes(event.event)),'refusal must not shut down or exit the owned worker');
     await rm(join(root,'nativebusy'));
-    const stop=await run('--stop-if-idle'); assert.equal(stop.code,0,stop.output);
+    const prepared=await fetch(`http://127.0.0.1:${state.port}/prepare-update`,{method:'POST',headers:{Authorization:`Bearer ${state.token}`}});
+    assert.equal(prepared.status,200);
+    assert.equal((await prepared.json() as {pid:number}).pid,state.pid);
+    const stop=await run('--stop'); assert.equal(stop.code,0,stop.output);
     await assert.rejects(fetch(`http://127.0.0.1:${port}`));
     assert.equal((await run('--stop')).code,0);
     const diagnosing=await run('--background','--diagnostics');assert.equal(diagnosing.code,0,diagnosing.output);
     const diagnosticState=JSON.parse(await readFile(join(root,'.local/web/server-control.json'),'utf8'));assert.equal(diagnosticState.diagnosticsEnabled,true);
+    assert.notEqual(diagnosticState.pid,state.pid);
+    assert.equal(await readFile(join(root,'busy'),'utf8'),'completed');
+    console.log('isolated maintenance evidence',JSON.stringify({refusedPid:state.pid,task:'completed',nextPid:diagnosticState.pid}));
     assert.equal(await (await fetch(`http://127.0.0.1:${port}`)).text(),'diagnostics','flag reaches the detached server entry');
     assert.match((await run('--status')).output,/diagnostics: on/);
     assert.equal((await run('--stop')).code,0);
@@ -156,10 +182,12 @@ test('background startup survives launcher exit, authenticates control, reuses a
     assert.equal(JSON.parse(await readFile(join(root,'.local/web/server-control.json'),'utf8')).pid,normalState.pid,'diagnostics request must not restart existing service');
     assert.equal((await run('--stop')).code,0);
     const controller=join(root,'scripts/server-control.ts'),source=await readFile(controller,'utf8');
-    await writeFile(controller,source.replace("'/stop-idle',",''));
-    assert.equal((await run('--background')).code,0);
+    const guardedRoutes="['/stop','/stop-idle','/stop-idle-recover'";
+    assert.ok(source.includes(guardedRoutes));
+    await writeFile(controller,source.replace(guardedRoutes,"['/stop','/stop-idle-recover'"));
+    const withoutAlias=await run('--background');assert.equal(withoutAlias.code,0,withoutAlias.output);
     await writeFile(join(root,'busy'),'active');
-    const legacyRefused=await run('--stop-if-idle');assert.notEqual(legacyRefused.code,0,'legacy server must still reject active tasks');assert.match(legacyRefused.output,/busy/);
+    const legacyRefused=await run('--stop-if-idle');assert.notEqual(legacyRefused.code,0,'legacy server must still reject active tasks');assert.match(legacyRefused.output,/活动任务/);
     await rm(join(root,'busy'));
     const legacyStop=await run('--stop-if-idle');assert.equal(legacyStop.code,0,legacyStop.output);
     await writeFile(controller,source);

@@ -23,11 +23,11 @@
 
 公开提交和注释标签使用维护者已确认的 GitHub 身份。GitHub 按提交邮箱关联账号，推送人和 Release 创建者可以与提交作者不同。对本仓库的维护者发布，先用 `gh api user` 和 `gh api repos/sxcooler/codex_web` 核对登录名与用户 ID，再使用该账号的 GitHub noreply 地址。在独立公开克隆中核对 author、committer、tagger，推送后从提交 API 复查 `author.login` 与 `committer.login`。仓库名、显示名都不能推导提交邮箱。
 
-按 [便携构建指南](portable.md#构建) 导出干净源码，核对包含 README.md（英文）、README_CN.md（中文） 和当前 docs 分类目录；WSL 测试环境、认证、日志和原生历史不进入源码包。检查归档文件清单及文本后，可在全新目录解压、初始化 Git 并配置自己的提交身份；发布已有仓库时应单独检查准备推送的历史，不能把源码包检查结果直接用于证明 Git 历史安全。
+在独立公开克隆中冻结提交，再审查该提交的 Git 导出及准备公开的 Git 对象。对候选私人路径、设备或私网主机、凭据和原始媒体逐项复核上下文。合成示例、审阅过的公开规格和必需指南可以保留。在候选提交进入公开 `origin` 引用前构建时，通过 `--public-commit` 明确指定已审阅的完整 SHA。本地标签只记录版本名，仍以公开跟踪引用或显式审阅的 SHA 核验提交。构建后按该冻结提交的 Git 导出核对源码 ZIP 的路径、字节数和 SHA-256，检查源码根许可、双语 README 和仓内链接。[便携构建指南](portable.md#构建)
 
 ## Windows / Linux 发布物
 
-在已提交的同一版本上分别原生构建 Windows x64 ZIP、Linux x64 glibc tar.gz 和两个平台的应用更新 ZIP，选取一份通用源码 ZIP。核对归档排除项后汇总五个压缩包的 `SHA256SUMS.txt`，随版本标签一起上传 GitHub Release；不要上传已启动过的测试目录。
+从同一冻结提交分别原生构建 Windows x64 ZIP、Linux x64 glibc tar.gz 和两个平台的应用更新 ZIP，选取一份通用源码 ZIP。逐个核对四个便携归档的双语 README、`docs/LICENSE`、使用指南、截图和第三方声明，核实本地链接与固定提交链接。汇总五个归档的 `SHA256SUMS.txt`，在发布记录写明冻结提交、平台、通过／失败／跳过数量及新装和升级结果。上传对象为原始已验证归档与校验清单。
 
 ### 平台专项验收
 

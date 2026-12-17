@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {Runtime} from '../src/codex/runtime.ts';
+import {connectTestPeer} from './fixtures/connected-runtime.ts';
 import Fastify from 'fastify';
 import {registerApi} from '../src/server/api.ts';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -14,7 +15,7 @@ async function fixture(t:any){
  const policy={mode:'custom',approvalPolicy:'never',approvalsReviewer:'user',sandbox:{type:'dangerFullAccess'}};
  t.mock.method(internal,'resolvePermissions',async()=>policy);
  let starts=0;t.mock.method(internal,'mutation',async(method:string)=>{if(method==='turn/start'){starts++;return {turn:{id:'first',status:'inProgress',items:[]}};}return {thread:{id:threadId,cwd,projectId:'project',name:'Task',status:{type:'idle'},turns:[]},cwd,model:'fixture',approvalPolicy:'never',approvalsReviewer:'user',sandbox:policy.sandbox};});
- t.mock.method(internal,'getServer',async()=>({}));
+ connectTestPeer(runtime);
  const created=await runtime.create({cwd,nativeProjectId:'project',clientRequestId:'create-task',prompt:'fake prompt'});
  return {runtime,internal,created,starts:()=>starts};
 }
@@ -60,9 +61,56 @@ test('one canceled reader leaves another shared reader alive, and all readers le
  const rejectedB=assert.rejects(second,{name:'AbortError'});b.abort();await rejectedB;gate.resolve({id:threadId,cwd,status:{type:'idle'},turns:[{id:'first',status:'completed',items:[]}]});await flush();
  assert.equal(reads,1);assert.equal(internal.state(threadId).activeTurnId,'first');assert.equal(internal.state(threadId).initialHistory.turnId,'first');
 });
-for(const code of ['RUNTIME_UNAVAILABLE','RUNTIME_HISTORY_UNSUPPORTED'])test(`new startup does not retry ${code}`,async t=>{
- const {runtime,internal}=await fixture(t);let reads=0;t.mock.method(internal,'loadThread',async()=>{reads++;throw Object.assign(Error('safe failure'),{code,statusCode:503});});
- await assert.rejects(runtime.snapshot(threadId,{window:true}),{code});assert.equal(reads,1);
+test('an accepted first turn recovers from empty native metadata and temporarily unsupported history',async t=>{
+ const {runtime,internal,starts}=await fixture(t);
+ const unsupported=()=>Object.assign(Error('list_turns is not supported yet'),{code:-32601});
+ const item={id:'user',type:'userMessage',clientId:'create-task',content:[{type:'text',text:'fake prompt'}]};
+ const turn={id:'first',status:'inProgress',itemsView:'full',items:[item]};
+ let headers=0,pages=0,fullReads=0;
+ internal.server.request=async(method:string,params:any)=>{
+   if(method==='thread/read'&&!params.includeTurns){
+     if(++headers<=5)throw Object.assign(Error('failed to read thread: thread-store internal error: failed to read session metadata fixture: rollout at fixture is empty'),{code:-32603});
+     return {thread:{id:threadId,cwd,status:{type:'active'},turns:[]}};
+   }
+   if(method==='thread/read'){fullReads++;throw unsupported();}
+   assert.equal(method,'thread/turns/list');
+   if(++pages===1)throw unsupported();
+   return {data:[turn],nextCursor:null};
+ };
+ const result=await runtime.snapshot(threadId,{window:true});
+ assert.equal(result.historyPending,false);
+ assert.equal(result.activeTurnId,'first');
+ assert.deepEqual(result.thread.turns.flatMap((entry:any)=>entry.items.map((item:any)=>item.id)),['user']);
+ assert.equal(fullReads,1);assert.equal(pages,2);assert.equal(starts(),1);
+});
+test('a permanent startup read failure keeps its cause and a later ordinary open can read the first turn',async t=>{
+ t.mock.timers.enable({apis:['Date','setTimeout'],now:1800000000000});
+ const {runtime,internal,starts}=await fixture(t);
+ let reads=0,ready=false;
+ t.mock.method(internal,'loadThread',async()=>{
+   reads++;
+   if(!ready)throw Object.assign(Error('Native turn history is not supported'),{code:'RUNTIME_HISTORY_UNSUPPORTED',statusCode:503});
+   return {id:threadId,cwd,status:{type:'idle'},turns:[{id:'first',status:'completed',items:[]}]};
+ });
+ const failure={code:'RUNTIME_HISTORY_UNSUPPORTED'};
+ const first=assert.rejects(runtime.snapshot(threadId,{window:true}),failure);
+ await flush();
+ for(const delay of [200,500,1000,2000,4000]){t.mock.timers.tick(delay);await flush();}
+ await first;
+ t.mock.timers.tick(120_000);
+ const previousReads=reads;
+ await assert.rejects(runtime.snapshot(threadId,{window:true}),failure);
+ assert.equal(reads,previousReads+1,'an expired retry budget still permits one current read');
+ ready=true;
+ const [a,b]=await Promise.all([runtime.snapshot(threadId,{window:true}),runtime.snapshot(threadId,{window:true})]);
+ assert.equal(reads,previousReads+2,'concurrent readers share the probe');
+ for(const value of [a,b]){assert.equal(value.historyPending,false);assert.equal(value.thread.turns[0].status,'completed');}
+ assert.equal(starts(),1);
+});
+test('new startup does not retry an unavailable native runtime',async t=>{
+ const {runtime,internal}=await fixture(t);let reads=0;
+ t.mock.method(internal,'loadThread',async()=>{reads++;throw Object.assign(Error('safe failure'),{code:'RUNTIME_UNAVAILABLE',statusCode:503});});
+ await assert.rejects(runtime.snapshot(threadId,{window:true}),{code:'RUNTIME_UNAVAILABLE'});assert.equal(reads,1);
 });
 test('changing native epoch cancels recovery and never merges a late completed first turn',async t=>{
  const {runtime,internal}=await fixture(t),gate=Promise.withResolvers<any>();t.mock.method(internal,'loadThread',async()=>gate.promise);

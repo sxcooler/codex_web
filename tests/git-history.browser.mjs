@@ -46,7 +46,7 @@ try{
     await page.waitForFunction(()=>/^(PASS|FAIL)/.test(document.querySelector('#result')?.textContent??''));
     assert.match(await page.locator('#result').textContent(),/^PASS/);console.log(`${width}: repository page reload PASS`);
     await page.locator('.git-commit').click();await page.waitForSelector('.commit-metadata h3');
-    await page.getByRole('button',{name:/^README\.md/}).click();await page.waitForSelector('.diff-view');
+    await page.getByRole('treeitem',{name:/^README\.md/}).click();await page.waitForSelector('.diff-view');
     await page.screenshot({path:`.local/git-repositories-selection-${width}.png`});
    }
   }

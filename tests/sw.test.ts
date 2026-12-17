@@ -1,8 +1,36 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
-import {runInNewContext} from 'node:vm';
+import {runInNewContext as evaluateWorker} from 'node:vm';
 import {MessageChannel} from 'node:worker_threads';
+
+function runInNewContext(script:string,globals:Record<string,unknown>){
+ return evaluateWorker(script,{AbortSignal,fetch:async()=>({ok:true,json:async()=>({authenticated:true})}),...globals});
+}
+
+for(const discovery of ['modern','offline'])test('a cold worker opens the workbench for unscoped old notifications when '+discovery,async()=>{
+ const listeners:any={},opened:string[]=[];let operation:Promise<unknown>|undefined;
+ const self={location:{origin:'https://codex.example'},addEventListener:(name:string,fn:any)=>listeners[name]=fn,clients:{openWindow:async(url:string)=>opened.push(url)}};
+ const fetch=async()=>{if(discovery==='offline')throw Error('offline');return {ok:true,json:async()=>({authenticated:true,conversationIdentity:true})};};
+ runInNewContext(await readFile(new URL('../public/sw.js',import.meta.url),'utf8'),{self,URL,performance,fetch});
+ listeners.notificationclick({notification:{data:{threadId:'reused-id'},close(){}},waitUntil:(job:Promise<unknown>)=>{operation=job;}});
+ await operation;assert.deepEqual(opened,['https://codex.example/']);
+});
+
+test('harness gate notifications open their own project and task on the Web origin',async()=>{
+ const projectId='a'.repeat(24),taskId='11111111-1111-4111-8111-111111111111';
+ const listeners:Record<string,(event:any)=>void>={},opened:string[]=[];
+ let shown:any,delivery:Promise<unknown>|undefined;
+ const self={location:{origin:'https://codex.example'},addEventListener:(name:string,handler:any)=>listeners[name]=handler,
+   registration:{showNotification:async(_title:string,options:unknown)=>{shown=options;}},
+   clients:{openWindow:async(url:string)=>opened.push(url)}};
+ runInNewContext(await readFile(new URL('../public/sw.js',import.meta.url),'utf8'),{self,URL});
+ const waitUntil=(result:Promise<unknown>)=>{delivery=result;};
+ listeners.push({data:{json:()=>({projectId,taskId,kind:'needs_you',url:'https://other.invalid'})},waitUntil});
+ await delivery;assert.equal(shown.data.taskId,taskId);
+ listeners.notificationclick({notification:{data:shown.data,close(){}},waitUntil});await delivery;
+ assert.deepEqual(opened,[`https://codex.example/harness?project=${projectId}&task=${taskId}`]);
+});
 
 function routeClient(creationThread:string,currentThread:string,options:any={}){
  return {id:options.id??creationThread,frameType:'top-level',url:'https://codex.example/sessions/'+creationThread,
@@ -201,6 +229,39 @@ for(const kind of ['complete','failed','approval','input'])test('push suppresses
  runInNewContext(await readFile(new URL('../public/sw.js',import.meta.url),'utf8'),{self,URL,performance,MessageChannel,setTimeout,clearTimeout});
  listeners.push({data:{json:()=>({threadId:'target',kind})},waitUntil:(p:any)=>pending=p});await pending!;
  assert.equal(notifications.length,0,'a foreground current-thread event must not create a system notification');
+});
+
+test('platform notices only use a confirmed canonical route, even when another tab has the same conversation',async()=>{
+ const listeners:any={},shown:any[]=[],queried:string[]=[],focused:string[]=[],opened:string[]=[];
+ const conversationId='42c2d5b3-f2af-4c88-ac6b-21d8710f5742',target={conversationId,kind:'approval',roundId:'round-1',requestId:'pick:1'};
+ let pending:Promise<unknown>,clients:any[];
+ const tab=(id:string,foreground:boolean,identity:string)=>({
+  id,frameType:'top-level',url:'https://codex.example/agent-conversations/editor',focused:foreground,visibilityState:foreground?'visible':'hidden',
+  focus:async()=>{focused.push(id);},
+  postMessage:(message:any,[port]:any[])=>{
+   queried.push(id);
+   if(message.type==='codex-notification-route'||message.type==='codex-notification-view')port.postMessage({type:message.type,conversationId:identity,viewing:foreground});
+   else if(message.target.conversationId===identity)port.postMessage({type:'codex-notification-accepted',target:message.target});
+  },
+ });
+ const foreground=tab('foreground',true,conversationId);
+ clients=[tab('background',false,conversationId),foreground];
+ const self={location:{origin:'https://codex.example'},addEventListener:(name:string,handler:any)=>listeners[name]=handler,
+  registration:{showNotification:async(...args:any[])=>shown.push(args)},
+  clients:{matchAll:async()=>clients,get:async()=>foreground,openWindow:async(url:string)=>opened.push(url)}};
+ runInNewContext(await readFile(new URL('../public/sw.js',import.meta.url),'utf8'),{self,URL,performance,MessageChannel,setTimeout,clearTimeout});
+ const waitUntil=(p:Promise<unknown>)=>{pending=p;};
+ listeners.push({data:{json:()=>target},waitUntil});await pending!;
+ assert.deepEqual(queried,['foreground']);assert.deepEqual(shown,[]);
+ clients=[tab('other',true,'4d579a3c-0531-4d19-84a1-b6df51a4b084'),foreground];
+ listeners.notificationclick({notification:{data:target,close(){}},waitUntil});await pending!;
+ assert.deepEqual(focused,['foreground']);assert.deepEqual(opened,[]);
+ clients=[];
+ listeners.notificationclick({notification:{data:{...target,url:'https://external.invalid'},close(){}},waitUntil});await pending!;
+ const cold=new URL(opened[0]);
+ assert.equal(cold.pathname,'/conversations/'+conversationId);assert.equal(cold.searchParams.get('roundId'),'round-1');
+ assert.equal(cold.searchParams.get('requestId'),'pick:1');
+ assert.equal(cold.searchParams.has('nativeThreadId'),false);
 });
 for(const scenario of [
  {name:'current route differs from its old matching URL',current:'other',visible:'visible',focused:true,latestVisible:'visible',latestFocused:true},

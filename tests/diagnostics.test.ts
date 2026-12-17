@@ -150,7 +150,8 @@ test('the real server entry writes periodic diagnostics without diagnostic reque
   assert.equal((await app.inject({url:'/api/auth/session',headers:{host:`127.0.0.1:${port}`}})).statusCode,200);
   let events:any[]=[];const deadline=Date.now()+13_000;
   while(!events.some(v=>v.event==='sample')&&Date.now()<deadline){await new Promise(resolve=>setTimeout(resolve,100));events=(await readFile(join(dir,'diagnostics.jsonl'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));}
-  assert.ok(events.some(v=>v.event==='sample'&&v.runtime.inFlight===0&&!v.runtime.native));const bootstrapStarts=events.filter(v=>v.event==='native_start').length;assert.ok(bootstrapStarts<=1,'only independent project bootstrap may start the idle runtime');assert.ok(!events.some(v=>['thread/start','turn/start'].includes(v.method)));
+  assert.ok(events.some(v=>v.event==='sample'&&!v.runtime&&v.agentAvailability.sources.some((s:any)=>s.id==='codex'&&!s.available)));
+  const bootstrapStarts=events.filter(v=>v.event==='native_start').length;assert.equal(bootstrapStarts,0);assert.ok(!events.some(v=>['thread/start','turn/start'].includes(v.method)));
   assert.equal((await app.inject({url:'/api/auth/session',headers:{host:`127.0.0.1:${port}`}})).statusCode,200);await new Promise(resolve=>setTimeout(resolve,50));
   const afterRequest=(await readFile(join(dir,'diagnostics.jsonl'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));assert.equal(afterRequest.filter(v=>v.event==='native_start').length,bootstrapStarts);assert.ok(!afterRequest.some(v=>['thread/start','turn/start'].includes(v.method)));assert.equal(afterRequest.filter(v=>v.event==='rpc_start').length,events.filter(v=>v.event==='rpc_start').length,'diagnostic/session requests must not add native RPC after settled bootstrap');
   await app.close();assert.match(await readFile(join(dir,'diagnostics.jsonl'),'utf8'),/"event":"stop"/);

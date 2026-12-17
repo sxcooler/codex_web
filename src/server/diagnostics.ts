@@ -1,12 +1,55 @@
 import {appendFile,rename,stat} from 'node:fs/promises';
 import {join} from 'node:path';
 import {monitorEventLoopDelay,performance} from 'node:perf_hooks';
-import type {FastifyInstance,FastifyRequest} from 'fastify';
+import type {FastifyInstance,FastifyReply,FastifyRequest} from 'fastify';
 
-export type DiagnosticEvent=Record<string,unknown>;
-export const diagnosticId=(value:unknown)=>typeof value==='string'&&/^[a-f0-9-]{36}$/i.test(value)?value:undefined;
-export const diagnosticCode=(value:unknown)=>typeof value==='number'&&Number.isSafeInteger(value)?value:typeof value==='string'&&/^[A-Z0-9_]{1,64}$/.test(value)?value:undefined;
-const FILE_BYTES=1024*1024,QUEUE_BYTES=64*1024;
+import {diagnosticId,type ConversationReadBranch,type ConversationReadPhase,type ConversationReadTiming,type DiagnosticEvent} from '../shared/diagnostics.ts';
+export { diagnosticCode, diagnosticId, type DiagnosticEvent } from '../shared/diagnostics.ts';
+const FILE_BYTES=1024*1024,QUEUE_BYTES=64*1024,SLOW_HTTP_MS=1000;
+
+type ReadOutcome='ok'|'failed'|'deferred';
+type ReadPhases={attempt:number;branch:ConversationReadBranch;phase:ConversationReadPhase;elapsedMs:number;outcome:ReadOutcome}[];
+type ConversationReadTrace={attempt:(number:number,branch:ConversationReadBranch)=>ConversationReadTiming};
+
+export async function traceConversationRead<T>(request:FastifyRequest,reply:FastifyReply,read:'timeline'|'capabilities',
+  record:((event:DiagnosticEvent)=>void)|undefined,isDeferredRead:(request:FastifyRequest,error:unknown)=>boolean,
+  operation:(trace?:ConversationReadTrace)=>Promise<T>):Promise<T>{
+  if(!record||!/^[A-Za-z0-9_-]{1,128}$/.test(request.id))return operation();
+  const started=performance.now(),phases:ReadPhases=[];
+  let aborted=false,statusCode=500;
+  let outcome:ReadOutcome='failed';
+  const close=()=>{aborted=!reply.raw.writableFinished;};
+  reply.raw.once('close',close);
+  try{
+    const result=await operation({attempt(attempt,branch){
+      return {branch(value){branch=value;},start(phase){
+        const began=performance.now();
+        return (result,error)=>{
+          if(phases.length<32)phases.push({attempt,branch,phase,elapsedMs:Math.round(performance.now()-began),
+            outcome:result==='failed'&&isDeferredRead(request,error)?'deferred':result});
+        };
+      }};
+    }});
+    statusCode=reply.statusCode;
+    outcome=statusCode>=400?'failed':'ok';
+    return result;
+  }catch(error){
+    if(isDeferredRead(request,error)){
+      statusCode=200;outcome='deferred';
+    }else{
+      const status=(error as {statusCode?:number}|undefined)?.statusCode;
+      if(typeof status==='number'&&Number.isInteger(status)&&status>=400&&status<=599)statusCode=status;
+    }
+    throw error;
+  }finally{
+    reply.raw.off('close',close);
+    const elapsedMs=Math.round(performance.now()-started);
+    if(aborted||elapsedMs>=SLOW_HTTP_MS||statusCode>=500){
+      try{record({event:'conversation_read_end',requestId:request.id,read,statusCode,outcome,elapsedMs,transportAborted:aborted,phases});}
+      catch{/* Diagnostics cannot alter the response. */}
+    }
+  }
+}
 
 // Local, bounded records; API exception fields are explicit, never request bodies or raw error objects.
 export class Diagnostics {
@@ -29,6 +72,11 @@ export class Diagnostics {
   private active=0;
   private streams=0;
   private runtime:()=>unknown;
+  private agentAvailability?:{checkedAt:string;sources:{id:string;available:boolean}[]};
+
+  observeAgents(agents:readonly {id:string;available:boolean}[]){
+    this.agentAvailability={checkedAt:new Date().toISOString(),sources:agents.map(({id,available})=>({id,available}))};
+  }
 
   constructor(directory:string,runtime:()=>unknown=()=>undefined){
     this.file=join(directory,'diagnostics.jsonl');this.runtime=runtime;
@@ -68,7 +116,7 @@ export class Diagnostics {
     this.record({event:'sample',intervalMs:Math.round(now-this.sampledAt),cpuUserMs:(cpu.user-this.cpu.user)/1000,cpuSystemMs:(cpu.system-this.cpu.system)/1000,
       rssBytes:memory.rss,heapUsedBytes:memory.heapUsed,externalBytes:memory.external,loopMaxMs:Math.round(this.loop.max/1e6),
       http:{active:this.active,streams:this.streams,tracked:this.http.size,pending:[...this.http.values()].slice(0,10).map(({started,...request})=>({...request,elapsedMs:Math.round(now-started)}))},
-      runtime:this.runtime(),dropped:this.dropped,writeFailures:this.writeFailures});
+      runtime:this.runtime(),agentAvailability:this.agentAvailability,dropped:this.dropped,writeFailures:this.writeFailures});
     this.cpu=cpu;this.sampledAt=now;this.loop.reset();
     } catch {this.dropped++;}
   };
@@ -89,7 +137,7 @@ export class Diagnostics {
         if(ended)return;ended=true;
         if(stream)this.streams--;else{this.active--;this.http.delete(id);}
         const elapsedMs=Math.round(performance.now()-started);
-        if((!stream&&(elapsedMs>=1000||outcome==='aborted'))||reply.statusCode>=500)this.record({event:'http_end',...metadata,elapsedMs,statusCode:reply.statusCode,outcome});
+        if((!stream&&(elapsedMs>=SLOW_HTTP_MS||outcome==='aborted'))||reply.statusCode>=500)this.record({event:'http_end',...metadata,elapsedMs,statusCode:reply.statusCode,outcome});
       };
       reply.raw.once('finish',()=>finish('complete'));
       reply.raw.once('close',()=>finish(reply.raw.writableFinished?'complete':'aborted'));

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, mkdir, writeFile, rm, symlink } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, writeFile, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -130,6 +130,49 @@ test('Git repository API uses bound project and propagates repository through hi
     assert.equal(clean.statusCode,200,clean.body);
     assert.deepEqual(clean.json().files,[]);
     cwd=root;assert.equal((await app.inject(base+'/git/repositories')).statusCode,404);
+  }finally{await app.close();await rm(root,{recursive:true,force:true});}
+});
+
+test('both Git change groups count visible paths once from one status per refresh',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'git-snapshot-')),work=join(root,'work'),repo=join(work,'project'),nested=join(repo,'sdk');
+  const runtime=new Runtime({executable:process.execPath,cwd:root}),app=Fastify();
+  t.mock.method(runtime,'close',async()=>{});t.mock.method(runtime,'threadCwd',async()=>repo);
+  const logPath=join(root,'git-trace.jsonl'),oldTrace=process.env.GIT_TRACE2_EVENT;
+  try{
+    const main=await init(repo,'main baseline');await init(nested,'nested baseline');
+    await writeFile(join(nested,'old name.txt'),'rename source\n');await writeFile(join(nested,'removed.txt'),'delete source\n');
+    git(nested,'add','.');git(nested,'commit','-m','rename and deletion baseline');
+    const head=git(nested,'rev-parse','HEAD');
+    await writeFile(join(nested,'file.txt'),'staged\n');git(nested,'add','file.txt');await writeFile(join(nested,'file.txt'),'worktree\n');
+    git(nested,'mv','old name.txt','new name.txt');
+    for(let i=0;i<6;i++)await writeFile(join(nested,`draft-${i}.txt`),'draft\n');
+    await rm(join(nested,'removed.txt'));
+    await writeFile(join(nested,'.env'),'secret-fixture\n');
+    registerApi(app,{dataDir:root,runtime,projects:new Projects(work),authenticated:()=>()=>true});
+    const get=async(repository='')=>{
+      await writeFile(logPath,'');process.env.GIT_TRACE2_EVENT=logPath;
+      try{
+        const response=await app.inject('/api/sessions/thread-1/git/files?staged=both&repository='+repository);
+        assert.equal(response.statusCode,200,response.body);
+        const trace=(await readFile(logPath,'utf8')).trim().split('\n').map(line=>JSON.parse(line));
+        assert.equal(trace.filter(event=>event.event==='cmd_name'&&event.name==='status').length,1);
+        return response.json();
+      }finally{if(oldTrace===undefined)delete process.env.GIT_TRACE2_EVENT;else process.env.GIT_TRACE2_EVENT=oldTrace;}
+    };
+    assert.deepEqual(await get(),{worktree:[],staged:[],count:0,revision:main});
+    const snapshot=await get('sdk');
+    assert.equal(snapshot.revision,head);assert.equal(snapshot.count,9);
+    assert.equal(snapshot.worktree.length,8);assert.equal(snapshot.staged.length,2);
+    assert.deepEqual(snapshot.staged.map(({path,oldPath}:any)=>[path,oldPath]),[['file.txt',undefined],['new name.txt','old name.txt']]);
+    assert.ok(snapshot.worktree.some(({path,status}:any)=>path==='file.txt'&&status==='M'));
+    assert.ok(snapshot.worktree.some(({path,status}:any)=>path==='removed.txt'&&status==='D'));
+    git(nested,'reset','--hard','HEAD');for(let i=0;i<6;i++)await rm(join(nested,`draft-${i}.txt`));
+    await writeFile(join(nested,'file.txt'),'single file\n');git(nested,'add','file.txt');
+    const staged=await get('sdk');assert.equal(staged.count,1);assert.equal(staged.worktree.length,0);assert.equal(staged.staged.length,1);
+    git(nested,'reset','HEAD','file.txt');
+    const unstaged=await get('sdk');assert.equal(unstaged.count,1);assert.equal(unstaged.worktree.length,1);assert.equal(unstaged.staged.length,0);
+    const unborn=join(repo,'unborn');await mkdir(unborn);git(unborn,'init','-b','first');await writeFile(join(unborn,'draft.txt'),'unborn\n');
+    const first=await get('unborn');assert.equal(first.revision,null);assert.equal(first.count,1);assert.deepEqual(first.staged,[]);
   }finally{await app.close();await rm(root,{recursive:true,force:true});}
 });
 

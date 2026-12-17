@@ -26,3 +26,14 @@ test('upward edges bypass unrelated nodes in the same lane',()=>{
  assert.deepEqual(graph.rows[2].lines,[{from:0,to:0,incoming:false,toRow:0,via:1}]);
  assert.equal(graph.columns,2);assert.deepEqual(graph.pending,[]);
 });
+test('the worktree node connects to the visible HEAD without crossing unrelated nodes or adding pending parents',()=>{
+ const entries=[{id:'other',parents:[]},{id:'head',parents:['root']}];
+ const headFirst=layoutGitGraph(entries,'other');
+ assert.deepEqual(headFirst.worktree,{column:0,target:{row:1,column:0}});
+ const headSecond=layoutGitGraph(entries,'head');
+ assert.deepEqual(headSecond.worktree,{column:0,target:{row:2,column:1}});
+ assert.deepEqual(headSecond.rows.map(row=>row.column),[1,1]);
+ assert.deepEqual(headSecond.pending,['root']);
+ for(const revision of ['filtered-out',null])assert.deepEqual(layoutGitGraph(entries,revision).worktree,{column:0,target:null});
+ assert.deepEqual(layoutGitGraph([],null).worktree,{column:0,target:null});
+});

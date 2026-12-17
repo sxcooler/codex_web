@@ -32,15 +32,15 @@
 
 | 验证 | 结果 | 证据 |
 | --- | --- | --- |
-| 修改前回归 | 预期失败：仍找到 1 条正常排队提示，期望为 0 | [红灯日志](../../.local/automatic-release-feedback-red.log) |
-| 前台／只读／排序／旧接口／提示布局 | 通过；1280/390px × 展开/收起四组覆盖正常状态、错误及清除 | [日志](../../.local/automatic-release-feedback-browser.log)、[结果](../../.local/web/automatic-release-feedback/result.json) |
-| 释放及只读交接 Node 回归 | 11 通过，0 失败／跳过 | [日志](../../.local/automatic-release-feedback-node.log) |
-| 交接确认与未知消息保护 | 1 项浏览器用例通过；恢复连接不自动重发 | [日志](../../.local/automatic-release-feedback-recovery.log) |
-| 多会话交接与列表更新 | 真实组件、HTTP/SSE、Runtime 加隔离 Node 原生夹具通过 | [日志](../../.local/automatic-release-feedback-runtime-browser.log) |
-| TypeScript 与独立 Vite 构建 | 通过，保留既有大分包提示 | [日志](../../.local/automatic-release-feedback-build.log) |
-| dist 与线上资源 | 首页及 11 个新旧入口资源 HTTP 200，字节一致，旧资源保留 | [部署结果](../../.local/web/automatic-release-feedback-deployment-result.json) |
+| 修改前回归 | 预期失败：仍找到 1 条正常排队提示，期望为 0 | 红灯日志（未随源码发布） |
+| 前台／只读／排序／旧接口／提示布局 | 通过；1280/390px × 展开/收起四组覆盖正常状态、错误及清除 | 日志（未随源码发布）、结果（未随源码发布） |
+| 释放及只读交接 Node 回归 | 11 通过，0 失败／跳过 | 日志（未随源码发布） |
+| 交接确认与未知消息保护 | 1 项浏览器用例通过；恢复连接不自动重发 | 日志（未随源码发布） |
+| 多会话交接与列表更新 | 真实组件、HTTP/SSE、Runtime 加隔离 Node 原生夹具通过 | 日志（未随源码发布） |
+| TypeScript 与独立 Vite 构建 | 通过，保留既有大分包提示 | 日志（未随源码发布） |
+| dist 与线上资源 | 首页及 11 个新旧入口资源 HTTP 200，字节一致，旧资源保留 | 部署结果（未随源码发布） |
 
-四组布局检查在错误出现、前台核对、错误恢复和清除时严格比较 composer/timeline 的位置、高度、scrollTop、scrollHeight，均相同。只读核对和显示操作不产生会话写入，没有 pageerror 或横向溢出。已目视检查[窄屏错误摘要](../../.local/web/automatic-release-feedback/release-error-390-collapsed.png)和[桌面展开错误](../../.local/web/automatic-release-feedback/release-error-1280-expanded.png)。
+四组布局检查在错误出现、前台核对、错误恢复和清除时严格比较 composer/timeline 的位置、高度、scrollTop、scrollHeight，均相同。只读核对和显示操作不产生会话写入，没有 pageerror 或横向溢出。已目视检查窄屏错误摘要（未随源码发布）和桌面展开错误（未随源码发布）。
 
 当前入口为 `index-Cbs7LmTc.js`，CSS 沿用 `index-ZBo4yqtG.css`。服务 PID 32680；仅更新静态前端，未重启后端，也未操作真实会话或原生项目数据。浏览器刷新页面后加载新版，会话列表刷新只更新数据。
 

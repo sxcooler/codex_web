@@ -3,12 +3,20 @@ import type { Attachment } from './Attachments.tsx';
 import type {UiText} from './i18n/types.ts';
 import type {Json} from './api.ts';
 import {turnNotStartedErrors} from '../codex/runtime-errors.ts';
-export function submissionUnknown(error:{status?:number;data?:{code?:string};i18n?:{key?:string}}):boolean{
+export function projectCreationNotStarted(error:{data?:{code?:string;dispatch?:string}}):boolean{
+  return error.data?.code==='RUNTIME_PROJECT_SYNC_FAILED'&&error.data.dispatch==='not-started';
+}
+export function submissionUnknown(error:{status?:number;data?:{code?:string;dispatch?:string};i18n?:{key?:string}}):boolean{
   const code=error.data?.code??'';
   if(code==='RUNTIME_RESULT_UNKNOWN'||error.i18n?.key==='api.submit.invalidJson')return true;
-  return (!error.status||error.status>=500)&&!turnNotStartedErrors.has(code);
+  return (!error.status||error.status>=500)&&!turnNotStartedErrors.has(code)&&!projectCreationNotStarted(error);
 }
-export type Outgoing = { id:string; text:string; settings:TurnSettings; attachments:Attachment[]; expectedTurnId?:string; position?:{turnId?:string;itemId?:string;followingIds?:string[]}; status:'sending'|'accepted'|'failed'|'unknown'; error?:UiText };
+export type Outgoing = { id:string; text:string; settings:TurnSettings; attachments:Attachment[]; expectedTurnId?:string; position?:{turnId?:string;itemId?:string;followingIds?:string[]}; status:'sending'|'accepted'|'failed'|'unknown'; historyChecked?:boolean; error?:UiText };
+export const needsHistoryCheck=(message:Outgoing)=>message.status==='unknown'&&!message.historyChecked;
+export function holdUnconfirmedAttachments(draft:Attachment[],submitted:Attachment[]=draft):Attachment[]{
+  const ids=new Set(submitted.map(file=>file.uploadId));
+  return draft.map(file=>file.uploadId&&ids.has(file.uploadId)?{...file,status:'unconfirmed'}:file);
+}
 export function reconcileMessages(messages:Outgoing[],items:Array<{type?:string;clientId?:string|null}>):Outgoing[]{
   const confirmed=new Set(items.filter(item=>item.type==='userMessage'&&item.clientId).map(item=>item.clientId));
   const remaining=messages.filter(message=>!confirmed.has(message.id));
@@ -48,7 +56,7 @@ export function mergeOutgoing(turns:Json[],messages:Outgoing[]):Array<{turn:Json
   });
   insert(end);return entries;
 }
-export type Submission = { current: { signature: string; id: string } | null };
+export type Submission = { current: { signature: string; id: string; hasAttachments?:boolean; nativeCreation?:{path:string;body:Json} } | null };
 // Keep the identity of an ambiguous submission until it is reconciled.
 export function submissionId(ref: Submission, payload: unknown): string {
   const signature = JSON.stringify(payload);

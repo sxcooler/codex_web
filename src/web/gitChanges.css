@@ -1,0 +1,120 @@
+.git-change-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.git-change-actions > button {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.git-commit-toolbar > button,
+.git-diff-actions > button {
+  min-height: 32px;
+  padding: 5px 9px;
+  font-size: 12px;
+}
+
+.git-diff-actions:not(:empty) { margin-bottom: 12px; }
+
+.git-change-dialog {
+  inset: 0;
+  width: min(740px, calc(100vw - 32px));
+  max-width: none;
+  max-height: calc(100dvh - 32px);
+  margin: auto;
+  padding: 24px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid #39434a;
+  border-radius: 10px;
+  background: #171e22;
+  color: #e7ecef;
+  box-shadow: 0 18px 60px #0008;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+}
+
+.git-change-dialog::backdrop { background: #101214c9; }
+
+.git-change-dialog > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.git-change-dialog > header h2 { margin: 0; }
+.git-change-dialog > header button { flex: 0 0 auto; }
+
+.git-change-dialog p { margin: 0 0 12px; }
+.git-change-dialog .git-change-detail { color: #a8b3ba; }
+
+.git-change-fields {
+  display: grid;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.git-change-fields > label { margin: 0; }
+
+.git-change-fields .git-change-checkbox {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  font-weight: 400;
+}
+
+.git-change-checkbox > input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+}
+
+.git-change-review {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.git-change-review > details { min-width: 0; }
+.git-change-review > details > summary { padding-block: 4px; }
+.git-change-review [aria-pressed=true] { border-color: #426353; background: #293a33; }
+
+.git-change-review pre,
+.git-change-suggestion pre {
+  max-height: min(39dvh, 360px);
+  overflow: auto;
+  margin: 0;
+}
+
+.git-change-review pre { white-space: pre; }
+
+.git-change-list {
+  max-height: 160px;
+  margin-block: 6px;
+  padding-inline-start: 24px;
+  overflow-y: auto;
+}
+
+.git-change-suggestion { display: grid; gap: 8px; margin-bottom: 12px; }
+.git-change-dialog .git-change-problem { margin: 12px 0 0; }
+.git-change-footer { margin-top: 22px; justify-content: flex-end; }
+
+@media (max-width: 680px) {
+  .git-change-dialog {
+    width: calc(100vw - 16px);
+    max-height: calc(100dvh - 16px);
+    padding: 16px;
+  }
+  .git-change-actions { gap: 6px; }
+}
+
+@media (max-width: 680px), (pointer: coarse) {
+  .git-change-dialog button, .git-change-actions > button { min-height: 44px; }
+}

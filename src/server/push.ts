@@ -18,7 +18,10 @@ function publicAddress(address:string){const mapped=/^(?:::ffff:|(?:0{1,4}:){5}f
 function sleep(ms:number){return new Promise<void>(resolve=>setTimeout(resolve,ms));}
 
 type Delivery={address:string;agent:Agent};
+export type HarnessNotice={projectId:string;taskId:string;eventKey:string;kind:'needs_you'|'ready'|'unknown'|'blocked'};
+export type PushNotice=(NotificationTarget&{eventKey:string;kind:'complete'|'failed'|'approval'|'input';openWorkbench?:boolean;current?:()=>boolean})|HarnessNotice;
 type Options={dataDir:string;origin:string;sessionValid:(id:string)=>boolean|Promise<boolean>;resolve?:(host:string)=>Promise<string[]>;sleep?:(ms:number)=>Promise<void>;diagnostic?:(event:Record<string,unknown>)=>void;send?:(subscription:PushSubscription,payload:string,delivery:Delivery)=>Promise<{statusCode:number;error?:unknown}>};
+export type PushTransport=Pick<Options,'resolve'|'send'|'sleep'>;
 export async function createPushService(options:Options){
   await mkdir(options.dataDir,{recursive:true});const keyPath=join(options.dataDir,'vapid.json');
   let keys:{publicKey:string;privateKey:string};
@@ -54,15 +57,33 @@ export async function createPushService(options:Options){
     revokeOwner(ownerId:string){return Number(db.prepare('DELETE FROM subscriptions WHERE owner_id=?').run(ownerId).changes);},
     async pruneInvalid(){let removed=0;for(const row of db.prepare('SELECT id,owner_id FROM subscriptions').all() as any[])if(!await options.sessionValid(row.owner_id)){db.prepare('DELETE FROM subscriptions WHERE id=?').run(row.id);removed++;}return removed;},
     subscriptionCount(){return Number((db.prepare('SELECT COUNT(*) count FROM subscriptions').get() as any).count);},
-    async notify(event:NotificationTarget&{eventKey:string;kind:'complete'|'failed'|'approval'|'input'}){
-      const target=notificationTarget(event);if(!target)return{sent:0,removed:0};
+    async notify(event:PushNotice){
+      const task='taskId' in event;
+      const target=task
+        ? (/^[a-f0-9]{24}$/.test(event.projectId)&&/^[a-f0-9-]{36}$/.test(event.taskId)?{projectId:event.projectId,taskId:event.taskId,kind:event.kind}:null)
+        : notificationTarget(event);
+      if(!target||!task&&!event.threadId&&!event.roundId)return{sent:0,removed:0};
+      let deliveryId=task?'harness/'+event.taskId:event.threadId??'';
+      let urlPath=task?'/harness?'+new URLSearchParams({project:event.projectId,task:event.taskId}):'/sessions/'+encodeURIComponent(event.threadId??'');
+      let details:object=target;
+      if(!task&&event.openWorkbench){
+        deliveryId='workbench/'+event.threadId;
+        urlPath='/';
+        details={kind:event.kind,openWorkbench:true};
+      }else if('conversationId' in target&&target.conversationId){
+        deliveryId='conversation/'+target.conversationId;
+        urlPath='/conversations/'+target.conversationId;
+      }
+      const title=task?({needs_you:'需要确认',ready:'任务待验收',unknown:'需要核查',blocked:'任务阻塞'} as const)[event.kind]:event.kind==='approval'||event.kind==='input'?'需要确认':event.kind==='failed'?'任务失败':'任务完成';
+      const current=()=>task||!event.current||event.current();
       let sent=0,removed=0;if(!available)return{sent,removed};for(const row of db.prepare('SELECT * FROM subscriptions').all() as any[]){if(!await options.sessionValid(row.owner_id)){db.prepare('DELETE FROM subscriptions WHERE id=?').run(row.id);removed++;continue;}
-        const reserved=db.prepare('INSERT OR IGNORE INTO deliveries VALUES(?,?,?,?)').run(row.id,event.threadId,event.eventKey,Date.now());if(!reserved.changes)continue;
-        const payload=JSON.stringify({title:event.kind==='approval'||event.kind==='input'?'需要确认':event.kind==='failed'?'任务失败':'任务完成',...target,url:`/sessions/${encodeURIComponent(event.threadId)}`});let status=0,attempt=1;
-        try{const url=await endpoint(row.endpoint);for(attempt=1;attempt<=3;attempt++){const delivery=await pin(url);try{const result=await send({endpoint:row.endpoint,keys:{p256dh:row.p256dh,auth:row.auth}},payload,delivery);status=result.statusCode;if(result.error!==undefined||status<200||status>=300)logFailure(result.error,row,event.threadId,status,attempt,payload);}finally{delivery.agent.destroy();}if(status!==429&&status<500)break;if(attempt<3)await wait(100*2**(attempt-1));}}
-        catch(error){status=0;logFailure(error,row,event.threadId,status,attempt,payload);}
+        if(!current())break;
+        const reserved=db.prepare('INSERT OR IGNORE INTO deliveries VALUES(?,?,?,?)').run(row.id,deliveryId,event.eventKey,Date.now());if(!reserved.changes)continue;
+        const payload=JSON.stringify({title,...details,url:urlPath});let status=0,attempt=1;
+        try{const url=await endpoint(row.endpoint);for(attempt=1;attempt<=3;attempt++){const delivery=await pin(url);try{if(!current())break;const result=await send({endpoint:row.endpoint,keys:{p256dh:row.p256dh,auth:row.auth}},payload,delivery);status=result.statusCode;if(result.error!==undefined||status<200||status>=300)logFailure(result.error,row,deliveryId,status,attempt,payload);}finally{delivery.agent.destroy();}if(status!==429&&status<500)break;if(attempt<3)await wait(100*2**(attempt-1));}}
+        catch(error){status=0;logFailure(error,row,deliveryId,status,attempt,payload);}
         if(status===404||status===410){db.prepare('DELETE FROM subscriptions WHERE id=?').run(row.id);db.prepare('DELETE FROM deliveries WHERE subscription_id=?').run(row.id);removed++;continue;}
-        if(status>=200&&status<300){sent++;continue;}db.prepare('DELETE FROM deliveries WHERE subscription_id=? AND thread_id=? AND event_key=?').run(row.id,event.threadId,event.eventKey);
+        if(status>=200&&status<300){sent++;continue;}db.prepare('DELETE FROM deliveries WHERE subscription_id=? AND thread_id=? AND event_key=?').run(row.id,deliveryId,event.eventKey);
       }
       db.prepare('DELETE FROM deliveries WHERE created_at<?').run(Date.now()-7*86400_000);return{sent,removed};
     },

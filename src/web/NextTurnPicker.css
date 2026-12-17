@@ -1,0 +1,151 @@
+.next-turn-picker {
+  --next-turn-height: 40px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-inline-size: 0;
+}
+.next-turn-picker[hidden] { display: none; }
+.next-turn-model {
+  position: relative;
+  display: flex;
+  align-items: center;
+  max-inline-size: 100%;
+  min-inline-size: 0;
+  background: #22282d;
+  border: 1px solid #39434a;
+  border-radius: 6px;
+}
+.next-turn-model:has(.next-turn-model-chevron) { padding-inline-end: 20px; }
+.next-turn-picker button[data-next-turn-trigger] {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-block-size: var(--next-turn-height);
+  padding: 4px 8px;
+}
+.next-turn-picker button[data-next-turn-trigger] > svg { flex: none; }
+.next-turn-model > button[data-next-turn-trigger] {
+  min-inline-size: 0;
+  min-block-size: calc(var(--next-turn-height) - 2px);
+  border: 0;
+  background: transparent;
+}
+.next-turn-model > button:focus-visible { outline-offset: -2px; }
+.next-turn-model > button > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.next-turn-model-chevron {
+  position: absolute;
+  inset-inline-end: 8px;
+  inset-block: 0;
+  margin-block: auto;
+}
+.next-turn-model > button:disabled { opacity: 1; color: var(--muted, #8b969e); }
+.next-turn-divider { color: #8b969e; }
+.next-turn-permission-controls { display: flex; align-items: center; gap: 6px; min-inline-size: 0; max-inline-size: 100%; }
+.next-turn-permission { max-inline-size: 100%; white-space: normal; }
+.next-turn-permission-help { flex: none; width: var(--next-turn-height); height: var(--next-turn-height); padding: 0; }
+.next-turn-permission-help > span { display: inline-grid; place-items: center; border: 1px solid currentColor; border-radius: 50%; width: 17px; height: 17px; font-size: 12px; }
+.next-turn-dialog {
+  position: fixed;
+  inset: var(--picker-y, 0) auto auto var(--picker-left, 0);
+  transform: translateY(-100%);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #e7ecef;
+  max-inline-size: calc(100vw - 16px);
+  overflow: visible;
+}
+.next-turn-dialog[data-vertical="below"] { transform: none; }
+.next-turn-dialog::backdrop { background: transparent; }
+.next-turn-surfaces { position: relative; }
+.next-turn-dialog[data-view="models"][data-narrow="false"] .next-turn-efforts {
+  position: absolute;
+  left: calc(100% + 4px);
+  top: var(--picker-child-top, 0);
+  max-block-size: calc(var(--picker-viewport, 100dvh) - 16px);
+}
+.next-turn-dialog[data-view="models"][data-narrow="false"][data-side="left"] .next-turn-efforts {
+  left: auto;
+  right: calc(100% + 4px);
+}
+.next-turn-menu {
+  overflow: auto;
+  overscroll-behavior: contain;
+  max-block-size: var(--picker-height, 320px);
+  padding: 5px;
+  background: #22282d;
+  border: 1px solid #39434a;
+  border-radius: 6px;
+  box-shadow: 0 8px 24px #0005;
+}
+.next-turn-models { inline-size: 306px; }
+.next-turn-efforts { inline-size: 194px; }
+.next-turn-permissions { inline-size: 326px; }
+.next-turn-help-panel { inline-size: 390px; max-inline-size: 100%; padding: 12px; overflow-wrap: anywhere; }
+.next-turn-help-panel header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.next-turn-help-panel h3 { margin: 0; font-size: 14px; }
+.next-turn-help-panel header button { min-inline-size: var(--next-turn-height); min-block-size: var(--next-turn-height); padding: 0; }
+.next-turn-help-content dl { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6px 12px; margin: 8px 0; }
+.next-turn-help-content dd { margin: 0; }
+.next-turn-help-content details { border-top: 1px solid #39434a; }
+.next-turn-help-content summary { padding-block: 10px; cursor: pointer; }
+.next-turn-help-content ul { padding-inline-start: 22px; margin-block-start: 0; }
+.next-turn-help-content li + li { margin-block-start: 8px; }
+.next-turn-menu-title { color: #a7b3bc; padding: 4px 8px; font-size: 13px; }
+.next-turn-menu > :is(button, p) { margin: 0; padding: 6px 8px; }
+.next-turn-menu > button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-block-size: 34px;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  background: transparent;
+  border-color: transparent;
+}
+.next-turn-menu button:hover:not(:disabled), .next-turn-menu button[aria-expanded="true"] { background: #30383e; }
+.next-turn-menu button:focus-visible { outline-offset: -2px; }
+.next-turn-menu button > small { color: #82d9b4; }
+.next-turn-menu button > span > small { display: block; color: #a7b3bc; }
+.next-turn-confirm { display: flex; flex-wrap: wrap; justify-content: end; gap: 8px; padding: 6px 8px; }
+.round-compact-options { min-inline-size: 0; }
+.codex-turn-options { min-inline-size: 0; }
+.codex-turn-options[hidden], .round-compact-options[hidden] { display: none; }
+.codex-turn-options > :is(.option-error, .model-notice) { display: block; margin-block-start: 4px; }
+.round-compact-options .round-handoff { margin-block: 6px 0; }
+.workspace-composer-bottom { flex-wrap: wrap; align-items: start; }
+.workspace-composer-bottom > :is(.codex-turn-options, .round-compact-options, .next-turn-picker) { flex: 1 1 220px; }
+.workspace-composer-bottom > .composer-actions, .workspace-composer-bottom > button { margin-inline-start: auto; }
+.workspace-composer-bottom > .composer-shortcut.small { flex: 1 0 100%; }
+@media (max-width:680px), (pointer:coarse) {
+  .next-turn-picker { --next-turn-height: 46px; gap: 6px; }
+  .next-turn-picker button[data-next-turn-trigger] { min-inline-size: 44px; }
+  .workspace-composer-bottom > :is(.codex-turn-options, .round-compact-options, .next-turn-picker) { flex-basis: max-content; }
+  .next-turn-dialog {
+    inset: auto 0 var(--picker-bottom, 0) 0;
+    transform: none;
+    margin: 0 auto;
+    inline-size: 100%;
+    max-inline-size: 540px;
+  }
+  .next-turn-dialog::backdrop { background: #0007; }
+  .next-turn-surfaces, .next-turn-dialog[data-side="left"] .next-turn-surfaces { display: block; }
+  .next-turn-menu {
+    inline-size: 100%;
+    max-block-size: min(84dvh, var(--picker-viewport, 100dvh));
+    padding: 8px 8px max(8px, env(safe-area-inset-bottom));
+    border-radius: 12px 12px 0 0;
+  }
+  .next-turn-menu > button, .next-turn-confirm > button { min-block-size: 44px; }
+  .next-turn-help-panel { padding-inline: 12px; }
+}

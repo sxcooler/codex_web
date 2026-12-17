@@ -192,7 +192,7 @@ test('session bootstrap and login enforce Host, Origin, CSRF, schemas, and stric
       const { version } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
       assert.deepEqual(settings.json(), { origin: ORIGIN, appVersion: version, nodeVersion: process.version,
         diagnostics: {enabled:false,lastWriteAt:null,dropped:0,writeFailures:0},
-        webRestart: {available:false,status:'idle',reason:'当前启动方式不支持从页面重启 Web 服务。'} });
+        webRestart: {available:false,status:'idle',unavailableReason:'unmanaged'} });
       assert.equal(settings.headers['cache-control'], 'no-store');
     } finally {
       await app.close();
@@ -262,6 +262,11 @@ test('only explicit activity renews a live session; renewal survives restart and
       const signed = await login(app);
       const headers = { host: HOST, origin: ORIGIN, cookie: `${signed.authCookie}; ${signed.csrf.cookie}`, 'x-csrf-token': signed.csrf.token };
       const renew = () => app.inject({ method: 'POST', url: '/api/auth/renew', headers, payload: {} });
+      const readSession = async (cookie=headers.cookie) => (await app.inject({url:'/api/auth/session',headers:{host:HOST,cookie}})).json();
+      const scope = (await readSession()).roundDraftScope;
+      assert.match(scope,/^[a-f0-9]{64}$/);
+      const other = await login(app);
+      assert.notEqual((await readSession(other.authCookie)).roundDraftScope,scope);
       now += 7 * hour;
       assert.equal((await app.inject({ url: '/api/settings', headers })).statusCode, 200);
       assert.equal((await app.inject({ url: '/api/auth/session', headers })).json().authenticated, true);
@@ -273,12 +278,16 @@ test('only explicit activity renews a live session; renewal survives restart and
       now += hour;
       assert.equal((await app.inject({ url: '/api/settings', headers })).statusCode, 200);
       now += 7 * hour - 1;
-      assert.equal((await app.inject({ url: '/api/auth/session', headers })).json().authenticated, true);
+      const restored = await readSession();
+      assert.equal(restored.authenticated,true);
+      assert.equal(restored.roundDraftScope,scope);
       assert.equal((await app.inject({ url: '/api/settings', headers })).statusCode, 200);
       now += 1;
       assert.equal((await renew()).statusCode, 401);
       assert.equal((await app.inject({ url: '/api/settings', headers })).statusCode, 401);
-      assert.equal((await app.inject({ url: '/api/auth/session', headers })).json().expired, true);
+      const expired = await readSession();
+      assert.equal(expired.expired,true);
+      assert.equal(expired.roundDraftScope,undefined);
       assert.equal((await csrf(app)).response.json().expired, false);
     } finally { await app.close(); }
   });
@@ -384,6 +393,20 @@ test('HTTPS cookies are Secure and password verification is globally rate limite
     } finally {
       await app.close();
     }
+  });
+});
+
+test('a late native usage reply cannot authenticate after Web shutdown',async()=>{
+  await withAuth(async dataDir=>{
+    const auth=await openAuth(dataDir);
+    let token:string|undefined;
+    try{
+      const check=await auth.verifyPassword(OLD_PASSWORD);
+      assert.ok(check.status==='valid');
+      token=auth.issueSession(check.credentialFingerprint);
+      assert.equal(auth.authenticate(token),true);
+    }finally{auth.close();}
+    assert.equal(auth.authenticate(token),false);
   });
 });
 

@@ -1,9 +1,12 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { EventEmitter } from 'node:events';
-import { chmod, link, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
-import { isAbsolute, join, relative, sep } from 'node:path';
+import { EventEmitter, once } from 'node:events';
+import fs, { chmod, link, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import { basename, isAbsolute, join, relative, sep } from 'node:path';
+import { createInterface } from 'node:readline';
 import { Projects } from '../src/projects.ts';
 import { buildServer } from '../src/server/app.ts';
 import { initializeAuth } from '../src/server/auth.ts';
@@ -86,6 +89,139 @@ test('save serializes competing versions and detects external changes, deletion 
   }
 });
 
+for (const fault of ['close', 'contents', 'identity', 'version', 'replace', 'cleanup', 'foreign'] as const) {
+  test(`save preserves the destination when staging or replacement fails: ${fault}`, async t => {
+    const { projects, project, first } = await fixture(t);
+    const path = 'note.txt', file = join(first, path);
+    await writeFile(file, 'before');
+    const { version } = await projects.editFile(project.id, path);
+    const primary = Object.assign(new Error('Staged save failed'), { code: 'EIO' });
+    const { open, rename, unlink } = fs;
+    const replacementFault = fault === 'replace' || fault === 'cleanup' || fault === 'foreign';
+    let temporary = '', writerClosed = false, replacementAttempted = false;
+    t.mock.method(fs, 'open', async (...args: Parameters<typeof open>) => {
+      const handle = await open(...args);
+      if (args[1] !== 'wx' || !String(args[0]).includes('.codex-web-save-')) return handle;
+      temporary = String(args[0]);
+      const close = handle.close.bind(handle), write = handle.writeFile.bind(handle);
+      if (fault === 'contents') t.mock.method(handle, 'writeFile', () => write('BORKED'));
+      t.mock.method(handle, 'close', async () => {
+        await close();
+        if (writerClosed) return;
+        writerClosed = true;
+        if (fault === 'close') throw primary;
+        if (fault === 'identity') {
+          await rename(temporary, temporary + '.moved');
+          await writeFile(temporary, 'after!');
+        }
+        if (fault === 'version') await writeFile(file, 'concurrent change');
+      });
+      return handle;
+    });
+    t.mock.method(fs, 'rename', async (...args: Parameters<typeof rename>) => {
+      if (args[0] !== temporary) return rename(...args);
+      replacementAttempted = true;
+      assert.equal(writerClosed, true, 'The staged writer must be closed before replacement');
+      assert.equal(replacementFault, true, 'Failed staging must prevent replacement');
+      if (fault === 'foreign') {
+        await rename(temporary, temporary + '.moved');
+        await writeFile(temporary, 'foreign');
+      }
+      throw primary;
+    });
+    t.mock.method(fs, 'unlink', async (...args: Parameters<typeof unlink>) => {
+      if (args[0] === temporary && fault === 'cleanup') throw Object.assign(new Error('Cleanup failed'), { code: 'EACCES' });
+      return unlink(...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      const expected = fault === 'contents' || fault === 'identity' ? { code: 'FILE_WRITE_FORBIDDEN' }
+        : fault === 'version' ? { code: 'FILE_VERSION_CONFLICT' } : (error: unknown) => error === primary;
+      await assert.rejects(projects.saveFile(project.id, { path, text: 'after!', version }), expected);
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+    assert.ok(temporary && writerClosed);
+    assert.equal(replacementAttempted, replacementFault);
+    assert.equal(await readFile(file, 'utf8'), fault === 'version' ? 'concurrent change' : 'before');
+    if (fault === 'cleanup' || fault === 'foreign' || fault === 'identity') {
+      assert.equal(await readFile(temporary, 'utf8'), fault === 'foreign' ? 'foreign' : 'after!');
+      assert.ok(!(await projects.listFiles(project.id)).files.some(entry => entry.path === basename(temporary)));
+    } else assert.deepEqual(await readdir(first), [path]);
+  });
+}
+
+test('Windows save preserves the original under a real sharing lock and succeeds after release', { skip: process.platform !== 'win32', timeout: 15000 }, async t => {
+  const { projects, project, first } = await fixture(t);
+  const path = 'held.txt', file = join(first, path);
+  await writeFile(file, 'before');
+  const { version } = await projects.editFile(project.id, path);
+  const source = "$ErrorActionPreference='Stop';$file=[IO.File]::Open($env:CODEX_QA_HELD_FILE,'Open','Read','Read');try{[Console]::WriteLine('LOCKED');[Console]::ReadLine()|Out-Null}finally{$file.Dispose()}";
+  const lock = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(source, 'utf16le').toString('base64')], {
+    env: { ...process.env, CODEX_QA_HELD_FILE: file }, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const closed = once(lock, 'close');
+  let stderr = '';
+  lock.stderr.on('data', chunk => { stderr += chunk; });
+  const lines = createInterface({ input: lock.stdout });
+  const rename = fs.rename;
+  let replacementAttempted = false;
+  try {
+    await Promise.race([
+      once(lines, 'line').then(([line]) => assert.equal(line, 'LOCKED')),
+      closed.then(([code]) => assert.fail(`Windows lock holder exited before ready (${code}): ${stderr}`)),
+    ]);
+    t.mock.method(fs, 'rename', async (...args: Parameters<typeof rename>) => {
+      if (args[1] === file) replacementAttempted = true;
+      return rename(...args);
+    });
+    syncBuiltinESMExports();
+    await assert.rejects(projects.saveFile(project.id, { path, text: 'after', version }), (error: NodeJS.ErrnoException) => {
+      t.diagnostic(`Windows sharing violation surfaced as ${error.code}`);
+      return error.code === 'FILE_WRITE_FORBIDDEN' || error.code === 'EBUSY';
+    });
+    assert.equal(replacementAttempted, true, 'The OS lock must block replacement itself');
+    assert.equal(await readFile(file, 'utf8'), 'before');
+    assert.deepEqual(await readdir(first), [path]);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    lock.stdin.end('\n');
+    const [code] = await closed;
+    assert.equal(code, 0, stderr);
+    lines.close();
+  }
+  await projects.saveFile(project.id, { path, text: 'after', version });
+  assert.equal(await readFile(file, 'utf8'), 'after');
+  assert.deepEqual(await readdir(first), [path]);
+});
+
+test('case-only rename uses the directory spelling and never replaces a distinct entry', async t => {
+  const { projects, project, first } = await fixture(t);
+  const file = join(first, 'README.md'), directory = join(first, 'Nested');
+  await writeFile(file, 'file content');
+  await mkdir(directory);
+  await writeFile(join(directory, 'child.txt'), 'child content');
+  const caseSensitive = !(await stat(join(first, 'readme.md')).catch(error => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }));
+  const filePath = !caseSensitive && process.platform === 'win32' ? 'Readme.md' : 'README.md';
+  await assert.rejects(projects.renameFileEntry(project.id, { path: filePath, name: 'README.md' }), { code: 'FILE_EXISTS' });
+  assert.deepEqual(await projects.renameFileEntry(project.id, { path: filePath, name: 'readme.md' }), { path: 'readme.md', type: 'file' });
+  assert.deepEqual(await projects.renameFileEntry(project.id, { path: 'Nested', name: 'NESTED' }), { path: 'NESTED', type: 'directory' });
+  assert.deepEqual((await readdir(first)).sort(), ['NESTED', 'readme.md']);
+  assert.equal(await readFile(join(first, 'readme.md'), 'utf8'), 'file content');
+  assert.equal(await readFile(join(first, 'NESTED', 'child.txt'), 'utf8'), 'child content');
+  if (caseSensitive) {
+    await writeFile(file, 'distinct content');
+    await assert.rejects(projects.renameFileEntry(project.id, { path: 'readme.md', name: 'README.md' }), { code: 'FILE_EXISTS' });
+    assert.equal(await readFile(file, 'utf8'), 'distinct content');
+    assert.equal(await readFile(join(first, 'readme.md'), 'utf8'), 'file content');
+  }
+});
+
 test('workspace mutations reject links, escapes, sensitive paths and destination collisions', async t => {
   const { projects, project, first, second } = await fixture(t);
   const id = project.id;
@@ -106,6 +242,7 @@ test('workspace mutations reject links, escapes, sensitive paths and destination
   await symlink(second, join(first, 'escape'), 'junction');
   await symlink(join(first, 'other'), join(first, 'inside-link'), 'junction');
   await link(join(second, 'outside.txt'), join(first, 'hardlink.txt'));
+  await assert.rejects(projects.renameFileEntry(id, { path: 'hardlink.txt', name: 'Hardlink.txt' }), { statusCode: 403 });
   for (const path of ['escape/outside.txt', 'inside-link', 'hardlink.txt', '.git/config', '.env.local', 'other/credentials.json']) {
     await assert.rejects(projects.editFile(id, path), { statusCode: 403 });
     await assert.rejects(projects.deleteFileEntry(id, path), { statusCode: 403 });

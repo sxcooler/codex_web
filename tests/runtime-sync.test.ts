@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Runtime } from '../src/codex/runtime.ts';
+import {connectTestPeer} from './fixtures/connected-runtime.ts';
 import {applyChange} from '../src/web/sessionSync.ts';
 const cwd = fileURLToPath(new URL('..', import.meta.url));
 const fixture = fileURLToPath(new URL('./fixtures/runtime-server.mjs', import.meta.url));
@@ -46,6 +47,21 @@ function start(t: any, mode = 'normal') {
   t.after(() => runtime.close());
   return runtime;
 }
+
+test('a consistent native snapshot closes the earlier running turn while the current one continues',async t=>{
+  const runtime=start(t),{threadId,turnId}=await runtime.create({cwd,clientRequestId:'older-turn',prompt:'hold'});
+  const old={id:'older',status:'inProgress',items:[]};
+  const native={id:threadId,status:{type:'active'},turns:[old,{id:turnId,status:'inProgress',items:[]}]};
+  t.mock.method(runtime as any,'readThread',async()=>structuredClone(native));
+  t.mock.method(runtime as any,'loadThread',async()=>structuredClone(native));
+  await runtime.snapshot(threadId);
+  old.status='interrupted';
+  const verified=await runtime.snapshot(threadId);
+  assert.equal(verified.syncConflict,false);
+  assert.equal(verified.activeTurnId,turnId);
+  assert.equal(verified.thread.turns[0].status,'interrupted');
+  assert.equal((runtime as any).state(threadId).completedTurns.has(old.id),true);
+});
 
 test('terminal history cannot lock a turn after newer same-ID live activity', async t => {
   const runtime=start(t),{threadId,turnId}=await runtime.create({cwd,clientRequestId:'history-race',prompt:'hold'});
@@ -194,6 +210,7 @@ test('terminal correction trusts fresh interrupted and failed history even when 
 
 test('failed terminal verification stays unresolved across repeated stale snapshots',async t=>{
   const runtime=new Runtime({executable:process.execPath,cwd});t.after(()=>runtime.close());
+  connectTestPeer(runtime);
   const state=(runtime as any).state('terminal-unresolved');state.loaded=true;state.subagent=false;
   (runtime as any).onNotification({method:'turn/completed',params:{threadId:'terminal-unresolved',turn:{id:'turn',status:'completed',items:[]}}});
   let status='interrupted',checks=0;
@@ -242,6 +259,7 @@ test('an older concurrent snapshot cannot replace a newer accepted terminal resu
 
 test('a new running turn invalidates terminal verification without being unlocked or overwritten',async t=>{
   const runtime=new Runtime({executable:process.execPath,cwd});t.after(()=>runtime.close());
+  connectTestPeer(runtime);
   const state=(runtime as any).state('terminal-race');state.loaded=true;state.subagent=false;
   (runtime as any).onNotification({method:'turn/completed',params:{threadId:'terminal-race',turn:{id:'old',status:'completed',items:[]}}});
   const stale={id:'terminal-race',status:{type:'idle'},turns:[{id:'old',status:'interrupted',items:[]}]};

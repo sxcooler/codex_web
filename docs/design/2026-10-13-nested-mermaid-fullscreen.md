@@ -30,15 +30,15 @@
 
 | 验证 | 结果与证据 |
 | --- | --- |
-| 嵌套与普通全屏 | Chrome 1280/390 × 文档/普通四组通过：最上层命中、两级 Esc、Tab、图标退出、焦点、SVG/缩放复用、精确阅读位置、无新增请求/worker/绘图任务，以及隐藏/切换后清理；另验内嵌图表挂载不抢输入焦点；[日志](../../.local/mermaid-fullscreen-accepted.log) |
-| 生产 CSP 与触屏 | 独立构建、未提供真实 Runtime 的测试服务器，1280/390 均通过：深色样式、加载高度、手机文档滚动、全屏触屏平移/重置、内联脚本继续受阻；[日志](../../.local/mermaid-fullscreen-production.log) |
-| 既有 Mermaid 能力 | 正常、懒加载和模块加载失败三个夹具均通过；正常覆盖中文、源码/复制、缩放/重置、全屏、滚轮、流式、语法错误、大小上限、安全降级及对话渲染；[日志](../../.local/mermaid-fullscreen-fixtures.log) |
-| 文件容器回归 | 普通文件、源码、图片、Git 差异、popovers、键盘与抽屉通过；每视口 40 次切换，p95 约 34ms，新增 DOM 节点、请求、worker、绘图任务和长任务均为 0；[日志](../../.local/mermaid-file-fullscreen.log) |
-| 完整 Node 与构建 | 752 项：747 通过、5 跳过、0 失败/取消；[测试日志](../../.local/mermaid-fullscreen-node.log)。TypeScript/Vite 成功，保留已有大分包警告；[构建日志](../../.local/mermaid-fullscreen-build.log) |
-| dist | 新入口 `index-DoBy7uV3.js`、`index-DU-oBitM.css`；先复制资源、再原子替换首页，旧哈希资源逐字节保留。线上首页及 8 个新旧资源 HTTP 200 且等于 dist，后台 PID 32680 保持原值、未重启；[部署结果](../../.local/web/mermaid-fullscreen-deployment-result.json) |
+| 嵌套与普通全屏 | Chrome 1280/390 × 文档/普通四组通过：最上层命中、两级 Esc、Tab、图标退出、焦点、SVG/缩放复用、精确阅读位置、无新增请求/worker/绘图任务，以及隐藏/切换后清理；另验内嵌图表挂载不抢输入焦点；日志（未随源码发布） |
+| 生产 CSP 与触屏 | 独立构建、未提供真实 Runtime 的测试服务器，1280/390 均通过：深色样式、加载高度、手机文档滚动、全屏触屏平移/重置、内联脚本继续受阻；日志（未随源码发布） |
+| 既有 Mermaid 能力 | 正常、懒加载和模块加载失败三个夹具均通过；正常覆盖中文、源码/复制、缩放/重置、全屏、滚轮、流式、语法错误、大小上限、安全降级及对话渲染；日志（未随源码发布） |
+| 文件容器回归 | 普通文件、源码、图片、Git 差异、popovers、键盘与抽屉通过；每视口 40 次切换，p95 约 34ms，新增 DOM 节点、请求、worker、绘图任务和长任务均为 0；日志（未随源码发布） |
+| 完整 Node 与构建 | 752 项：747 通过、5 跳过、0 失败/取消；测试日志（未随源码发布）。TypeScript/Vite 成功，保留已有大分包警告；构建日志（未随源码发布） |
+| dist | 新入口 `index-DoBy7uV3.js`、`index-DU-oBitM.css`；先复制资源、再原子替换首页，旧哈希资源逐字节保留。线上首页及 8 个新旧资源 HTTP 200 且等于 dist，后台 PID 32680 保持原值、未重启；部署结果（未随源码发布） |
 
 目视检查：[桌面嵌套](C:/Users/Developer/AppData/Local/Temp/codex-mermaid-fullscreen-4f8yQa/1280-document.png)、[窄屏嵌套](C:/Users/Developer/AppData/Local/Temp/codex-mermaid-fullscreen-4f8yQa/390-document.png)。截图保留进入前主动放大的图形状态；全屏内仍可缩小、重置和拖动。
 
-失败记录保留：原 portal 红测无法命中最上层（[日志](../../.local/mermaid-fullscreen-red.log)）；首轮原生实现 Tab 可离开内层（[日志](../../.local/mermaid-fullscreen-first.log)），增加焦点循环。随后 Chrome 原生嵌套序列在图形返回内嵌后未对父弹窗发出 cancel；非 React 最小示例也复现，最终由当前模态处理 Esc，未依赖加大 z-index（[事件记录](../../.local/mermaid-fullscreen-key-events.log)）。普通窄面板测试初次在全屏按钮不在视口时取基线，点击使浏览器自动滚动 266px；先令实际按钮可见再取基线，保留相同精度断言后四组通过（[初次日志](../../.local/mermaid-fullscreen-reading-first.log)）。
+失败记录保留：原 portal 红测无法命中最上层（日志（未随源码发布））；首轮原生实现 Tab 可离开内层（日志（未随源码发布）），增加焦点循环。随后 Chrome 原生嵌套序列在图形返回内嵌后未对父弹窗发出 cancel；非 React 最小示例也复现，最终由当前模态处理 Esc，未依赖加大 z-index（事件记录（未随源码发布））。普通窄面板测试初次在全屏按钮不在视口时取基线，点击使浏览器自动滚动 266px；先令实际按钮可见再取基线，保留相同精度断言后四组通过（初次日志（未随源码发布））。
 
 边界：未在真实手机或其他浏览器验收，未访问真实会话、修改原生配置或重启后台。同期设置问题仅做独立只读调查，不计入本需求。日志、截图和部署 JSON 是本机证据，不随 Git 分发。

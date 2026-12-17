@@ -1,0 +1,114 @@
+.git-branch-toolbar,.git-branch-actions{
+  display:flex;
+  align-items:center;
+  flex-wrap:wrap;
+  gap:8px;
+  min-width:0;
+}
+.git-branch-toolbar{max-width:100%}
+.git-branch-toolbar button,.git-branch-dialog button{
+  min-width:0;
+  max-width:100%;
+  overflow-wrap:anywhere;
+  text-align:start;
+}
+.git-branch-toolbar .git-branch-current{
+  display:flex;
+  align-items:center;
+  gap:6px;
+}
+.git-branch-current span:last-child{
+  display:block;
+  min-width:0;
+  white-space:nowrap;
+  overflow:hidden;
+  text-overflow:ellipsis;
+}
+.git-branch-toolbar .git-branch-waiting{color:#f2c893;border-color:#6c5237}
+.git-branch-dialog{
+  box-sizing:border-box;
+  position:fixed;
+  inset:0;
+  margin:auto;
+  width:min(860px,calc(100% - 32px));
+  max-height:calc(100dvh - 32px);
+  overflow:auto;
+  padding:20px;
+  background:#15191d;
+  color:#e7ecef;
+  border:1px solid #30363b;
+  border-radius:10px;
+  box-shadow:0 20px 65px #0009;
+  overflow-wrap:anywhere;
+}
+.git-branch-dialog::backdrop{background:#000a}
+.git-branch-dialog header{
+  display:flex;
+  justify-content:space-between;
+  align-items:flex-start;
+  gap:12px;
+  margin-bottom:16px;
+}
+.git-branch-dialog h3{font-size:19px;margin:0}
+.git-branch-dialog h4{font-size:15px;margin:0 0 8px}
+.git-branch-dialog p{margin:0 0 8px;color:#aab4bc}
+.git-branch-dialog button,.git-branch-dialog input,.git-branch-dialog select,.git-branch-dialog textarea{
+  border:1px solid #39434a;
+  border-radius:6px;
+  color:inherit;
+  padding:6px 9px;
+  background:#14191d;
+}
+.git-branch-dialog button{background:#22282d;white-space:normal}
+.git-branch-dialog .git-branch-primary{background:#82d9b4;color:#09291d;border-color:#82d9b4;font-weight:600}
+.git-branch-dialog .git-branch-danger,.git-branch-dialog .git-branch-error{background:#2c1e22;color:#f3b6bc;border:1px solid #693d46}
+.git-branch-dialog .git-branch-error{padding:8px;border-radius:6px}
+.git-branch-dialog :is(input,button,select,textarea,summary):focus-visible,.git-branch-toolbar button:focus-visible{
+  outline:2px solid #82d9b4;
+  outline-offset:3px;
+}
+.git-branch-dialog button:disabled{opacity:.55}
+.git-branch-content,.git-branch-conflict,.git-branch-comparison{
+  display:grid;
+  grid-template-columns:minmax(0,1fr);
+  align-items:start;
+  gap:12px;
+}
+.git-branch-content[hidden]{display:none}
+.git-branch-dialog :is(form,label){display:grid;grid-template-columns:minmax(0,1fr);gap:7px}
+.git-branch-dialog form{gap:12px}
+.git-branch-dialog label.git-branch-checkbox{display:flex;align-items:center;gap:8px}
+.git-branch-dialog :is(input,textarea,select){box-sizing:border-box;width:100%;min-width:0}
+.git-branch-dialog :is(input[type=checkbox]){width:auto}
+.git-branch-dialog :is(pre,textarea){font:13px/1.5 ui-monospace,Consolas,monospace}
+.git-branch-dialog pre{
+  max-height:36dvh;
+  min-width:0;
+  margin:7px 0 0;
+  padding:8px;
+  overflow:auto;
+  background:#101214;
+  border:1px solid #30363b;
+  border-radius:6px;
+}
+.git-branch-dialog textarea{resize:vertical}
+.git-branch-two-columns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.git-branch-picker>section{display:grid;min-width:0;gap:12px;align-content:start}
+.git-branch-picker>section>h4{margin:0}
+.git-branch-picker select{min-height:82px;color-scheme:dark}
+.git-branch-list,.git-branch-stashes{list-style:none;margin:0;padding:2px 4px}
+.git-branch-list{max-height:32dvh;overflow:auto}
+.git-branch-list li,.git-branch-stashes li{padding:4px 0}
+.git-branch-stashes li+li{margin-top:8px;padding-top:12px;border-top:1px solid #30363b}
+.git-branch-stashes .git-branch-actions,.git-branch-dialog details>.git-branch-actions{margin-top:8px}
+.git-branch-stashes li code,.git-branch-list li code{color:#a9c5b8}
+.git-branch-dialog summary{cursor:pointer}
+.git-branch-dialog .git-branch-confirm{justify-content:flex-end;margin-top:10px}
+@media(max-width:600px){
+  .git-branch-two-columns{grid-template-columns:minmax(0,1fr)}
+  .git-branch-dialog{width:calc(100% - 16px);max-height:calc(100dvh - 16px);padding:12px}
+  .git-branch-toolbar,.git-branch-actions{gap:6px}
+}
+@media(pointer:coarse){
+  .git-branch-toolbar button,.git-branch-dialog button{min-height:44px;min-width:44px}
+}

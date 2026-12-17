@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { EventEmitter } from 'node:events';
 import { execFileSync } from 'node:child_process';
-import { get } from 'node:http';
+import { get, type ClientRequest, type IncomingMessage } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdtemp, rm, mkdir, copyFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -155,7 +155,27 @@ test('fork API enforces authentication, strict body and native project associati
 
 test('authenticated project/session routes keep cwd server-owned and SSE closes on logout', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'codex-api-'));
-  let app: any;
+  let app: Awaited<ReturnType<typeof buildServer>>|undefined;
+  const requests=new Set<ClientRequest>();
+  async function waitFor<T>(stage:string,operation:Promise<T>,timeout=10_000):Promise<T>{
+    let timer:NodeJS.Timeout|undefined;
+    try{
+      return await Promise.race([operation,new Promise<never>((_,reject)=>{
+        timer=setTimeout(()=>reject(new Error(`Timed out after ${timeout} ms`)),timeout);
+      })]);
+    }catch(cause){throw new Error(stage,{cause});}
+    finally{clearTimeout(timer);}
+  }
+  function loopbackGet(url:string,headers:Record<string,string>){
+    const client=get(url,{headers});
+    requests.add(client);
+    client.once('close',()=>requests.delete(client));
+    const response=new Promise<IncomingMessage>((resolve,reject)=>{
+      client.once('response',resolve);
+      client.once('error',reject);
+    });
+    return {client,response};
+  }
   const runtime: any = new EventEmitter();
   let created: any,modelDefaults:any;
   let allowHistory=true;
@@ -206,7 +226,7 @@ test('authenticated project/session routes keep cwd server-owned and SSE closes 
     assert.ok(thumbnail.rawPayload.length<=65536);
     const dimensions=await sharp(thumbnail.rawPayload).metadata();
     assert.ok(dimensions.width!<=384&&dimensions.height!<=384);
-    await app.inject({url:imageUrl,headers});assert.equal(imageReads,1,'Thumbnail cache missed');
+    await app.inject({url:imageUrl,headers});assert.equal(imageReads,2,'Thumbnail reuse must recheck the native item');
     assert.equal((await app.inject({url:imageUrl,headers:{host:'localhost:3000'}})).statusCode,401,'Cache must not bypass login');
     assert.equal((await app.inject({url:imageUrl,headers:{...headers,host:'evil.example'}})).statusCode,403);
     const original=await app.inject({url:imageUrl+'?size=original',headers});
@@ -291,6 +311,11 @@ test('authenticated project/session routes keep cwd server-owned and SSE closes 
     assert.equal((await app.inject({method:'POST',url:'/api/sessions/thread-1/turns/turn-1/items/question-1/answer',headers,payload:{answers:['Yes'],clientRequestId:'answer-old-123'}})).statusCode,504);
     assert.equal((await app.inject({url:'/api/sessions/thread-1',headers})).json().inputAnswers['turn-1:question-1'].status,'unknown');
     const originalHistory=runtime.history;runtime.history=async()=>({turns:[{id:'older',items:[{type:'userMessage',clientId:'answer-old-123'}]}],nextCursor:null});
+    assert.equal((await app.inject({url:'/api/sessions/thread-1/history?before=old-turn',headers})).json().inputAnswers['turn-1:question-1'].status,'unknown');
+    runtime.history=async()=>({turns:[
+      {id:'turn-1',items:[{id:'question-1',type:'agentMessage',delivery:'async',questions:[{title:'Continue?'}]}]},
+      {id:'older',items:[{type:'userMessage',clientId:'answer-old-123',content:[{type:'text',text:'关于你的提问：\n1. Continue?\n回答：Yes'}]}]},
+    ],nextCursor:null});
     assert.equal((await app.inject({url:'/api/sessions/thread-1/history?before=old-turn',headers})).json().inputAnswers['turn-1:question-1'].status,'accepted');
     runtime.history=originalHistory;
     const snapshot=await app.inject({url:'/api/sessions/thread-1',headers});
@@ -354,42 +379,60 @@ test('authenticated project/session routes keep cwd server-owned and SSE closes 
     assert.equal(uncertain.json().partial.threadId,'known-thread');
     assert.deepEqual((await app.inject({url:'/api/sessions/thread-1/status?epoch=epoch',headers})).json(),{resync:false});
     assert.equal((await app.inject({url:'/api/sessions/thread-1/events?cursor=bad',headers})).statusCode,400);
-    const address=await app.listen({host:'127.0.0.1',port:0});
+    const address=await waitFor('Start the loopback Web server',app.listen({host:'127.0.0.1',port:0}));
     for(const route of ['snapshot','history']){
       const original=runtime[route];let entered!:()=>void,aborted!:()=>void;
       const started=new Promise<void>(resolve=>{entered=resolve;}),stopped=new Promise<void>(resolve=>{aborted=resolve;});
       runtime[route]=async(_id:string,option:any,historySignal?:AbortSignal)=>{
         const signal:AbortSignal=route==='snapshot'?option.signal:historySignal!;
         assert.ok(signal instanceof AbortSignal);entered();
-        await new Promise<void>(resolve=>signal.addEventListener('abort',()=>{aborted();resolve();},{once:true}));
+        await new Promise<void>(resolve=>{
+          const stop=()=>{aborted();resolve();};
+          if(signal.aborted)stop();
+          else signal.addEventListener('abort',stop,{once:true});
+        });
         signal.throwIfAborted();
       };
-      const client=get(address+'/api/sessions/thread-1'+(route==='history'?'/history?before=turn-20':''),{headers});
-      client.on('error',()=>{});
-      try{await started;client.destroy();await Promise.race([stopped,new Promise((_,reject)=>{const timer=setTimeout(()=>reject(new Error('Disconnected '+route+' did not cancel the runtime read')),1000);timer.unref();})]);}
+      const {client,response}=loopbackGet(address+'/api/sessions/thread-1'+(route==='history'?'/history?before=turn-20':''),headers);
+      const earlyResponse=response.then(reply=>{
+        reply.resume();
+        throw new Error('Unexpected HTTP '+reply.statusCode+' before the runtime '+route+' read');
+      });
+      try{
+        await waitFor('Start the runtime '+route+' read',Promise.race([started,earlyResponse]));
+        client.destroy();
+        await waitFor('Disconnected '+route+' did not cancel the runtime read',stopped,1000);
+      }
       finally{client.destroy();runtime[route]=original;}
     }
-    const queryResponse=await new Promise<any>(resolve=>get(address+'/api/sessions/thread-1/events?cursor=epoch:7',{headers},resolve));
+    const sharedChangeListeners=runtime.listeners('change');
+    const eventsUrl=address+'/api/sessions/thread-1/events';
+    const queryResponse=await waitFor('Open SSE with a query cursor',loopbackGet(eventsUrl+'?cursor=epoch:7',headers).response);
     assert.equal(queryResponse.statusCode,200); assert.equal(replayCursor,'epoch:7');
+    assert.equal(runtime.listenerCount('change'),sharedChangeListeners.length+1);
     assert.doesNotThrow(() => eventStream.emit('error', Object.assign(new Error('connection reset'), { code: 'ECONNRESET' })));
-    assert.equal(runtime.listenerCount('change'),1, 'Broken SSE must release its own listener; the shared cache listener remains');
+    assert.deepEqual(runtime.listeners('change'),sharedChangeListeners, 'Broken SSE must release only its own listener');
     queryResponse.destroy();
-    const malformedResponse=await new Promise<any>(resolve=>get(address+'/api/sessions/thread-1/events',{headers},resolve));
+    const malformedResponse=await waitFor('Open SSE for malformed event recovery',loopbackGet(eventsUrl,headers).response);
     const circular: any = { threadId: 'thread-1', kind: 'change' }; circular.patch = circular;
     assert.doesNotThrow(() => runtime.emit('change', circular));
-    assert.equal(runtime.listenerCount('change'),1, 'Unserializable SSE must close only its connection; the shared cache listener remains');
+    assert.deepEqual(runtime.listeners('change'),sharedChangeListeners, 'Unserializable SSE must close only its connection');
     malformedResponse.destroy();
     assert.equal((await app.inject({url:'/api/sessions/thread-1/status',headers})).statusCode,200, 'HTTP remains usable after stream failures');
-    const response=await new Promise<any>(resolve=>get(address+'/api/sessions/thread-1/events?cursor=epoch:7',{headers:{...headers,'last-event-id':'epoch:9'}},resolve));
+    const response=await waitFor('Open SSE before logout',loopbackGet(eventsUrl+'?cursor=epoch:7',{...headers,'last-event-id':'epoch:9'}).response);
     assert.equal(replayCursor,'epoch:9');
     assert.equal(response.statusCode,200);
     assert.equal(response.headers['cache-control'],'no-store');
     const reader=response[Symbol.asyncIterator]();
-    assert.match(String((await reader.next()).value),/event: resync/);
-    await app.inject({method:'POST',url:'/api/auth/logout',headers});
-    while (!(await reader.next()).done) { /* drain queued heartbeat */ }
-    assert.equal(runtime.listenerCount('change'),1);
+    assert.match(String((await waitFor('Read the SSE resync event',reader.next())).value),/event: resync/);
+    const logout=await waitFor('Complete the logout request',app.inject({method:'POST',url:'/api/auth/logout',headers}));
+    assert.equal(logout.statusCode,200,logout.body);
+    await waitFor('Close SSE after logout', (async()=>{
+      while(!(await reader.next()).done){ /* drain queued heartbeat */ }
+    })());
+    assert.deepEqual(runtime.listeners('change'),sharedChangeListeners);
   } finally {
+    for(const request of requests)request.destroy();
     await app?.close(); assert.equal(dirname(dir),tmpdir()); await rm(dir,{recursive:true,force:true});
   }
 });

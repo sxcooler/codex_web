@@ -1,24 +1,37 @@
 import {api,authenticationVersion,setCsrfToken} from './api.ts';
 import {eventHeartbeatMs} from '../server/event-stream.ts';
+import {cancelFirstRead,reconcileFirstRead} from './sharedReads.ts';
 
 export const sharedStateEvent='shared-state';
 export type SharedStateChange={kind:string;value?:any};
 
 const resources=[['project-catalog-invalidated','projectCatalog'],['sessions','sessions'],['usage-invalidated','usage']] as const;
 type Resource=typeof resources[number][1];
-type Versions={instance:string}&Record<Resource,number>;
-const observed=new WeakMap<Window,{login:number;versions:Versions}>();
+type Versions={instance:string;git?:number}&Record<Resource,number>;
+const observed=new WeakMap<Window,{login:number;versions:Versions;retired:Set<string>;streamOrder:number}>();
+// An existing server can still be serving pages while the new client bundle is installed.
+export function gitServerMode(){
+  const state=observed.get(window);
+  if(!state||state.login!==authenticationVersion())return 'pending';
+  return state.versions.git===undefined?'legacy':'operations';
+}
+export function observeGitServer(listener:()=>void){
+  window.addEventListener('git-server-ready',listener);
+  return ()=>window.removeEventListener('git-server-ready',listener);
+}
+
+let nextStreamOrder=0;
 const sequence=(value:unknown):value is number=>typeof value==='number'&&Number.isSafeInteger(value)&&value>=0;
 const resumeVersions=(value:any):value is Versions=>typeof value?.instance==='string'&&resources.every(([,key])=>sequence(value[key]));
 
 export function forwardSharedState(source:EventSource,reconnect?:()=>void):()=>void {
-  const target=window,login=authenticationVersion();
+  const target=window,login=authenticationVersion(),streamOrder=++nextStreamOrder;
   let instance:string|undefined;
   let detached=false;
   let authCheck:AbortController|undefined,retry:ReturnType<typeof setTimeout>|undefined;
   const emit=(detail:SharedStateChange)=>target.dispatchEvent(new CustomEvent<SharedStateChange>(sharedStateEvent,{detail}));
-  const current=()=>{const previous=observed.get(target);return previous?.login===login?previous.versions:undefined;};
-  const active=()=>!detached&&login===authenticationVersion();
+  const current=()=>{const previous=observed.get(target);return previous?.login===login?previous:undefined;};
+  const active=()=>!detached&&login===authenticationVersion()&&(current()?.streamOrder??streamOrder)<=streamOrder;
   let deadline:ReturnType<typeof setTimeout>|undefined;
   // An open transport can stop delivering frames without notifying EventSource.
   const expectHeartbeat=()=>{
@@ -47,33 +60,52 @@ export function forwardSharedState(source:EventSource,reconnect?:()=>void):()=>v
   source.addEventListener('ping',expectHeartbeat);
   source.addEventListener('ready',expectHeartbeat);
   expectHeartbeat();
-  const listeners=['ready','usage','usage-invalidated','usage-error','sessions','project-catalog-invalidated','models','last-task-settings'].map(kind=>{
+  const listeners=['ready','usage','usage-invalidated','usage-error','sessions','project-catalog-invalidated','models','last-task-settings','git-invalidated'].map(kind=>{
     const listener=(event:Event)=>{
-      if(login!==authenticationVersion())return;
+      if(!active())return;
       let value;
       try{value=JSON.parse((event as MessageEvent).data);}catch{return;}
-      const previous=current();
+      const state=current(),previous=state?.versions;
       if(kind==='ready'){
         if(resumeVersions(value)){
           instance=value.instance;
+          const retired=state?.retired??new Set<string>();
+          if(retired.has(instance))return;
           const restarted=!!previous&&previous.instance!==instance;
-          const versions=previous&&!restarted?previous:{instance,projectCatalog:0,sessions:0,usage:0};
-          observed.set(target,{login,versions});
+          if(restarted)retired.add(previous.instance);
+          const versions:Versions=previous&&!restarted?previous:{instance,projectCatalog:0,sessions:0,usage:0};
+          observed.set(target,{login,versions,retired,streamOrder});
           if(restarted)emit({kind:'shared-state-reset'});
+          if(sequence(value.git)){
+            const missed=!restarted&&value.git>(versions.git??0);
+            versions.git=Math.max(value.git,versions.git??0);
+            if(missed)emit({kind:'git-resync'});
+          }
+          target.dispatchEvent(new Event('git-server-ready'));
           for(const [eventKind,key] of resources){
             const generation=value[key];
-            if(restarted||generation>versions[key]){
+            const invalidate=()=>emit({kind:eventKind,value:eventKind==='sessions'?{generation,revision:generation}:{generation}});
+            if(!previous){
               versions[key]=generation;
-              emit({kind:eventKind,value:eventKind==='sessions'?{generation,revision:generation}:{generation}});
+              reconcileFirstRead(key,login,instance,generation,()=>{if(login===authenticationVersion()&&current()?.versions.instance===instance)invalidate();});
+            }else if(restarted||generation>versions[key]){
+              cancelFirstRead(key,login);
+              versions[key]=generation;
+              invalidate();
             }
           }
         }
         return;
       }
       if(instance&&previous?.instance!==instance)return;
+      if(kind==='git-invalidated'&&instance&&previous&&sequence(value?.generation)){
+        if(value.generation<=(previous.git??0))return;
+        previous.git=value.generation;
+      }
       const key=resources.find(([eventKind])=>eventKind===kind)?.[1];
       if(instance&&previous&&key&&sequence(value?.generation)){
         if(value.generation<=previous[key])return;
+        cancelFirstRead(key,login);
         previous[key]=value.generation;
       }
       emit({kind,value});

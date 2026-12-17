@@ -4,9 +4,9 @@
 import '/src/web/style.css';import React from 'react';import{createRoot}from'react-dom/client';import{GitPanel}from'/src/web/GitPanel.tsx';
 const base='runs/diablo4_run_2026-09-19_160917/annotations/semantic-pilot/images',requests=[];let delayContent=false;
 const entries=[['file10.txt','file'],['folder10','directory'],['file2.txt','file'],['folder2','directory']];
-window.fetch=async input=>{const url=new URL(String(input),location.origin);requests.push(url);if(url.pathname.endsWith('/git/log'))return Response.json({repository:true,commits:[],branches:[]});if(url.pathname.endsWith('/files/entry'))return Response.json({path:url.searchParams.get('path'),type:'file'});if(url.pathname.endsWith('/files')&&!url.pathname.endsWith('/git/files'))return Response.json({files:entries.map(([name,type])=>({path:url.searchParams.get('directory')+'/'+name,type}))});if(url.pathname.endsWith('/files/content')){if(delayContent)await new Promise(r=>setTimeout(r,120));const path=url.searchParams.get('path'),padding=Array.from({length:100},(_,i)=>'paragraph '+i).join('\n\n');return Response.json({text:(path.endsWith('guide.md')?'# 文档\n\n[下一文件](next.md#目标)\n\n':path.endsWith('next.md')?'# 下一文件\n\n## 目标\n\n':'preview '+path+'\n')+padding});}return Response.json({files:[{path:'src/nested/code.ts',status:'M',added:2,deleted:1}]});};
+window.fetch=async input=>{const url=new URL(String(input),location.origin);requests.push(url);if(url.pathname.endsWith('/git/log'))return Response.json({repository:true,commits:[],branches:[]});if(url.pathname.endsWith('/files/entry'))return Response.json({path:url.searchParams.get('path'),type:'file'});if(url.pathname.endsWith('/files')&&!url.pathname.endsWith('/git/files')){const directory=url.searchParams.get('directory')??'';const ancestor=base.startsWith(directory?directory+'/':'')&&directory!==base;if(ancestor)return Response.json({files:[{path:base.split('/').slice(0,directory?directory.split('/').length+1:1).join('/'),type:'directory'}]});return Response.json({files:[base,base+'/folder2'].includes(directory)?entries.map(([name,type])=>({path:directory+'/'+name,type})):[]});}if(url.pathname.endsWith('/files/content')){if(delayContent)await new Promise(r=>setTimeout(r,120));const path=url.searchParams.get('path'),padding=Array.from({length:100},(_,i)=>'paragraph '+i).join('\n\n');return Response.json({text:(path.endsWith('guide.md')?'# 文档\n\n[下一文件](next.md#目标)\n\n':path.endsWith('next.md')?'# 下一文件\n\n## 目标\n\n':'preview '+path+'\n')+padding});}return Response.json({files:[{path:'src/nested/code.ts',status:'M',added:2,deleted:1}]});};
 const until=async(fn,message)=>{for(let i=0;i<150;i++){if(fn())return;await new Promise(r=>setTimeout(r,20))}throw Error(message)},check=(ok,message)=>{if(!ok)throw Error(message)};
-const buttons=()=>[...document.querySelectorAll('.panel-sections .file-list :is(.directory-list>button,.git-file-diff)')],button=text=>[...document.querySelectorAll('button')].find(b=>b.textContent.trim()===text);
+const buttons=(directory=base)=>[...document.querySelectorAll('.panel-sections .directory-list [role=treeitem]')].filter(node=>node.title.split('/').slice(0,-1).join('/')===directory),button=text=>[...document.querySelectorAll('button')].find(b=>b.textContent.trim()===text);
 try{
  localStorage.clear();const root=createRoot(document.querySelector('#root')),render=(projectId='files-test',openFile)=>root.render(React.createElement(GitPanel,{key:projectId,id:'files-test',projectId,tick:0,visible:true,openFile}));render('files-test',{path:base+'/file2.txt'});
  await until(()=>buttons().length===4,'文件列表未加载');
@@ -17,17 +17,16 @@ try{
  const labels=buttons().map(b=>b.querySelector('.file-name-text').getBoundingClientRect().left);
  check(Math.max(...labels)-Math.min(...labels)<1,'文件和目录名称未对齐');
  check(document.querySelector('.directory-path').textContent===base,'顶部路径丢失');
- const up=button('上一级'),panel=document.querySelector('#right-sidebar').getBoundingClientRect(),rect=up.getBoundingClientRect();
- check(rect.left>=panel.left&&rect.right<=panel.right,'长路径把上一级挤出面板');
+ const panel=document.querySelector('#right-sidebar').getBoundingClientRect();
  check(document.documentElement.scrollWidth<=innerWidth,'页面横向溢出');
  buttons()[0].click();await until(()=>requests.some(u=>u.searchParams.get('directory')===base+'/folder2'),'目录跳转未保留完整路径');
- await until(()=>buttons()[0]?.title===base+'/folder2/folder2','子目录未加载');button('上一级').click();await until(()=>buttons()[0]?.title===base+'/folder2','返回父目录失败');
+ await until(()=>buttons(base+'/folder2')[0]?.title===base+'/folder2/folder2','子目录未加载');buttons()[0].click();await until(()=>buttons(base+'/folder2').length===0,'折叠目录失败');
  buttons()[3].click();await until(()=>document.querySelector('.preview-content')?.textContent.includes(base+'/file10.txt'),'预览未使用完整路径');
- button('Git 日志').click();const change=()=>document.querySelector('.git-change-group .git-file-diff');await until(()=>change()?.title==='src/nested/code.ts','变更未加载');check(change().textContent.includes('src/nested/code.ts'),'变更的路径被错误缩短');
+ button('Git 日志').click();const change=()=>document.querySelector('.git-change-group .git-file-diff');await until(()=>change()?.title==='src/nested/code.ts','变更未加载');check(change().textContent.includes('code.ts')&&change().dataset.path==='src/nested/code.ts','变更文件名或完整路径丢失');
  button('文件').click();await until(()=>buttons().length===4,'切回文件列表失败');
  back().click();await until(()=>heading()===base+'/file2.txt','后退未返回前一文件');check(back().disabled&&!forward().disabled,'后退边界错误');
  forward().click();await until(()=>heading()===base+'/file10.txt','前进未返回后一文件');
- buttons()[0].click();await until(()=>buttons()[0]?.title===base+'/folder2/folder2','子目录未加载');buttons()[2].click();await until(()=>heading()===base+'/folder2/file2.txt','跨目录文件未打开');
+ buttons()[0].click();await until(()=>buttons(base+'/folder2')[0]?.title===base+'/folder2/folder2','子目录未加载');buttons(base+'/folder2')[2].click();await until(()=>heading()===base+'/folder2/file2.txt','跨目录文件未打开');
  back().click();await until(()=>heading()===base+'/file10.txt'&&buttons()[0]?.title===base+'/folder2','后退未恢复目录');
  buttons()[2].click();await until(()=>heading()===base+'/file2.txt','后退后新文件未打开');check(forward().disabled,'新文件未清空前进记录');
  recent().click();await until(()=>document.querySelector('.recent-files-popover')?.matches(':popover-open'),'最近文件未打开');

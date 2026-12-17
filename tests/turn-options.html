@@ -12,31 +12,50 @@ window.fetch=async path=>new Response(JSON.stringify(path.includes('/models')?{d
 const root=createRoot(document.querySelector('#root'));
 let value={},props={effectiveModel:'model-a',effectiveEffort:'high',permissions:{approvalPolicy:'never',approvalsReviewer:'user',sandbox:{type:'dangerFullAccess'}}};
 const render=()=>root.render(React.createElement(TurnOptions,{...props,value,onChange:next=>{value=next;render();}}));
-const select=label=>document.querySelector(`select[aria-label="${label}"]`);
-const selected=label=>select(label)?.selectedOptions[0]?.textContent;
-const permission=()=>document.querySelector('.permission-picker>button');
+const trigger=kind=>document.querySelector(`[data-next-turn-trigger="${kind}"]`);
+const selected=kind=>trigger(kind)?.textContent;
+const permission=()=>trigger('permission');
 const check=(value,message)=>{if(!value)throw new Error(message);};
 async function until(predicate,message){const end=Date.now()+5000;while(!predicate()){if(Date.now()>end)throw new Error(message);await new Promise(resolve=>setTimeout(resolve,20));}}
-function choose(label,value){select(label).value=value;select(label).dispatchEvent(new Event('change',{bubbles:true}));}
+async function click(selector){
+  await until(()=>document.querySelector(selector)?.checkVisibility(),'Missing '+selector);
+  document.querySelector(selector).click();
+}
 try{
- render();await until(()=>selected('模型')==='model-a'&&select('模型').options.length===4,'Current model missing');
- check(selected('推理强度')==='high','Current effort missing');
+ render();await until(()=>selected('model')?.includes('model-a')&&!trigger('effort').disabled,'Current model missing');
+ check(selected('effort')==='high','Current effort missing');
  check(permission().textContent.includes('完全访问权限'),'Confirmed permission missing');
  check(Object.keys(value).length===0,'Displaying settings must not create overrides');
  props={...props,effectiveModel:'model-b',effectiveEffort:'low'};render();
- await until(()=>selected('模型')==='model-b'&&selected('推理强度')==='low','Refresh must update current values');
+ await until(()=>selected('model')?.includes('model-b')&&selected('effort')==='low','Refresh must update current values');
  props={...props,permissions:undefined};render();await until(()=>permission().textContent.includes('恢复后确认权限'),'Unloaded permission must be explicit');
  permission().click();await until(()=>document.querySelector('[role="menu"]'),'Permission menu missing');
  check(!document.querySelector('[role="menuitemradio"][aria-checked="true"]'),'Unknown permission must not pretend to have a selection');
- [...document.querySelectorAll('[role="menuitemradio"]')].find(b=>b.textContent.includes('完全访问权限')).click();
+ await click('[data-permission="full-access"]');
+ await click('[data-cancel-access]');
+ check(Object.keys(value).length===0,'Cancelled access change must leave the draft untouched');
+ await click('[data-permission="full-access"]');
+ await click('.next-turn-confirm .danger');
  await until(()=>permission().textContent.includes('完全访问权限'),'Chosen permission hidden by unverified label');
- choose('模型','model-a');await until(()=>selected('推理强度')==='low','Changed model must use its default effort');
- choose('推理强度','high');await until(()=>value.effort==='high','Explicit effort not retained');
- check(document.querySelector('.turn-options').textContent.includes('下条消息生效'),'Override scope missing');
+ trigger('model').click();await click('[data-model="model-a"]');await click('[data-effort="low"]');
+ await until(()=>selected('effort')==='low','Selected model and effort must be committed together');
+ trigger('effort').click();await click('[data-effort="high"]');await until(()=>value.effort==='high','Explicit effort not retained');
  value={};props={effectiveModel:'unlisted-model',effectiveEffort:'xhigh'};render();
- await until(()=>selected('模型')==='unlisted-model（待核对）'&&selected('推理强度')==='xhigh（待核对）','Values outside catalog must remain visible');
+ await until(()=>selected('model')?.includes('unlisted-model')&&selected('effort')==='xhigh','Values outside catalog must remain visible');
+ check(trigger('effort').disabled,'Unknown reasoning choices must be unavailable');
  props={effectiveModel:null,effectiveEffort:null};render();
- await until(()=>selected('模型')==='沿用当前会话'&&selected('推理强度')==='沿用当前会话','Missing values must not be presented as known defaults');
+ await until(()=>selected('model')?.includes('沿用当前会话')&&selected('effort')==='强度未提供','Missing values must not be presented as known defaults');
+ let alternate;
+ props={...props,additional:{entries:[{agentId:'acp',id:'model-a',label:'model-a',agentLabel:'Fixture ACP'}],actions:[],
+   choose:item=>{alternate=item.agentId;}}};render();
+ trigger('model').click();
+ await until(()=>{
+   const rows=[...document.querySelectorAll('[data-model="model-a"]')];
+   return rows.length===2&&rows.every(row=>row.textContent.includes(' · '));
+ },
+   'A model name shared by two agents must show each provider');
+ await click('[data-agent="acp"][data-model="model-a"]');
+ check(alternate==='acp'&&!value.model,'Same model ID must use the chosen provider');
  document.querySelector('#result').textContent='PASS: 当前模型 / 推理强度 / 权限 / 刷新 / 手动覆盖 / 未知状态';
 }catch(error){document.querySelector('#result').textContent='FAIL: '+error.message;console.error(error);}
 </script></html>

@@ -1,3 +1,4 @@
+import {nativeAgent} from './fixtures/native-agent.ts';
 import {test,expect} from '@playwright/test';
 import {eventHeartbeatMs} from '../src/server/event-stream.ts';
 
@@ -20,6 +21,7 @@ test('old subagent notification links show an explanation without opening a conv
   await page.route('**/api/**',async route=>{
     const path=new URL(route.request().url()).pathname;requests.push(path);let data:any={};
     if(path==='/api/auth/session')data={authenticated,csrfToken:'test'};
+    else if(path==='/api/agents')data={agents:[nativeAgent]};
     else if(path==='/api/projects')data={projects:[]};
     else if(path==='/api/sessions')data={data:[{id:'parent',name:'主会话'}],nextCursor:null};
     else if(path==='/api/sessions/child')return route.fulfill({status:404,json:{code:'RUNTIME_SUBAGENT_THREAD',error:'子 Agent 会话不单独展示，请返回主会话。'}});

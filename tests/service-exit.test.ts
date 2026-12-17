@@ -18,7 +18,8 @@ async function fixture(body=''){
  await copyFile(new URL('../scripts/managed-instance.ts',import.meta.url),join(root,'scripts/managed-instance.ts'));
  await copyFile(new URL('../scripts/windows/background-host.ps1',import.meta.url),join(root,'scripts/windows/background-host.ps1'));
  await copyFile(new URL('../src/server/lifecycle.ts',import.meta.url),join(root,'src/server/lifecycle.ts'));
- await writeFile(join(root,'src/server/main.ts'),`import {createServer} from 'node:http'; export async function startServer(diagnosticsEnabled=false){${body} const app=createServer((req,res)=>res.end(String(diagnosticsEnabled))); await new Promise(resolve=>app.listen(0,'127.0.0.1',resolve)); return {server:app,prepareRestart:async()=>{},close:async()=>{app.closeAllConnections();await new Promise(resolve=>app.close(resolve));${body==='/*close-failure*/'?"throw Error('close sentinel');":''}}};}`);
+ await copyFile(new URL('../src/server/maintenance.ts',import.meta.url),join(root,'src/server/maintenance.ts'));
+ await writeFile(join(root,'src/server/main.ts'),`import {createServer} from 'node:http';import {Maintenance} from './maintenance.ts'; export async function startServer(diagnosticsEnabled=false){${body} const app=createServer((req,res)=>res.end(String(diagnosticsEnabled))); await new Promise(resolve=>app.listen(0,'127.0.0.1',resolve)); return {server:app,maintenance:new Maintenance(),close:async()=>{app.closeAllConnections();await new Promise(resolve=>app.close(resolve));${body==='/*close-failure*/'?"throw Error('close sentinel');":''}}};}`);
  const probe=createServer();await new Promise<void>(resolve=>probe.listen(0,'127.0.0.1',resolve));const port=(probe.address() as any).port;await new Promise<void>(resolve=>probe.close(()=>resolve()));
  await writeFile(join(root,'.local/web/config.json'),JSON.stringify({port,origin:`http://localhost:${port}`,workRoot:root}));
  return root;
@@ -31,9 +32,20 @@ function run(root:string,...args:string[]){
  const done=new Promise<number|null>(resolve=>child.once('close',resolve));return {child,done,stderr:()=>stderr};
 }
 
+async function fixtureNativeExit(root:string,code:string) {
+ await writeFile(join(root,'src/server/main.ts'),`import {existsSync,writeFileSync} from 'node:fs';import {Maintenance} from './maintenance.ts';
+export async function startServer(){
+  const maintenance=new Maintenance({
+    inspectRestart(){throw Object.assign(Error('Native activity unavailable'),{code:'${code}',inspection:{issues:[{stage:'thread/loaded/list',message:'App-server closed'}]}});},
+    prepareMaintenanceAfterNativeExit(){writeFileSync(new URL('../../fenced',import.meta.url),'yes');},
+  });
+  maintenance.register(()=>existsSync(new URL('../../busy',import.meta.url))?[{source:'antigravity',operationId:'fixture',kind:'input'}]:[]);
+  return {maintenance,async close(){}};
+}`);
+}
+
 test('idle recovery requires owned native exit evidence, a missing process and the local admission fence',{timeout:20_000},async()=>{
- const root=await fixture();
- await writeFile(join(root,'src/server/main.ts'),`import {existsSync,writeFileSync} from 'node:fs';export async function startServer(){return {prepareRestart(){throw Object.assign(Error('Native activity unavailable'),{code:'RUNTIME_UNAVAILABLE',inspection:{issues:[{stage:'thread/loaded/list',message:'App-server closed'}]}});},prepareUpdate(){if(existsSync(new URL('../../busy',import.meta.url)))throw Object.assign(Error('busy'),{code:'RUNTIME_THREAD_BUSY'});writeFileSync(new URL('../../fenced',import.meta.url),'yes');},async close(){}};}`);
+ const root=await fixture();await fixtureNativeExit(root,'RUNTIME_UNAVAILABLE');
  const worker=run(root,'--diagnostics');
  const control=()=>new Promise<{code:number|null;output:string}>(resolve=>{
   const child=spawn(process.execPath,[join(root,'scripts/server-control.ts'),'--stop-if-idle'],{cwd:root,windowsHide:true});let output='';
@@ -48,15 +60,14 @@ test('idle recovery requires owned native exit evidence, a missing process and t
   await writeFile(path,JSON.stringify({...exit,expected:false})+'\n');assert.notEqual((await control()).code,0,'an unexpected exit cannot authorize recovery');
   await writeFile(path,JSON.stringify(exit)+'\n'+JSON.stringify({event:'native_start',pid:state.pid,nativePid:process.pid})+'\n');assert.notEqual((await control()).code,0,'a later native instance invalidates exit evidence');
   await writeFile(path,JSON.stringify(exit)+'\n');await writeFile(join(root,'busy'),'task');
-  const busy=await control();assert.notEqual(busy.code,0);assert.match(busy.output,/busy/);assert.equal(worker.child.exitCode,null,'an active task preserves the worker');
+  const busy=await control();assert.notEqual(busy.code,0);assert.match(busy.output,/活动任务/);assert.equal(worker.child.exitCode,null,'an active task preserves the worker');
   await rm(join(root,'busy'));const recovered=await control();assert.equal(recovered.code,0,recovered.output);
   assert.equal(await readFile(join(root,'fenced'),'utf8'),'yes');assert.equal(await worker.done,0);
  }finally{await cleanup(root,worker.child);}
 });
 
 for(const code of ['RUNTIME_UNAVAILABLE','RUNTIME_THREAD_BUSY'])for(const rotated of [false,true])test(`idle recovery accepts only fresh empty diagnostics for stale shutdown failure state (${code}, rotated=${rotated})`,{timeout:15_000},async()=>{
- const root=await fixture();
- await writeFile(join(root,'src/server/main.ts'),`export async function startServer(){return {prepareRestart(){throw Object.assign(Error('Native activity unavailable'),{code:'${code}',inspection:{issues:[{stage:'thread/loaded/list',message:'App-server closed'}]}});},prepareUpdate(){throw Object.assign(Error('stale local state'),{code:'RUNTIME_THREAD_BUSY'});},async close(){}};}`);
+ const root=await fixture();await fixtureNativeExit(root,code);
  const worker=run(root,'--diagnostics');
  const control=()=>new Promise<{code:number|null;output:string}>(resolve=>{
   const child=spawn(process.execPath,[join(root,'scripts/server-control.ts'),'--stop-if-idle'],{cwd:root,windowsHide:true});let output='';child.stdout.on('data',v=>output+=v);child.stderr.on('data',v=>output+=v);child.once('close',code=>resolve({code,output}));
@@ -85,15 +96,45 @@ function stopCommand(root:string,args:string|string[],env=process.env){
  return new Promise<{code:number|null;output:string}>((resolve,reject)=>{child.once('error',reject);child.once('close',code=>resolve({code,output}));});
 }
 
+test('the current stop client leaves a legacy worker without a Web-wide maintenance guard running',async ()=>{
+ const root=await fixture(),record=join(root,'.local/web/server-control.json');
+ const state={root,pid:process.pid,token:'a'.repeat(64),port:0,origin:'http://localhost',diagnosticsEnabled:true,maintenanceProtocol:undefined as unknown};
+ let posts=0;
+ const legacy=createHttpServer((req,res)=>{
+  if(req.method==='POST'){posts++;res.writeHead(409).end(JSON.stringify({error:'fixture refused admitted stop'}));return;}
+  res.end(JSON.stringify(state));
+ });
+ try{
+  await new Promise<void>(resolve=>legacy.listen(0,'127.0.0.1',resolve));
+  state.port=(legacy.address() as {port:number}).port;
+  for(const version of [undefined,0,1,10,'10',1.5,null]){
+   state.maintenanceProtocol=version;
+   await writeFile(record,JSON.stringify(state));
+   for(const flag of ['--stop','--stop-if-idle']){
+    const result=await stopCommand(root,flag);
+    assert.notEqual(result.code,0);
+    assert.match(result.output,version===1||version===10?/fixture refused admitted stop/:/does not support the current maintenance guard/);
+   }
+  }
+  assert.equal(posts,4,'only supported protocol versions reach the worker guard');
+  state.maintenanceProtocol=1;
+  await writeFile(record,JSON.stringify({...state,maintenanceProtocol:10}));
+  assert.match((await stopCommand(root,'--stop')).output,/Cannot verify managed server identity/);
+  assert.equal(posts,4,'a different capability in the receipt is an instance mismatch');
+ }finally{await new Promise<void>(resolve=>legacy.close(()=>resolve()));await cleanup(root);}
+});
+
 for(const replaceBeforeStop of [true,false])test('idle recovery reports replacement '+(replaceBeforeStop?'before':'after')+' the original receives the final stop',{timeout:10_000},async()=>{
- const root=await fixture(),record=join(root,'.local/web/server-control.json');let statuses=0,originalStops=0,replacementPosts=0;
- const original:any={token:'a'.repeat(64),pid:process.pid,root:join(root,'/'),origin:'http://localhost',diagnosticsEnabled:true},replacement:any={...original,token:'b'.repeat(64)};
+ const root=await fixture(),record=join(root,'.local/web/server-control.json');let originalStops=0,replacementPosts=0;
+ const original:any={token:'a'.repeat(64),pid:process.pid,root:join(root,'/'),origin:'http://localhost',diagnosticsEnabled:true,maintenanceProtocol:1},replacement:any={...original,token:'b'.repeat(64)};
  const next=createHttpServer((req,res)=>{if(req.method==='POST')replacementPosts++;res.end(JSON.stringify(replacement));});
  await new Promise<void>(resolve=>next.listen(0,'127.0.0.1',resolve));replacement.port=(next.address() as any).port;
  const old=createHttpServer((req,res)=>{
-  if(req.url==='/stop-idle'){res.writeHead(409).end(JSON.stringify({code:'RUNTIME_UNAVAILABLE',error:'Native activity unavailable | thread/loaded/list | App-server closed'}));return;}
-  if(req.url==='/status'&&++statuses===2&&replaceBeforeStop)writeFileSync(record,JSON.stringify(replacement));
-  if(req.url==='/stop'){originalStops++;if(!replaceBeforeStop)writeFileSync(record,JSON.stringify(replacement));}
+  if(req.url==='/stop-idle'){
+   if(replaceBeforeStop)writeFileSync(record,JSON.stringify(replacement));
+   res.writeHead(409).end(JSON.stringify({code:'RUNTIME_UNAVAILABLE',error:'Native activity unavailable | thread/loaded/list | App-server closed'}));return;
+  }
+  if(req.url==='/stop-idle-recover'){originalStops++;if(!replaceBeforeStop)writeFileSync(record,JSON.stringify(replacement));}
   res.end(JSON.stringify(original));
  });
  await new Promise<void>(resolve=>old.listen(0,'127.0.0.1',resolve));original.port=(old.address() as any).port;
@@ -130,7 +171,7 @@ test('managed stop distinguishes missing records, an unreachable live owner and 
 
 test('managed stop waits for the original Web process even when its control record disappears',{timeout:30_000},async()=>{
  const root=await fixture(),file=join(root,'.local/web/server-control.json');let stops=0;
- const state={root:join(root,'/'),pid:process.pid,token:'a'.repeat(64),port:0,origin:'http://localhost'};
+ const state={root:join(root,'/'),pid:process.pid,token:'a'.repeat(64),port:0,origin:'http://localhost',maintenanceProtocol:1};
  const endpoint=createHttpServer((req,res)=>{
   if(req.method==='POST'&&req.url==='/stop'){stops++;unlinkSync(file);}
   res.end(JSON.stringify(state));
@@ -195,7 +236,7 @@ test('ordinary, idle and scoped stop reject a replacement after the restart prec
 
 test('private force restart passes only the authenticated confirmed scope to the owned runtime',{timeout:10_000},async()=>{
  const root=await fixture();
- await writeFile(join(root,'src/server/main.ts'),`export async function startServer(){return {async prepareRestart(scope){if(scope?.epoch!=='approved'||scope.sessions?.[0]?.turnId!=='approved-turn')throw Error('scope changed');},async close(){}};}`);
+ await writeFile(join(root,'src/server/main.ts'),`export async function startServer(){return {maintenance:{async beginMaintenance(scope){if(scope?.epoch!=='approved'||scope.sessions?.[0]?.turnId!=='approved-turn')throw Error('scope changed');}},async close(){}};}`);
  const worker=run(root);
  try{
   const state=await ready(root),url='http://127.0.0.1:'+state.port,headers={Authorization:'Bearer '+state.token,'Content-Type':'application/json',Connection:'close'};
@@ -208,7 +249,7 @@ test('private force restart passes only the authenticated confirmed scope to the
 });
 test('authorized forced shutdown continues after its control client disconnects during preparation',{timeout:10_000},async()=>{
  const root=await fixture();
- await writeFile(join(root,'src/server/main.ts'),`import {writeFile,readFile} from 'node:fs/promises';import {setTimeout as delay} from 'node:timers/promises';export async function startServer(){return {async prepareRestart(){await writeFile('preparing','yes');while(!await readFile('finish-prepare').catch(()=>null))await delay(10);},async close(){}};}`);
+ await writeFile(join(root,'src/server/main.ts'),`import {writeFile,readFile} from 'node:fs/promises';import {setTimeout as delay} from 'node:timers/promises';export async function startServer(){return {maintenance:{async beginMaintenance(){await writeFile('preparing','yes');while(!await readFile('finish-prepare').catch(()=>null))await delay(10);}},async close(){}};}`);
  const worker=run(root);let client:ReturnType<typeof connect>|undefined;
  try{
   const state=await ready(root),body=JSON.stringify({epoch:'approved',sessions:[]});
@@ -228,7 +269,12 @@ async function ready(root:string){
  throw Error('Fixture did not become ready');
 }
 async function stop(state:any){return fetch(`http://127.0.0.1:${state.port}/stop`,{method:'POST',headers:{Authorization:`Bearer ${state.token}`,Connection:'close'}});}
-async function cleanup(root:string,child?:ReturnType<typeof spawn>){if(child&&child.exitCode===null&&child.signalCode===null){child.kill();await new Promise(resolve=>child.once('close',resolve));}await rm(root,{recursive:true,force:true});}
+async function cleanup(root:string,child?:ReturnType<typeof spawn>){
+ if(child&&child.exitCode===null&&child.signalCode===null){
+  const closed=new Promise(resolve=>child.once('close',resolve));child.kill('SIGKILL');await closed;
+ }
+ await rm(root,{recursive:true,force:true});
+}
 
 for(const diagnostics of [false,true])test(`worker records authenticated normal shutdown with diagnostics ${diagnostics}`,{timeout:10_000},async()=>{
  const root=await fixture(),worker=run(root,...(diagnostics?['--diagnostics']:[]));
@@ -325,11 +371,10 @@ test('worker signal shutdown is idempotent and records signal reason',{timeout:1
 for(const mode of ['normal','startup-failure','close-failure','listen-close-failure'])test(`direct server entry records ${mode} without diagnostics`,{timeout:10_000},async()=>{
  const root=await fixture();
  try{
-  await mkdir(join(root,'src/codex'),{recursive:true});
+  await mkdir(join(root,'src/adapters/codex'),{recursive:true});
   await copyFile(new URL('../src/server/main.ts',import.meta.url),join(root,'src/server/main.ts'));
-  await writeFile(join(root,'src/server/app.ts'),`import {createServer} from 'node:http';export async function buildServer(){${mode==='startup-failure'?"throw Error('direct startup sentinel');":''}const server=createServer((req,res)=>res.end('fixture'));return {addHook(){},decorate(){},async listen(options){${mode==='listen-close-failure'?"throw Error('listen original sentinel');":''}await new Promise(resolve=>server.listen(options.port,options.host,resolve));setTimeout(()=>process.emit('SIGTERM'),60);},async close(){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));${mode.includes('close-failure')?"throw Error('direct close sentinel');":''}}};}`);
-  await writeFile(join(root,'src/codex/runtime.ts'),`export class Runtime{diagnosticState(){return {};}}`);
-  await writeFile(join(root,'src/codex/executable.ts'),`export const resolveCodexExecutable=()=>process.execPath,assertCodexVersion=()=>{},codexUpgradeMessage='fixture';`);
+  await writeFile(join(root,'src/server/app.ts'),`import {createServer} from 'node:http';import {Maintenance} from './maintenance.ts';export async function buildServer(){${mode==='startup-failure'?"throw Error('direct startup sentinel');":''}const server=createServer((req,res)=>res.end('fixture'));return {addHook(){},maintenance:new Maintenance(),async listen(options){${mode==='listen-close-failure'?"throw Error('listen original sentinel');":''}await new Promise(resolve=>server.listen(options.port,options.host,resolve));setTimeout(()=>process.emit('SIGTERM'),60);},async close(){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));${mode.includes('close-failure')?"throw Error('direct close sentinel');":''}}};}`);
+  await writeFile(join(root,'src/adapters/codex/registration.ts'),`export const openCodexAdapter=()=>({reason:'fixture has no CLI'});`);
   await writeFile(join(root,'src/projects.ts'),`export class Projects{}`);
   await writeFile(join(root,'src/server/diagnostics.ts'),`export class Diagnostics{close(){}record(){}attach(){}}`);
   await writeFile(join(root,'src/server/restart.ts'),`export const webRestart=()=>undefined;`);
@@ -352,11 +397,10 @@ test('controller startup failure is recorded before throwing close cleanup repla
 test('managed real server signal close failure completes controller finally-cleanup before exit',{timeout:10_000},async()=>{
  const root=await fixture();let worker:ReturnType<typeof run>|undefined;
  try{
-  await mkdir(join(root,'src/codex'),{recursive:true});
+  await mkdir(join(root,'src/adapters/codex'),{recursive:true});
   await copyFile(new URL('../src/server/main.ts',import.meta.url),join(root,'src/server/main.ts'));
-  await writeFile(join(root,'src/server/app.ts'),`import {createServer} from 'node:http';export async function buildServer(){const server=createServer((req,res)=>res.end('fixture'));let closing;return {addHook(){},decorate(){},async listen(options){await new Promise(resolve=>server.listen(options.port,options.host,resolve));setTimeout(()=>process.emit('SIGTERM'),100);},close(){return closing??=(async()=>{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));throw Error('managed signal close sentinel');})();}};}`);
-  await writeFile(join(root,'src/codex/runtime.ts'),`export class Runtime{diagnosticState(){return {};}}`);
-  await writeFile(join(root,'src/codex/executable.ts'),`export const resolveCodexExecutable=()=>process.execPath,assertCodexVersion=()=>{},codexUpgradeMessage='fixture';`);
+  await writeFile(join(root,'src/server/app.ts'),`import {createServer} from 'node:http';import {Maintenance} from './maintenance.ts';export async function buildServer(){const server=createServer((req,res)=>res.end('fixture'));let closing;return {addHook(){},maintenance:new Maintenance(),async listen(options){await new Promise(resolve=>server.listen(options.port,options.host,resolve));setTimeout(()=>process.emit('SIGTERM'),100);},close(){return closing??=(async()=>{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));throw Error('managed signal close sentinel');})();}};}`);
+  await writeFile(join(root,'src/adapters/codex/registration.ts'),`export const openCodexAdapter=()=>({reason:'fixture has no CLI'});`);
   await writeFile(join(root,'src/projects.ts'),`export class Projects{}`);
   await writeFile(join(root,'src/server/diagnostics.ts'),`export class Diagnostics{close(){}record(){}attach(){}}`);
   await writeFile(join(root,'src/server/restart.ts'),`export const webRestart=()=>undefined;`);

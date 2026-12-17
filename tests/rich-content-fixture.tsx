@@ -12,4 +12,13 @@ const audioBytes=new Uint8Array(46),audioView=new DataView(audioBytes.buffer);fo
 const audio=btoa(String.fromCharCode(...audioBytes));
 function Fixture(){const draftMode=new URL(location.href).searchParams.get('draftMode'),[draft,setDraft]=useState(draftMode==='reject'?'Existing fixture draft':''),[opened,setOpened]=useState('');return <><RichMessage threadId="fixture" itemId="rich-1" text={source} streaming resolveUrl={url=>chatFileUrl('fixture','C:/fixture',url)} onLink={url=>{setOpened(url);return true;}} onDraft={draftMode==='unavailable'?undefined:text=>{if(draftMode!=='reject')setDraft(text);}}/><label>Reviewable draft<textarea aria-label="Reviewable draft" value={draft} onChange={event=>setDraft(event.target.value)}/></label><output aria-label="Opened file">{opened}</output><section className="fixture-tools"><h2>Tool content</h2><ToolContent threadId="fixture" turnId="turn-1" item={{type:'mcpToolCall',mcpAppUi:{resourceUri:'ui://fixture/widget'},result:{content:[{type:'text',text:'Tool text stays literal: '+marker},{type:'audio',mimeType:'audio/wav',data:audio},{type:'audio',mimeType:'text/html',data:'bad'},{type:'resource_link',uri:'https://example.invalid/private',name:'Unresolved resource'},{type:'resource',resource:{uri:'internal-resource',mimeType:'text/plain',text:'Embedded resource text'}},{type:'image',data:'missing'}],structuredContent:{ok:true,count:3}}}}/></section></>;}
 const codeExamples=[':::writing{title="Sample code container"}','~~~text',':::',marker,'~~~',':::','','> ~~~text','> :codex-file-citation{path="/work/example.txt" purpose="source"}','> ~~~','','- ```text','  :codex-file-citation{path="/work/list-example.txt" purpose="source"}','  ```'].join('\n');
-createRoot(document.querySelector('#root')!).render(<LocaleProvider initial={{locale,preference:locale,persisted:true}}>{new URL(location.href).searchParams.has('fenceCases')?<section className="fixture-code-regressions"><h1>Literal code examples</h1><RichMessage threadId="fixture" itemId="code-regressions" text={codeExamples}/></section>:<Fixture/>}</LocaleProvider>);
+function StreamFocusFixture(){
+ const [tail,setTail]=useState('Streaming text'),[opened,setOpened]=useState('');
+ return <section onKeyDown={event=>{if(event.key==='F2')setTail('Appended streaming text');}}>
+  <RichMessage itemId="stream-focus" text={'[Open fixture file](https://example.invalid/file)\n\n'+tail} streaming
+   onLink={()=>{setOpened(tail);return true;}}/>
+  <output aria-label="Opened file">{opened}</output>
+ </section>;
+}
+const query=new URL(location.href).searchParams;
+createRoot(document.querySelector('#root')!).render(<LocaleProvider initial={{locale,preference:locale,persisted:true}}>{query.has('fenceCases')?<section className="fixture-code-regressions"><h1>Literal code examples</h1><RichMessage threadId="fixture" itemId="code-regressions" text={codeExamples}/></section>:query.has('streamFocus')?<StreamFocusFixture/>:<Fixture/>}</LocaleProvider>);

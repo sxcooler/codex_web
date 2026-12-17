@@ -1,17 +1,18 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
-import { access, lstat, mkdir, readdir, realpath, open, rename, rmdir, unlink } from 'node:fs/promises';
+import { access, lstat, mkdir, readdir, realpath, open, rename, rmdir, unlink, type FileHandle } from 'node:fs/promises';
 import { constants, type BigIntStats, type Dirent } from 'node:fs';
 import { basename, dirname, join, isAbsolute, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import sharp from 'sharp';
+import {gitEnvironment} from './server/git/context.ts';
 
 const run = promisify(execFile);
 export const pathKey = (path: string, platform: string = process.platform) => platform === 'win32' ? path.toLowerCase() : path;
 const fold = pathKey;
-const sensitivePath = (path: string) => /(?:^|\/)\.git(?:\/|$)/i.test(path) || /(?:^|\/)\.env(?:\.|\/|$)/i.test(path) || /(?:^|\/)(?:credentials?|secrets?)(?:\.|\/|$)/i.test(path) || /(?:^|\/)\.codex-uploads(?:\/|$)/i.test(path)
-  || /(?:^|\/)\.codex-web-save-[a-f0-9-]{36}\.tmp(?:\/|$)/i.test(path);
+export const sensitivePath = (path: string) => /(?:^|\/)\.git(?:\/|$)/i.test(path) || /(?:^|\/)\.env(?:\.|\/|$)/i.test(path) || /(?:^|\/)(?:credentials?|secrets?)(?:\.|\/|$)/i.test(path) || /(?:^|\/)\.codex-uploads(?:\/|$)/i.test(path)
+  || /(?:^|\/)\.codex-web-(?:save|resolve)-[a-f0-9-]{36}\.tmp(?:\/|$)/i.test(path);
 const MAX_VIEW_BYTES = 1024 * 1024;
 const MAX_VIEW_LINES = 20_000;
 export const FILE_SAVE_BODY_LIMIT = 6 * MAX_VIEW_BYTES + 4096;
@@ -20,6 +21,20 @@ const imagePath = (path: string) => /\.(png|jpe?g|webp|gif|avif|svg)$/i.test(pat
 const HISTORY_PAGE_SIZE = 100;
 export type Project = { id: string; name: string; path: string };
 export type GitRepository = { path: string; name: string; kind: 'main'|'submodule'|'nested'; available: boolean; reason?: string };
+type GitStatusEntry={path:string;index:string;worktree:string;originalPath?:string};
+export const gitUnmerged=({index,worktree}:GitStatusEntry)=>/^(DD|AU|UD|UA|DU|AA|UU)$/.test(index+worktree);
+const hiddenChange=({path,originalPath}:GitStatusEntry)=>sensitivePath(path)||!!originalPath&&sensitivePath(originalPath);
+export function parseGitStatus(raw:string){
+  const parts=raw.split('\0'),entries:GitStatusEntry[]=[];
+  for(let i=0;i<parts.length;i++){
+    const part=parts[i];if(!part)continue;
+    const entry:GitStatusEntry={index:part[0],worktree:part[1],path:part.slice(3)};
+    if(/[RC]/.test(part.slice(0,2)))entry.originalPath=parts[++i];
+    if(!entry.path||part[2]!==' '||(/[RC]/.test(part.slice(0,2))&&!entry.originalPath))throw problem('Invalid Git file status',409);
+    entries.push(entry);
+  }
+  return entries;
+}
 const inside = (root: string, path: string) => { const rel=relative(root,path);return rel!== '..'&&!rel.startsWith('..'+sep)&&!isAbsolute(rel); };
 function parsePatch(path: string, patch: string, extra: Record<string, unknown> = {}) {
   const binary=/Binary files |GIT binary patch/.test(patch); const hunks:any[]=[]; let h:any;
@@ -67,10 +82,20 @@ const statEntry = (path: string) => lstat(path, { bigint: true }).catch((error: 
   throw error;
 });
 const readFlags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+async function readSnapshotBytes(handle: FileHandle, size: number) {
+  const bytes = Buffer.allocUnsafe(size + 1);
+  let length = 0;
+  while (length < bytes.length) {
+    const { bytesRead } = await handle.read(bytes, length, bytes.length - length, length);
+    if (!bytesRead) break;
+    length += bytesRead;
+  }
+  return bytes.subarray(0, length);
+}
 const textControls = /[\x00-\x08\x0b\x0e-\x1f\x7f]/;
 const checkTextLines = (text: string) => { if (text.split('\n').length > MAX_VIEW_LINES) throw fileTooLarge(); };
 
-function editableText(bytes: Buffer) {
+export function editableText(bytes: Buffer) {
   const encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? 'utf-16le'
     : bytes[0] === 0xfe && bytes[1] === 0xff ? 'utf-16be' : 'utf-8';
   const bomLength = encoding !== 'utf-8' ? 2 : bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;
@@ -126,8 +151,9 @@ function fetchProcess(cwd:string,args:string[],env:NodeJS.ProcessEnv,timeout:num
 
 async function gitBytes(cwd: string, args: string[], timeout = 30_000, maxBuffer = 2 * 1024 * 1024, killTree = false): Promise<Buffer> {
   try {
-    const env = { ...process.env, GIT_CEILING_DIRECTORIES: dirname(cwd), GIT_TERMINAL_PROMPT:'0', GCM_INTERACTIVE:'never', GIT_OPTIONAL_LOCKS:'0', GIT_SSH_COMMAND:'ssh -o BatchMode=yes -o StrictHostKeyChecking=yes' };
-    for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE']) delete env[key];
+    const env:NodeJS.ProcessEnv = { ...gitEnvironment(), GIT_CEILING_DIRECTORIES: dirname(cwd), GIT_TERMINAL_PROMPT:'0', GCM_INTERACTIVE:'never', GIT_OPTIONAL_LOCKS:'0', GIT_SSH_COMMAND:'ssh -o BatchMode=yes -o StrictHostKeyChecking=yes' };
+    // Preserve opt-in local Trace2 diagnostics on the existing read path only.
+    if(!killTree&&process.env.GIT_TRACE2_EVENT)env.GIT_TRACE2_EVENT=process.env.GIT_TRACE2_EVENT;
     const command=['-c','core.fsmonitor=false',...args];
     if(killTree)return await fetchProcess(cwd,command,{...env,GIT_ASKPASS:'',SSH_ASKPASS:'',SSH_ASKPASS_REQUIRE:'never'},timeout,maxBuffer);
     return (await run('git',command,{cwd,env,windowsHide:true,timeout,maxBuffer,encoding:'buffer'})).stdout;
@@ -138,7 +164,7 @@ async function gitBytes(cwd: string, args: string[], timeout = 30_000, maxBuffer
   }
 }
 
-async function git(cwd: string, args: string[], timeout = 30_000, maxBuffer = 2 * 1024 * 1024, killTree = false) {
+export async function git(cwd: string, args: string[], timeout = 30_000, maxBuffer = 2 * 1024 * 1024, killTree = false) {
   return (await gitBytes(cwd, args, timeout, maxBuffer, killTree)).toString('utf8');
 }
 
@@ -216,7 +242,7 @@ export class Projects {
     if(!project.isRepository)return {skipped:'not-repository',remotes:[]};
     let pending=this.#fetches.get(key);
     if(!pending){
-      pending=this.#fetchRemotes(project.path);this.#fetches.set(key,pending);
+      pending=this.withGitWrite(id,project,()=>this.fetchGitLocked(project.path));this.#fetches.set(key,pending);
       const expire=()=>{setTimeout(()=>{if(this.#fetches.get(key)===pending)this.#fetches.delete(key);},10_000).unref();};
       void pending.then(expire,expire);
     }
@@ -270,11 +296,16 @@ export class Projects {
       let mainCommon:string|undefined;
       if(repository)mainCommon=(await this.#gitMetadata(project.path,project.path))?.commonDir;
       const metadata=await this.#gitMetadata(project.path,path,mainCommon);
-      if(!metadata){if(repository)throw problem('Directory is not a repository root',409);return {...project,repository,path,isRepository:false,identity:''};}
+      if(!metadata){if(repository)throw problem('Directory is not a repository root',409);return {...project,repository,path,isRepository:false,identity:'',gitDir:'',commonDir:''};}
       const remaining=deadline-Date.now();if(remaining<=0)throw problem('Repository scan timed out',504);
-      const top=(await git(path,['rev-parse','--show-toplevel'],Math.min(5000,remaining))).trim();
+      const [top,gitDir,commonDir]=(await git(path,['rev-parse','--show-toplevel','--absolute-git-dir','--git-common-dir'],Math.min(5000,remaining))).trimEnd().split(/\r?\n/);
+      if(!gitDir||!commonDir||fold(resolve(path,gitDir))!==fold(metadata.gitDir)||fold(resolve(path,commonDir))!==fold(metadata.commonDir))throw problem('Git metadata changed',409);
       if(fold(await realpath(top))!==fold(path))throw problem('Directory is not a repository root',409);
-      return {...project,repository,path,isRepository:true,identity:createHash('sha256').update(fold(path)+'\0'+fold(metadata.gitDir)).digest('hex')};
+      const directories=await Promise.all([path,metadata.gitDir,metadata.commonDir].map(async dir=>{
+        const info=await lstat(dir,{bigint:true});
+        return [fold(dir),String(info.dev),String(info.ino),String(info.birthtimeNs)];
+      }));
+      return {...project,...metadata,repository,path,isRepository:true,identity:createHash('sha256').update(JSON.stringify(directories)).digest('hex')};
     }catch(error:any){if(error.code==='PROJECT_ERROR')throw error;throw problem('Repository is unavailable or its Git metadata is invalid',409);}
   }
 
@@ -324,13 +355,14 @@ export class Projects {
     return {repositories:[...repositories.values()].sort((a,b)=>a.path===''?-1:b.path===''?1:a.path.localeCompare(b.path)),complete};
   }
 
-  async #fetchRemotes(path: string) {
+  async fetchGitLocked(path: string,remote?:string) {
     const remotes:{name:string;status:'updated'|'failed'|'timeout';error?:string}[]=[];
     const deadline=Date.now()+60_000;
     if(!(await git(path,['rev-parse','--is-inside-work-tree'],5000).catch(()=>'')).trim())return {skipped:'not-repository',remotes};
     const names=(await git(path,['remote'],5000)).split('\n').filter(Boolean);
     if(!names.length)return {skipped:'no-remotes',remotes};
-    for(const name of names){
+    if(remote!==undefined&&!names.includes(remote))throw problem('Remote changed',409);
+    for(const name of remote===undefined?names:[remote]){
       const remaining=deadline-Date.now();
       if(remaining<=0){remotes.push({name,status:'timeout',error:'获取超时，保留本地记录。'});continue;}
       try {
@@ -352,32 +384,36 @@ export class Projects {
     return {remotes};
   }
 
+  async gitLocation(id:string,repository:string){return this.#repository(await this.resolve(id),repository);}
+
+  async withGitWrite<T>(id:string,location:{gitDir:string;commonDir:string},mutate:()=>Promise<T>):Promise<T>{
+    // File mutations use the same outer queue. Distinct worktrees can share references.
+    return this.#mutateFiles(id,()=>this.#mutateFiles('common:'+fold(location.commonDir),
+      ()=>this.#mutateFiles('worktree:'+fold(location.gitDir),mutate)));
+  }
+
   async #gitWorktree(id:string,repository:string) {
-    const project=await this.#repository(await this.resolve(id),repository);
+    const project=await this.gitLocation(id,repository);
     if(!project.isRepository)throw problem('Directory is not a repository root',409);
     return project;
   }
 
   async gitStatus(id: string) {
     const project = await this.#gitWorktree(id,'');
-    return {project:{id:project.id,name:project.name,path:project.path},entries:await this.#gitStatusAt(project.path)};
+    return {project:{id:project.id,name:project.name,path:project.path},entries:(await this.#gitStatusAt(project.path)).filter(entry=>!hiddenChange(entry))};
+  }
+
+  async gitRoot(id: string) {
+    return (await this.#gitWorktree(id,'')).path;
   }
 
   async #gitStatusAt(path:string) {
-    const parts = (await git(path, ['status', '--porcelain=v1', '-z', '--untracked-files=all'])).split('\0');
-    const entries: { path: string; index: string; worktree: string; originalPath?: string }[] = [];
-    for (let i = 0; i < parts.length; i++) {
-      const part = parts[i];
-      if (!part) continue;
-      const entry = { index: part[0], worktree: part[1], path: part.slice(3), originalPath: undefined as string | undefined };
-      if (/[RC]/.test(part.slice(0, 2))) entry.originalPath = parts[++i];
-      entries.push(entry);
-    }
-    return entries;
+    return parseGitStatus(await git(path,['status','--porcelain=v1','-z','--untracked-files=all','--renames']));
   }
 
   async gitDiff(id: string, staged = false, repository = '') {
     const project = await this.#gitWorktree(id,repository);
+    if((await this.#gitStatusAt(project.path)).some(hiddenChange))throw problem('Use a visible file preview for this repository',403);
     const text = await git(project.path, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', ...(staged ? ['--cached'] : []), '--']);
     return { text, staged, untrackedIncluded: false };
   }
@@ -572,18 +608,12 @@ export class Projects {
     try {
       const opened = await handle.stat({ bigint: true });
       if (!opened.isFile() || opened.nlink !== 1n || !sameFile(info, opened)) throw fileConflict();
-      const buffer = Buffer.allocUnsafe(Number(opened.size) + 1);
-      let length = 0;
-      while (length < buffer.length) {
-        const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
-        if (!bytesRead) break;
-        length += bytesRead;
-      }
+      const bytes = await readSnapshotBytes(handle, Number(opened.size));
       const after = await handle.stat({ bigint: true });
       await this.#recheckWriteLocation(location);
       const current = await this.#writableEntry(location);
-      if (!current || !sameFile(opened, after) || !sameFile(after, current) || BigInt(length) !== after.size) throw fileConflict();
-      const bytes = buffer.subarray(0, length), version = fileVersion(bytes);
+      if (!current || !sameFile(opened, after) || !sameFile(after, current) || BigInt(bytes.length) !== after.size) throw fileConflict();
+      const version = fileVersion(bytes);
       if (expectedVersion && version !== expectedVersion) throw fileConflict();
       return { ...editableText(bytes), version, info: current };
     } finally { await handle.close(); }
@@ -630,22 +660,33 @@ export class Projects {
 
       const temporary = join(location.parent, '.codex-web-save-' + randomUUID() + '.tmp');
       const handle = await open(temporary, 'wx', 0o600);
-      let tempInfo: BigIntStats | undefined, replaced = false;
+      let tempInfo: BigIntStats | undefined, writerClosed = false, replaced = false;
       try {
         tempInfo = await handle.stat({ bigint: true });
         await handle.writeFile(bytes);
         await handle.chmod(Number(before.info.mode & 0o777n));
         await handle.sync();
-        const writtenTemp = await handle.stat({ bigint: true });
+        await handle.close();
+        writerClosed = true;
+        await this.#recheckWriteLocation(location);
+        const staged = await statEntry(temporary);
+        if (!staged?.isFile() || staged.nlink !== 1n || !sameEntry(staged, tempInfo) || staged.size !== BigInt(bytes.length)) throw unsafeFilePath();
+        const verification = await open(temporary, readFlags);
+        try {
+          const opened = await verification.stat({ bigint: true });
+          if (!opened.isFile() || opened.nlink !== 1n || !sameFile(staged, opened)
+            || !(await readSnapshotBytes(verification, bytes.length)).equals(bytes)) throw unsafeFilePath();
+        } finally { await verification.close(); }
         const current = await this.#editSnapshot(location, version).catch(error => { if (noEntry(error)) throw fileConflict(); throw error; });
         const currentTemp = await statEntry(temporary);
         if (!sameFile(before.info, current.info)) throw fileConflict();
-        if (!currentTemp?.isFile() || currentTemp.nlink !== 1n || !sameFile(currentTemp, writtenTemp)) throw unsafeFilePath();
+        if (!currentTemp?.isFile() || currentTemp.nlink !== 1n || !sameFile(currentTemp, staged)) throw unsafeFilePath();
         // The version is rechecked before rename; Node has no atomic filesystem compare-and-swap.
         await rename(temporary, location.target).catch(error => { if (noEntry(error)) throw fileConflict(); throw error; });
         replaced = true;
         return { path: location.rel, version: savedVersion };
       } finally {
+        if (!writerClosed) await handle.close().catch(() => {});
         if (!replaced && tempInfo) {
           try {
             await this.#recheckWriteLocation(location);
@@ -653,7 +694,6 @@ export class Projects {
             if (current?.isFile() && sameEntry(current, tempInfo)) await unlink(temporary);
           } catch { /* Leave a path whose identity can no longer be established untouched. */ }
         }
-        await handle.close().catch(() => {});
       }
     });
   }
@@ -677,7 +717,13 @@ export class Projects {
       await this.#recheckWriteLocation(location);
       const info = await this.#writableEntry(location);
       if (!info) throw problem('File not found', 404);
-      if (await statEntry(destination.target)) throw fileExists();
+      const existing = await statEntry(destination.target);
+      if (existing) {
+        const actualName = basename(await realpath(location.target));
+        const entries = await readdir(location.parent);
+        if (!sameEntry(existing, info) || actualName.toLowerCase() !== name.toLowerCase()
+          || !entries.includes(actualName) || entries.includes(name)) throw fileExists();
+      }
       await rename(location.target, destination.target);
       return { path: destination.rel, type: info.isDirectory() ? 'directory' : 'file' };
     });
@@ -708,16 +754,33 @@ export class Projects {
   }
 
   async gitFiles(id: string, staged = false, repository = '') {
-    const project=await this.#gitWorktree(id,repository),entries=await this.#gitStatusAt(project.path),files=[];
-    const changed=entries.map(entry=>{const selected=staged?entry.index:entry.worktree;return {...entry,status:entry.index==='?'?(staged?'unchanged':'untracked'):selected.trim()?selected:'unchanged'};}).filter(entry=>entry.status!=='unchanged'&&!this.#sensitiveHistoryPath(entry.path)&&(!entry.originalPath||!this.#sensitiveHistoryPath(entry.originalPath)));
-    const stats=changed.some(entry=>entry.status!=='untracked')?parseNumstat((await git(project.path,['diff','--numstat','-z','-M','--no-ext-diff','--no-textconv','--no-color',...(staged?['--cached']:[]),'--'])).split('\0')):new Map();
+    const {path}=await this.#gitWorktree(id,repository),entries=await this.#gitStatusAt(path);
+    return {files:await this.#gitFileGroup(id,path,repository,entries,staged),revision:await this.#revision(path)};
+  }
+
+  async gitFileGroups(id:string,repository='') {
+    const {path}=await this.#gitWorktree(id,repository),head=await this.#revision(path);
+    const entries=await this.#gitStatusAt(path);
+    const [worktree,staged]=await Promise.all([
+      this.#gitFileGroup(id,path,repository,entries,false),
+      this.#gitFileGroup(id,path,repository,entries,true),
+    ]);
+    const count=new Set([...worktree,...staged].map(file=>file.path)).size;
+    // HEAD can move while the two groups' diff stats are being read.
+    return {worktree,staged,count,revision:head===await this.#revision(path)?head:null};
+  }
+
+  async #gitFileGroup(id:string,root:string,repository:string,entries:GitStatusEntry[],staged:boolean) {
+    const files=[];
+    const changed=entries.filter(entry=>!gitUnmerged(entry)&&!hiddenChange(entry)).map(entry=>{const selected=staged?entry.index:entry.worktree;return {...entry,status:entry.index==='?'?(staged?'unchanged':'untracked'):selected.trim()?selected:'unchanged'};}).filter(entry=>entry.status!=='unchanged');
+    const stats=changed.some(entry=>entry.status!=='untracked')?parseNumstat((await git(root,['diff','--numstat','-z','-M','--no-ext-diff','--no-textconv','--no-color',...(staged?['--cached']:[]),'--'])).split('\0')):new Map();
     for (const entry of changed) {
       const {status,path}=entry;
       // Git reports untracked embedded repositories as slash-terminated directory entries.
       if (status === 'untracked' && path.endsWith('/')) continue;
       let added=0, deleted=0, binary=false;
       if (status === 'untracked') {
-        const target=await this.#changedFileTarget(id,project.path,repository,path).catch((error:any)=>{
+        const target=await this.#changedFileTarget(id,root,repository,path).catch((error:any)=>{
           if(error.code==='PROJECT_ERROR'&&[400,403,404].includes(error.statusCode))return null;
           throw error;
         });
@@ -726,7 +789,7 @@ export class Projects {
       else {const stat=stats.get(path);if(stat){({added,deleted,binary}=stat);}}
       files.push({path, ...(entry.originalPath?{oldPath:entry.originalPath}:{}), status: status === 'R' ? 'renamed' : status, added, deleted, binary});
     }
-    return { files, revision: await this.#revision(project.path) };
+    return files;
   }
 
   async gitPatch(id: string, path: string, staged = false, repository = '') {
@@ -737,6 +800,7 @@ export class Projects {
   async #gitPatchAt(id:string,root:string,repository:string,rel:string,staged:boolean) {
     await this.#safeGitPath(root,rel);
     const entry=(await this.#gitStatusAt(root)).find(e=>e.path===rel);
+    if(entry&&(hiddenChange(entry)||gitUnmerged(entry)))throw problem('Path is unavailable in ordinary changes',409);
     const untracked=!staged&&entry?.index==='?';
     if (untracked) {
       const target=await this.#changedFileTarget(id,root,repository,rel);const info=await lstat(target);if(info.size>MAX_PATCH_BYTES)throw problem('Patch exceeds 5 MiB',413);const bytes=await this.#readBounded(target,MAX_PATCH_BYTES);if(bytes.subarray(0,8192).includes(0))return '';let text:string;try{text=new TextDecoder('utf-8',{fatal:true}).decode(bytes);}catch{return '';}const finalNewline=text.endsWith('\n');const lines=text.split('\n');if(finalNewline)lines.pop();const body=lines.map(line=>`+${line}`).join('\n');return `diff --git a/${rel} b/${rel}\nnew file mode 100644\n--- /dev/null\n+++ b/${rel}\n@@ -0,0 +1,${lines.length} @@\n${body}${finalNewline?'\n':'\n\\ No newline at end of file\n'}`;
@@ -751,6 +815,7 @@ export class Projects {
     if (imagePath(rel)) {
       const entries=await this.#gitStatusAt(project.path);
       const entry = entries.find(item => item.path === rel), code = entry && (staged ? entry.index : entry.worktree);
+      if(entry&&(hiddenChange(entry)||gitUnmerged(entry)))throw problem('Path is unavailable in ordinary changes',409);
       if (!entry || !code?.trim() || (staged && code === '?')) throw problem('Path is not a changed file');
       const head = await this.#revision(project.path);
       const oldPath = /[RC]/.test(code) && entry.originalPath ? this.#historyPath(entry.originalPath) : rel;
@@ -779,9 +844,10 @@ export class Projects {
   async gitLog(id:string,ref='HEAD',cursor?:string,repository='') {
     const {path,identity,isRepository}=await this.#repository(await this.resolve(id),repository);
     if(!isRepository)return {repository:false,commits:[],branches:[],nextCursor:null};
+    const revision=await this.#revision(path);
     let tips:string[]; let skip=0;
     if(cursor){try{if(typeof cursor!=='string'||cursor.length>4096)throw new Error();const value=JSON.parse(inflateRawSync(Buffer.from(cursor,'base64url'),{maxOutputLength:64*1024}).toString());if(Object.keys(value).sort().join(',')!=='order,ref,repository,skip,tips'||value.repository!==identity||value.order!=='committer-date-v1'||value.ref!==ref||!Array.isArray(value.tips)||value.tips.length>512||!value.tips.every((tip:any)=>/^[0-9a-f]{40,64}$/i.test(tip))||!Number.isSafeInteger(value.skip)||value.skip<1)throw new Error();({tips,skip}=value);}catch{throw problem('Invalid history cursor; refresh the history');}}
-    else if(ref==='HEAD') { const head=(await git(path,['rev-parse','--verify','HEAD^{commit}']).catch(()=>'')).trim(); tips=head?[head]:[]; }
+    else if(ref==='HEAD') tips=revision?[revision]:[];
     else if(ref==='all') { tips=[...new Set((await git(path,['for-each-ref','--format=%(objectname)','refs/heads','refs/remotes','refs/tags'])).split(/\s+/).filter(Boolean))]; }
     else { if(!/^refs\/(?:heads|tags|remotes)\//.test(ref)||/[\x00-\x1f]/.test(ref))throw problem('Invalid Git ref');await git(path,['check-ref-format',ref]).catch(()=>{throw problem('Invalid Git ref')});const tip=(await git(path,['rev-parse','--verify',ref+'^{commit}']).catch(()=>'')).trim();if(!tip)throw problem('Git ref not found',404);tips=[tip]; }
     if(tips.length>512)throw problem('分支过多，请选择具体分支',409);
@@ -794,7 +860,7 @@ export class Projects {
     const raw=selected.length?await git(path,['log','--no-walk=unsorted','--format=%H%x00%P%x00%s%x00%an%x00%cI%x00',...selected.map(item=>item.id)]):'';
     const fields=raw.split('\0'); const commits:any[]=[];
     for(let i=0;i+4<fields.length;i+=5){const commitId=fields[i].replace(/^\s+/,'');if(!commitId)continue;commits.push({id:commitId,parents:fields[i+1].trim().split(/\s+/).filter(Boolean),subject:fields[i+2],author:fields[i+3],date:fields[i+4],refs:refs.get(commitId)??[]});}
-    const nextCursor=more?deflateRawSync(JSON.stringify({order:'committer-date-v1',ref,tips,skip:skip+HISTORY_PAGE_SIZE,repository:identity})).toString('base64url'):null;if(nextCursor&&nextCursor.length>4096)throw problem('分支过多，请选择具体分支',409);return {repository:true,commits,branches,nextCursor};
+    const nextCursor=more?deflateRawSync(JSON.stringify({order:'committer-date-v1',ref,tips,skip:skip+HISTORY_PAGE_SIZE,repository:identity})).toString('base64url'):null;if(nextCursor&&nextCursor.length>4096)throw problem('分支过多，请选择具体分支',409);return {repository:true,commits,branches,nextCursor,revision};
   }
 
   async #commitInfo(projectPath:string,value:string,withRefs=true) {

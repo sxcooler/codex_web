@@ -12,6 +12,7 @@ window.EventSource=class extends EventTarget{constructor(){super();state.stream=
 window.fetch=async(path,options={})=>{
  state.calls.push(String(path));
  if(path==='/api/auth/session')return response({authenticated:true,csrfToken:'test'});
+ if(path==='/api/agents')return response({agents:[{id:'codex',label:'Codex',view:'native',available:true}]});
  if(path==='/api/account/usage')return response({accountId:null});
  if(path==='/api/projects')return response({projects:[{id:'demo',name:'demo-workspace',path:'C:/demo/demo-workspace'},{id:'linux',name:'demo-linux',path:'/work/demo-linux'}],workRoot:'C:/demo'});
  if(path==='/api/project-catalog')return response({state:'ready',projects:[{id:'native-demo',name:'demo-workspace',roots:[{path:'C:/demo/demo-workspace',workspaceId:'demo',available:true}]}],workspaces:[{workspaceId:'demo',nativeProjectId:'native-demo',status:'synced'}]});

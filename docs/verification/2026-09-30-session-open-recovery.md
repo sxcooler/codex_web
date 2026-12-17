@@ -50,13 +50,13 @@
 
 旧 `tests/session-toolbar.browser.mjs` 首次首屏超时，重跑在第 58 行读取已消失的 `.composer-compact.textContent` 失败。通过 Vite 加载未修改的 HEAD 版 `SessionView.tsx` 后复现相同失败，未把这个旧脚本报告为通过，也未扩大修复范围。
 
-本机证据（`.local` 不随 Git 提交）：[浏览器结果](../../.local/session-open-browser-final.log)、[完整 Node 结果](../../.local/session-open-node-final.log)、[相关 Node 结果](../../.local/session-open-related.log)、[构建结果](../../.local/session-open-build.log)、[旧脚本基线失败](../../.local/session-open-toolbar-baseline.log)。
+本机证据（`.local` 不随 Git 提交）：浏览器结果（未随源码发布）、完整 Node 结果（未随源码发布）、相关 Node 结果（未随源码发布）、构建结果（未随源码发布）、旧脚本基线失败（未随源码发布）。
 
-[桌面恢复后](../../.local/session-open-1440-recovered.png) · [窄屏恢复后](../../.local/session-open-390-recovered.png)。截图显示原消息仍在历史中，插话恢复可用；浏览器断言确认只提交过一次原消息。
+桌面恢复后（未随源码发布） · 窄屏恢复后（未随源码发布）。截图显示原消息仍在历史中，插话恢复可用；浏览器断言确认只提交过一次原消息。
 
 ## 运行页面更新与验收边界
 
-将验证构建的新 assets 复制到 `dist/assets`，保留旧 assets 供已打开页面按需加载；最后替换入口 HTML。经配置的 HTTPS 入口读取，HTML 与脚本均为 200 且内容与构建文件一致，[静态部署核验](../../.local/session-open-deployment.json)记录脚本校验值。管理记录中的后端 PID 前后均为 30892，未执行后端重启；浏览器刷新后加载新前端。
+将验证构建的新 assets 复制到 `dist/assets`，保留旧 assets 供已打开页面按需加载；最后替换入口 HTML。经配置的 HTTPS 入口读取，HTML 与脚本均为 200 且内容与构建文件一致，静态部署核验（未随源码发布）记录脚本校验值。管理记录中的后端 PID 前后均为 30892，未执行后端重启；浏览器刷新后加载新前端。
 
 首次用 localhost 核验得到 Host 防护的 403，部署脚本已自动恢复旧入口，随后改用配置的 HTTPS 地址重新核验成功。未修改地址白名单或降低访问限制。
 
@@ -87,6 +87,6 @@
 
 后端定向用例 9 个通过（含原发送刷新用例）：两种终态缓存来源 × 三个恢复入口、读取期间完成通知、所有权/歧义/其他错误边界。恢复后实际调用 fixture 的 `turn/steer`，断言原生 turnStarts=1、resumes=0、interrupts=0、unsubscribes=0。相关 Runtime/历史/同步用例在补充边界测试前共 123 个通过；`npx tsc --noEmit` 通过。
 
-完整 `npm test -- --test-timeout=90000`：280 通过、5 按条件跳过、0 失败。另补断言确认恢复后继续接收该轮次的文本增量，9 个定向用例复验通过。[完整后端回归](../../.local/session-open-backend-node.log) · [后端定向回归](../../.local/session-open-backend-focused.log)。
+完整 `npm test -- --test-timeout=90000`：280 通过、5 按条件跳过、0 失败。另补断言确认恢复后继续接收该轮次的文本增量，9 个定向用例复验通过。完整后端回归（未随源码发布） · 后端定向回归（未随源码发布）。
 
 **部署状态：未激活后端补丁，现场验收仍未完成。** 原生状态库复核最新轮次仍为 inProgress，故未执行重启；此前只发布了静态前端，不代表 Node 后端模块更新。待所有活动任务结束后，按仓库要求使用 `scripts/windows/restart-server.ps1 -RequireIdle` 安排安全重启；必须读取结果文件确认 success，再验收会话恢复和子 Agent 通知过滤。

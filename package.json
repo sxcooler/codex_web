@@ -1,15 +1,21 @@
 {
   "name": "codex-remote-web",
-  "version": "0.1.11",
+  "version": "0.2.0",
   "license": "MIT",
   "private": true,
   "type": "module",
+  "gitMinimumVersions": {
+    "write": "2.30.0",
+    "push": "2.31.0",
+    "rebase": "2.45.0"
+  },
   "engines": {
     "node": ">=24.20.0"
   },
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "build": "npm run typecheck:server && tsc --noEmit && vite build",
+    "typecheck:server": "tsc -p tsconfig.server.json",
     "start": "node --report-exclude-env --report-exclude-network src/server/main.ts",
     "auth:setup": "node scripts/setup-auth.ts",
     "tailscale:setup": "node scripts/tailscale.ts --interactive",
@@ -35,15 +41,18 @@
     "@codemirror/view": "6.44.2",
     "@fastify/busboy": "^3.2.2",
     "@streamdown/code": "1.1.1",
-    "@streamdown/mermaid": "1.0.2",
     "codemirror": "6.0.2",
     "fast-xml-parser": "^5.11.1",
     "fastify": "5.12.3",
+    "lucide-react": "0.563.0",
+    "mermaid": "11.17.2",
     "react": "19.2.8",
     "react-dom": "19.2.8",
+    "semver": "7.8.5",
     "sharp": "^0.35.4",
     "streamdown": "2.6.0",
-    "web-push": "^3.6.7"
+    "web-push": "^3.6.7",
+    "yaml": "2.9.1"
   },
   "devDependencies": {
     "@playwright/test": "^1.63.0",

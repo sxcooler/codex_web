@@ -98,7 +98,9 @@ test('changing the list filter cancels a stuck old request without displaying it
   await expect(page.locator('[aria-label="刷新最近会话"]')).toBeEnabled();
   const before=state.reads;state.hold=true;await publishSessions(page);
   await expect.poll(()=>state.reads).toBeGreaterThan(before);
-  state.hold=false;await page.locator('.show-hidden input').check();
+  state.hold=false;
+  await page.getByRole('button',{name:'筛选会话',exact:true}).click();
+  await page.getByRole('checkbox',{name:'显示已隐藏会话',exact:true}).check();
   await expect.poll(()=>failed.some(url=>new URL(url).pathname==='/api/sessions')).toBe(true);
   await expect(page.locator('[aria-label="刷新最近会话"]')).toBeEnabled();state.finish();
   await expect(page.locator('.app-notifications [role="alert"]')).toHaveCount(0);expect(state.posted).toBe(0);

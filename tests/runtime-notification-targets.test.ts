@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {Runtime} from '../src/codex/runtime.ts';
+import {nativeNotificationCurrent,Runtime} from '../src/codex/runtime.ts';
 
 function fixture(t:any){
  const runtime=new Runtime({executable:process.execPath,cwd:process.cwd()}),internal=runtime as any,events:any[]=[];
@@ -18,6 +18,15 @@ test('failed and legacy completion targets retain turn identity without inventin
  const {internal,events}=fixture(t);
  for(const [id,status] of [['legacy','completed'],['failure','failed']])internal.onNotification({method:'turn/completed',params:{threadId:'thread',turn:{id,status,items:[{id:'legacy-item',type:'agentMessage',phase:null,text:'legacy'}]}}});
  assert.deepEqual(events,[{threadId:'thread',eventKey:'turn:legacy',kind:'complete',turnId:'legacy'},{threadId:'thread',eventKey:'turn:failure',kind:'failed',turnId:'failure'}]);
+});
+test('cancelled turns do not claim completion and an observed native notice expires with its account revision',t=>{
+ const {internal,events}=fixture(t);
+ internal.onNotification({method:'turn/completed',params:{threadId:'thread',turn:{id:'stopped',status:'interrupted',items:[]}}});
+ assert.deepEqual(events,[]);
+ internal.onNotification({method:'turn/completed',params:{threadId:'thread',turn:{id:'done',status:'completed',items:[]}}});
+ assert.equal(nativeNotificationCurrent(events[0]),true);
+ internal.onNotification({method:'account/updated',params:{authMode:'chatgpt',planType:'free'}});
+ assert.equal(nativeNotificationCurrent(events[0]),false);
 });
 test('approval and input use browser pending request identifiers, including numeric native RPC identifiers',t=>{
  const {internal,events}=fixture(t);internal.server={respondError(){throw Error('unexpected error response');}};

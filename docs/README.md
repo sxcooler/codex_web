@@ -8,10 +8,13 @@
 
 - [源码运行与私网部署](guides/deployment.md)：配置、Windows/Linux 差异、HTTPS、备份和故障处理。
 - [Windows / Linux x64 便携包](guides/portable.md)：安装选择、启动、打包与独立产物验证；[双平台验收](verification/2026-09-13-portable.md)。
-- [会话操作](guides/sessions.md)：打开、继续、中止、释放与失败恢复。
+- [工作台](guides/sessions.md#跨项目查看进度) · [在同一会话切换 Agent](guides/sessions.md#在同一个链接里换-agent) · [Antigravity 权限](guides/sessions.md#antigravity-的会话权限)
 - [公开发布](guides/publishing.md)：干净源码、新仓库与隐私审查范围。
 
 ## 当前设计
+
+- [Git 工作面板](superpowers/reports/2026-12-18-release-020.md#文件与-git)已支持暂存、提交、分支同步和冲突恢复。交互式变基和标签管理仍在设计中。
+- [界面样式规范](design/ui-style-guide.md)记录面板间距、滚动容器、键盘焦点和设置页用色。[会话操作](guides/sessions.md) · [文件预览与编辑](superpowers/specs/2026-11-28-git-log-and-file-editor-design.md)
 
 - [已完成轮次误报中止](design/2026-11-01-turn-completion-reconciliation.md)：纠正旧历史与迟到终态覆盖、核对重试及并发快照，保留真实中止和乱序保护；[实施计划](superpowers/plans/2026-11-01-turn-completion-reconciliation.md)与[验收报告](superpowers/reports/2026-11-01-turn-completion-reconciliation.md)。隔离验收完成，尚未部署。
 - [原生扩展与富内容](design/2026-10-28-extensions-and-rich-content.arch.md)：插件、应用、MCP 目录及富内容交互的设计与实施记录。
@@ -80,3 +83,4 @@
 
 - [0.1.10 发布验收](verification/2026-11-02-release-0110.md)
 - [0.1.11 发布记录与升级说明](superpowers/reports/2026-11-29-release-0111.md)
+- [0.2.0 工作台、Antigravity 与完整包迁移](superpowers/reports/2026-12-18-release-020.md)

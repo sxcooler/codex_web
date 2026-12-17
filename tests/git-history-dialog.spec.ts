@@ -33,6 +33,26 @@ test('file opens directly in one dialog and closes to its trigger',async({page})
  await setup(page);const trigger=await openFirst(page);await expect(modal(page)).toHaveCount(1);await expect(modal(page).locator('.diff-line').first()).toContainText('src/first.ts');
  const close=modal(page).getByRole('button',{name:'关闭预览',exact:true});await expect(close).toBeFocused();await page.keyboard.press('Escape');await expect(modal(page)).toHaveCount(0);await expect(trigger).toBeFocused();await expect(page.locator('.preview-shell:visible')).toHaveCount(0);
 });
+test('commit tree expands large compressed folders by default and restores keyboard focus',async({page},info)=>{
+ await page.setViewportSize({width:390,height:900});
+ const files=Array.from({length:25},(_,i)=>({path:`src/deep/module/file-${i}.ts`,added:2,deleted:1,status:'modified'}));
+ await setup(page,{files,locale:'en'});await page.locator('.git-commit').first().click();
+ const tree=page.locator('.commit-files-section').getByRole('tree'),folder=tree.getByRole('treeitem',{name:'src/deep/module',exact:true});
+ await expect(folder).toHaveAttribute('aria-expanded','true');await expect(tree.getByRole('treeitem')).toHaveCount(26);
+ await folder.press('ArrowLeft');await expect(folder).toHaveAttribute('aria-expanded','false');await expect(tree.getByRole('treeitem')).toHaveCount(1);
+ await folder.press('ArrowRight');await expect(folder).toHaveAttribute('aria-expanded','true');
+ await page.keyboard.press('ArrowRight');
+ const first=tree.locator('[data-path="src/deep/module/file-0.ts"]'),last=tree.locator('[data-path="src/deep/module/file-24.ts"]');
+ await expect(first).toBeFocused();await expect(first).toHaveAttribute('aria-level','2');
+ await page.keyboard.press('End');await expect(last).toBeFocused();
+ await page.keyboard.press('Home');await expect(folder).toBeFocused();
+ await page.keyboard.press('ArrowDown');await expect(first).toBeFocused();
+ await page.screenshot({path:info.outputPath('commit-file-tree-narrow.png')});
+ await page.keyboard.press('Enter');await expect(modal(page).locator('.diff-line').first()).toContainText(files[0].path);
+ await page.keyboard.press('Escape');await expect(first).toBeFocused();
+ await page.keyboard.press('ArrowLeft');await expect(folder).toBeFocused();
+ await page.keyboard.press('ArrowLeft');await expect(folder).toHaveAttribute('aria-expanded','false');
+});
 test('same file reopens from cache without rebuilding content',async({page})=>{
  const {reads,writes,errors}=await setup(page);const trigger=await openFirst(page);await expect(modal(page).locator('.diff-line').first()).toBeVisible();
  const area=modal(page).locator('.preview-content');await area.evaluate(node=>{(window as any).previewNode=node.firstElementChild;node.scrollTop=160;});const before=reads.length;

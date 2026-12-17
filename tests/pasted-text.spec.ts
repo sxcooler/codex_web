@@ -116,6 +116,59 @@ for(const width of [1440,390])for(const locale of ['zh-CN','en'])test(`clipboard
   expect(errors.filter(error=>!error.includes('400'))).toEqual([]);
 });
 
+for(const [width,locale] of [[1440,'zh-CN'],[390,'en']] as const)test(`an unknown attachment delivery keeps its quota notice through history review at ${width}px`,async({page},info)=>{
+  await openApp(page,width,locale);await expanded(page);
+  await page.locator('.attachments input[type=file]').setInputFiles({name:'note.txt',mimeType:'text/plain',buffer:Buffer.from('draft')});
+  await expect(page.locator('.attachments li')).toContainText(locale==='en'?'Ready':'就绪');
+  await page.evaluate(()=>{
+    const original=window.fetch;
+    window.fetch=async(path,options)=>{
+      if(!String(path).endsWith('/messages'))return original(path,options);
+      const state=(window as any).testState;
+      (state.messages??=[]).push(JSON.parse(String(options?.body)));
+      return Response.json({code:'RUNTIME_RESULT_UNKNOWN',error:'Delivery unconfirmed'},{status:504});
+    };
+  });
+  await page.locator('.composer .primary').click();
+  const row=page.locator('.outgoing-message'),quota=locale==='en'?/storage quota/:/仍计入配额/;
+  await expect(row).toContainText(quota);
+  await row.getByRole('button',{name:locale==='en'?/History checked/:/已核对历史/}).press('Enter');
+  await expect(row).toContainText(quota);await expect(row).not.toContainText(locale==='en'?'Send failed':'发送失败');
+  await expect(row.getByRole('button',{name:locale==='en'?'Edit again':'重新编辑'})).toBeFocused();
+  await page.screenshot({path:info.outputPath('attachment-unconfirmed.png')});
+  await row.getByRole('button',{name:locale==='en'?'Edit again':'重新编辑'}).click();
+  const attachment=page.locator('.attachments li');
+  await expect(attachment).toContainText('note.txt');
+  await expect(attachment).toContainText(locale==='en'?'Delivery unconfirmed':'投递未确认');
+  await page.locator('#message').fill('Edited draft');
+  await expect(page.locator('.composer .primary')).toBeDisabled();
+  await page.locator('#message').press('Control+Enter');
+  expect(await page.evaluate(()=>(window as any).testState.messages.length)).toBe(1);
+});
+
+for(const [width,locale] of [[390,'zh-CN'],[1440,'en']] as const)test(`an unknown new task retains its attachment notice when the draft changes at ${width}px`,async({page},info)=>{
+  await openApp(page,width,locale);await home(page);
+  await page.locator('.attachments input[type=file]').setInputFiles({name:'new-note.txt',mimeType:'text/plain',buffer:Buffer.from('new task')});
+  await expect(page.locator('.attachments li')).toContainText(locale==='en'?'Ready':'就绪');
+  await page.evaluate(()=>{
+    const original=window.fetch;
+    window.fetch=async(path,options)=>{
+      if(String(path)!=='/api/sessions'||options?.method!=='POST')return original(path,options);
+      const state=(window as any).testState;
+      state.newTaskPosts=(state.newTaskPosts??0)+1;
+      return Response.json({code:'RUNTIME_RESULT_UNKNOWN',error:'Delivery unconfirmed'},{status:504});
+    };
+  });
+  await page.locator('.home button.primary').click();
+  const notice=page.locator('.home .notice').filter({hasText:locale==='en'?/storage quota/:/仍计入配额/});
+  await expect(notice).toBeVisible();
+  await page.getByRole('button',{name:remove}).click();
+  await notice.getByRole('button',{name:locale==='en'?'History checked. Allow editing again':'已核对历史，允许重新编辑'}).press('Enter');
+  await expect(page.locator('.home textarea')).toBeFocused();await expect(notice).toBeVisible();
+  expect(await page.evaluate(()=>(window as any).testState.newTaskPosts)).toBe(1);
+  await page.screenshot({path:info.outputPath('new-task-attachment-unconfirmed.png')});
+});
+
 for(const width of [1440,390])for(const locale of ['zh-CN','en'])test(`video attachments stay in the draft through mixed failures ${width}px ${locale}`,async({page},info)=>{
   const errors=await openApp(page,width,locale);
   const chinese=locale==='zh-CN';
@@ -295,6 +348,71 @@ test('only the main textarea converts text and a clipboard image takes precedenc
   await expect.poll(async()=>(await uploads(page)).length).toBe(1);
   expect((await uploads(page))[0]).toMatchObject({name:'clipboard.png',type:'image/png'});
   await expect(page.getByRole('button',{name:previews})).toHaveCount(0);
+});
+
+test('mobile keyboard insertion keeps the full attachment and selected draft',async({page})=>{
+  await openApp(page,390);await home(page);
+  const task=page.locator('.home textarea'),original='移动端🙂\n'.repeat(3100)+'原文结尾';
+  await selectDraft(task);
+  await page.keyboard.insertText(original);
+  await expect.poll(async()=>(await uploads(page)).map(file=>file.text===original)).toEqual([true]);
+  await checkDraft(task,'旧草稿 old draft');
+});
+
+test('system paste with an empty event recovers long text once',async({page})=>{
+  await openApp(page,390);await expanded(page);
+  const input=page.locator('#message'),original='长文本'.repeat(5000)+'末尾';
+  await selectDraft(input);
+  await page.evaluate(text=>{
+    Object.defineProperty(navigator,'clipboard',{configurable:true,value:{readText:async()=>text}});
+  },original);
+  await paste(input,'');
+  await expect.poll(async()=>(await uploads(page)).map(file=>file.text===original)).toEqual([true]);
+  await checkDraft(input,'旧草稿 old draft');
+});
+
+test('an input-only IME preserves the complete DOM insertion including overlapping text',async({page})=>{
+  await openApp(page,390);await expanded(page);
+  const input=page.locator('#message'),original='稿 o'+'末尾不能丢🙂'.repeat(3000)+'END';
+  await selectDraft(input);
+  await input.evaluate((node,text)=>{
+    const field=node as HTMLTextAreaElement;
+    field.dispatchEvent(new Event('selectionchange'));
+    field.setRangeText(text,field.selectionStart,field.selectionEnd,'end');
+    field.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertReplacementText'}));
+  },original);
+  await expect.poll(async()=>(await uploads(page)).map(file=>file.text===original)).toEqual([true]);
+  await checkDraft(input,'旧草稿 old draft');
+});
+
+test('an unreadable system clipboard gives feedback and keeps the draft',async({page})=>{
+  await openApp(page,390);await expanded(page);
+  const input=page.locator('#message');await selectDraft(input);
+  await page.evaluate(()=>{
+    Object.defineProperty(navigator,'clipboard',{configurable:true,value:{readText:async()=>{throw new DOMException('Denied','NotAllowedError');}}});
+  });
+  await paste(input,'');
+  await expect(page.getByRole('alert').filter({hasText:'未能读取剪贴板文本'}).first()).toBeVisible();
+  await checkDraft(input,'旧草稿 old draft');expect(await uploads(page)).toHaveLength(0);
+});
+
+test('native input wins over a delayed clipboard read and short edits respect the draft limit',async({page})=>{
+  await openApp(page,390);await expanded(page);
+  const input=page.locator('#message'),original='🙂'.repeat(6500)+'END';
+  await input.focus();
+  await page.evaluate(()=>{
+    Object.defineProperty(navigator,'clipboard',{configurable:true,value:{
+      readText:()=>new Promise(resolve=>{(window as any).resolvePaste=resolve;})
+    }});
+  });
+  await paste(input,'');
+  await page.keyboard.insertText(original);
+  await page.evaluate(async text=>{(window as any).resolvePaste(text);await new Promise(resolve=>setTimeout(resolve,20));},original);
+  expect((await uploads(page)).map(file=>file.text===original)).toEqual([true]);
+  for(let i=0;i<3;i++)await page.keyboard.insertText('中'.repeat(4000));
+  await page.keyboard.insertText('x');
+  await expect(input).toHaveValue('中'.repeat(12000));
+  expect(await uploads(page)).toHaveLength(1);
 });
 
 test('busy composer cannot upload a pasted file',async({page})=>{

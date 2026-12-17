@@ -11,7 +11,14 @@ export type ManagedInstance = {
   origin: string;
   diagnosticsEnabled?: boolean;
   updateLaunchId?: string;
+  maintenanceProtocol?: number;
+  restartAttemptId?: string;
 };
+
+export function supportsMaintenance(state: Pick<ManagedInstance,'maintenanceProtocol'>): boolean {
+  const version=state.maintenanceProtocol;
+  return typeof version==='number'&&Number.isSafeInteger(version)&&version>=1;
+}
 
 export async function readManagedInstance(root: string): Promise<ManagedInstance | null> {
   let content: string;
@@ -26,6 +33,7 @@ export async function readManagedInstance(root: string): Promise<ManagedInstance
   if (!state || typeof state.root !== 'string' || !isAbsolute(state.root) || resolve(state.root) !== resolve(root)
       || typeof state.token !== 'string' || !/^[a-f0-9]{64}$/.test(state.token)
       || !Number.isInteger(state.port) || state.port < 1 || state.port > 65535
+      || (state.restartAttemptId!==undefined&&(typeof state.restartAttemptId!=='string'||!/^[a-f0-9]{32}$/.test(state.restartAttemptId)))
       || !Number.isInteger(state.pid) || state.pid < 1 || state.pid > 0x7fffffff) {
     throw Error('Invalid managed server record.');
   }
@@ -36,7 +44,10 @@ export function sameManagedInstance(expected: ManagedInstance, actual: unknown):
   if (!actual || typeof actual !== 'object') return false;
   const candidate = actual as Partial<ManagedInstance>;
   return candidate.token === expected.token && candidate.port === expected.port && candidate.pid === expected.pid
-    && candidate.root === expected.root && candidate.updateLaunchId === expected.updateLaunchId;
+    && candidate.root === expected.root && candidate.updateLaunchId === expected.updateLaunchId
+    && candidate.origin === expected.origin && candidate.diagnosticsEnabled === expected.diagnosticsEnabled
+    && candidate.restartAttemptId === expected.restartAttemptId
+    && candidate.maintenanceProtocol === expected.maintenanceProtocol;
 }
 
 export function instanceFingerprint(state: ManagedInstance): string {

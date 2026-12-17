@@ -7,6 +7,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { readUploadParts } from './upload-multipart.ts';
 import { UPLOAD_FORMATS } from './upload-formats.ts';
 import { inspectVideoContainer } from './video-upload.ts';
+import {nativeUploadInput,type NativeUploadInput,type NativeUploadSource} from '../shared/native-upload.ts';
 
 const formatByExtension=new Map(UPLOAD_FORMATS.flatMap(format=>format.extensions.map(extension=>[extension,format] as const)));
 const formatByMime=new Map(UPLOAD_FORMATS.map(format=>[format.mime,format]));
@@ -14,8 +15,8 @@ const DEFAULTS={maxFileBytes:15*1024*1024,maxBatchBytes:75*1024*1024,maxFiles:5,
 type StoredUpload={uploadId:string;name:string;mime:string;size:number;kind:'file'|'image'};
 type UploadInput={name:string;mime:string;data:Buffer};
 type UploadStream={name:string;mime:string;data:AsyncIterable<Uint8Array>&{truncated?:boolean}};
-type NativeInput={type:'localImage';path:string}|{type:'text';text:string;text_elements:[]};
 type NativeMessage={clientId:string;content:Array<{type?:unknown;text?:unknown;path?:unknown}>};
+type ClaimAccess=(clientId:string|undefined,threadId:string|null)=>boolean;
 function uploadError(statusCode:number,message:string,code='UPLOAD_ERROR'){return Object.assign(new Error(message),{statusCode,code});}
 function safeName(value:string){return basename(value.replaceAll('\\','/')).replace(/[\r\n"]/g,'_').slice(0,255)||'attachment';}
 function mutex(){let tail=Promise.resolve();return <T>(work:()=>Promise<T>|T)=>{const next=tail.then(work,work);tail=next.then(()=>undefined,()=>undefined);return next;};}
@@ -23,7 +24,7 @@ function mutex(){let tail=Promise.resolve();return <T>(work:()=>Promise<T>|T)=>{
 async function validate(input:{name:string;mime:string},path:string,head:Buffer):Promise<Pick<StoredUpload,'kind'|'mime'>>{
   const ext=extname(input.name).toLowerCase();
   const format=formatByExtension.get(ext);
-  const declaredMime=input.mime.trim().toLowerCase();
+  const declaredMime=input.mime.split(';',1)[0].trim().toLowerCase();
   if(!format)throw uploadError(400,'File content type is not allowed','UPLOAD_TYPE_UNSUPPORTED');
   if(format.kind==='video'){
     if(declaredMime&&declaredMime!=='application/octet-stream'&&declaredMime!==format.mime){
@@ -35,17 +36,30 @@ async function validate(input:{name:string;mime:string},path:string,head:Buffer)
     if(!valid)throw uploadError(400,'Invalid video container or missing local video samples','UPLOAD_VIDEO_INVALID');
     return {kind:'file',mime:format.mime};
   }
-  const declaredFormat=formatByMime.get(input.mime||'text/plain');
+  const unspecifiedImageMime=format.kind==='image'&&(!declaredMime||declaredMime==='application/octet-stream');
+  const declaredFormat=unspecifiedImageMime?format:formatByMime.get(declaredMime||'text/plain');
   if(!declaredFormat)throw uploadError(400,'File content type is not allowed','UPLOAD_TYPE_UNSUPPORTED');
-  if(declaredFormat!==format)throw uploadError(400,'File extension does not match content type','UPLOAD_TYPE_MISMATCH');
-  const mime=format.mime;
+  if(declaredFormat!==format&&!(format.kind==='image'&&declaredFormat.kind==='image'))throw uploadError(400,'File extension does not match content type','UPLOAD_TYPE_MISMATCH');
   if(format.kind==='image'){
-    try{const image=sharp(path,{limitInputPixels:40_000_000,failOn:'error'});const meta=await image.metadata();const actual=meta.format==='jpeg'?'image/jpeg':`image/${meta.format}`;if(actual!==mime||!meta.width||!meta.height||meta.width*meta.height>40_000_000)throw new Error();await image.toBuffer();}catch{throw uploadError(400,'Invalid image content or dimensions');}
-    return {kind:'image',mime};
+    // A path-backed HDR decoder can keep the staging file locked after decoding on Windows.
+    const bytes=await readFile(path);
+    try{
+      const image=sharp(bytes,{limitInputPixels:40_000_000,failOn:'error'});
+      const meta=await image.metadata();
+      const decoded=formatByMime.get(`image/${meta.format}`);
+      if(decoded?.kind!=='image'||!meta.width||!meta.height)throw new Error();
+      await image.toBuffer();
+      return {kind:'image',mime:decoded.mime};
+    }catch(error){
+      // Sharp enforces limitInputPixels when reading metadata and exposes only an error message.
+      if(error instanceof Error&&error.message==='Input image exceeds pixel limit')throw uploadError(400,'Image exceeds 40 million pixels','UPLOAD_IMAGE_PIXEL_LIMIT');
+      throw uploadError(400,'Invalid image content or dimensions','UPLOAD_TYPE_MISMATCH');
+    }
   }
+  const mime=format.mime;
   const signature=head.subarray(0,4).toString('hex'),text=head.toString('utf8').trimStart().toLowerCase();
-  if(mime==='application/pdf'){if(head.subarray(0,5).toString()!=='%PDF-')throw uploadError(400,'File content does not match MIME type');return {kind:'file',mime};}
-  if(head.includes(0)||head.subarray(0,2).toString()==='MZ'||signature==='7f454c46'||signature.startsWith('504b')||signature.startsWith('1f8b')||/^(?:<!doctype\s+html|<html|<svg|<script)/.test(text))throw uploadError(400,'Binary or executable content is not allowed');
+  if(mime==='application/pdf'){if(head.subarray(0,5).toString()!=='%PDF-')throw uploadError(400,'File content does not match MIME type','UPLOAD_TYPE_MISMATCH');return {kind:'file',mime};}
+  if(head.includes(0)||head.subarray(0,2).toString()==='MZ'||signature==='7f454c46'||signature.startsWith('504b')||signature.startsWith('1f8b')||/^(?:<!doctype\s+html|<html|<svg|<script)/.test(text))throw uploadError(400,'Binary or executable content is not allowed','UPLOAD_TYPE_MISMATCH');
   return {kind:'file',mime};
 }
 
@@ -64,21 +78,33 @@ export async function createUploadService(options:{dataDir:string;maxFileBytes?:
   const get=db.prepare('SELECT * FROM uploads WHERE id=? AND owner_id=?');
   const getRequestClaims=db.prepare('SELECT id,claimed_thread_id,accepted_at,claim_epoch FROM uploads WHERE owner_id=? AND claimed_request_id=?');
   const setClaim=db.prepare('UPDATE uploads SET claimed_thread_id=COALESCE(claimed_thread_id,?),claimed_request_id=?,claim_epoch=? WHERE id=? AND owner_id=?');
-  const pendingClaims=db.prepare(`SELECT mime,relative_path,original_name,claimed_request_id FROM uploads
-    WHERE owner_id=? AND claimed_thread_id=? AND claimed_request_id IS NOT NULL AND accepted_at IS NULL
-    UNION ALL SELECT mime,relative_path,original_name,claimed_request_id FROM uploads
-    WHERE owner_id=? AND claimed_thread_id IS NULL AND claimed_request_id IS NOT NULL AND accepted_at IS NULL`);
-  const confirmClaim=db.prepare(`UPDATE uploads SET claimed_thread_id=?,accepted_at=?
-    WHERE owner_id=? AND claimed_request_id=? AND accepted_at IS NULL AND (claimed_thread_id=? OR claimed_thread_id IS NULL)
+  const pendingClaims=db.prepare(`SELECT mime,relative_path,original_name,claimed_request_id,claimed_thread_id,accepted_at FROM uploads
+    WHERE owner_id=$owner AND claimed_thread_id=$target AND claimed_request_id IS NOT NULL
+    UNION ALL SELECT mime,relative_path,original_name,claimed_request_id,claimed_thread_id,accepted_at FROM uploads
+    WHERE owner_id=$owner AND claimed_thread_id IS NULL AND claimed_request_id IS NOT NULL AND accepted_at IS NULL
+    UNION ALL SELECT mime,relative_path,original_name,claimed_request_id,claimed_thread_id,accepted_at FROM uploads
+    WHERE owner_id=$owner AND claimed_thread_id=$legacy AND claimed_request_id IS NOT NULL`);
+  const confirmClaim=db.prepare(`UPDATE uploads SET claimed_thread_id=$target,accepted_at=coalesce(accepted_at,$now)
+    WHERE owner_id=$owner AND claimed_request_id=$request
+    AND (claimed_thread_id=$legacy OR (accepted_at IS NULL AND (claimed_thread_id=$target OR claimed_thread_id IS NULL)))
     AND NOT EXISTS(SELECT 1 FROM uploads AS conflict WHERE conflict.owner_id=uploads.owner_id
-      AND conflict.claimed_request_id=uploads.claimed_request_id AND conflict.claimed_thread_id<>?)`);
+      AND conflict.claimed_request_id=uploads.claimed_request_id AND conflict.claimed_thread_id<>$target
+      AND ($legacy IS NULL OR conflict.claimed_thread_id<>$legacy))`);
+  const acceptedUploads=db.prepare('SELECT * FROM uploads WHERE owner_id=? AND claimed_thread_id=? AND accepted_at IS NOT NULL ORDER BY created_at');
+  const acceptedRequests=db.prepare('SELECT DISTINCT claimed_request_id FROM uploads WHERE owner_id=? AND claimed_thread_id=? AND accepted_at IS NOT NULL AND claimed_request_id IS NOT NULL');
   const metadata=(row:any):StoredUpload=>({uploadId:row.id,name:row.original_name,mime:row.mime,size:row.size,kind:row.mime.startsWith('image/')?'image':'file'});
-  function nativeInput(row: {mime:string;relative_path:string;original_name:string}): NativeInput {
-    const path=resolve(uploadDir,row.relative_path);
-    return row.mime.startsWith('image/')?{type:'localImage',path}:{type:'text',text:`Attached file ${JSON.stringify(row.original_name)} is stored at ${JSON.stringify(path)}. Read it only if needed for this request.`,text_elements:[]};
+  function nativeInput(row: {mime:string;relative_path:string;original_name:string}): NativeUploadInput {
+    return nativeUploadInput(row.original_name,resolve(uploadDir,row.relative_path),row.mime.startsWith('image/'));
   }
   const service={
     limits,
+    nativeSources(owner:string,requestId:string):NativeUploadSource[]{
+      const rows=db.prepare('SELECT id,mime,relative_path,original_name FROM uploads WHERE owner_id=? AND claimed_request_id=?').all(owner,requestId);
+      return rows.map(row=>{
+        const input=nativeInput(row as Parameters<typeof nativeInput>[0]);
+        return {input,uploadId:String(row.id),name:String(row.original_name),kind:input.type==='localImage'?'image':'file'};
+      });
+    },
     async store(ownerId:string,input:UploadInput){return(await service.storeMany(ownerId,[input]))[0];},
     async storeMany(ownerId:string,inputs:UploadInput[]):Promise<StoredUpload[]>{
       if(!ownerId)throw uploadError(401,'Authentication required');
@@ -128,7 +154,19 @@ export async function createUploadService(options:{dataDir:string;maxFileBytes?:
         }catch(e){if(transaction)db.exec('ROLLBACK');for(const path of paths)await rm(path,{force:true}).catch(()=>{});throw e;}
       });
     },
-    claim(ownerId:string,threadId:string|null,requestId:string,ids:string[]){
+    claimedThread(ownerId:string,requestId:string){
+      const existing=getRequestClaims.all(ownerId,requestId);
+      return existing.length?existing[0].claimed_thread_id as string|null:undefined;
+    },
+    recoveryInputs(ownerId:string,requestId:string,ids:string[]){
+      const existing=getRequestClaims.all(ownerId,requestId);
+      if(!existing.length||new Set(ids).size!==existing.length||ids.length!==existing.length)return;
+      const claimedIds=new Set(existing.map(row=>String(row.id)));
+      if(!ids.every(id=>claimedIds.has(id)))return;
+      const rows=ids.map(id=>get.get(id,ownerId) as Parameters<typeof nativeInput>[0]|undefined);
+      if(rows.every((row):row is Parameters<typeof nativeInput>[0]=>!!row))return rows.map(nativeInput);
+    },
+    claim(ownerId:string,threadId:string|null,requestId:string,ids:string[],createRetry?:{threadId?:string}){
       return exclusive(()=>{
         const requestedIds=new Set(ids);
         if(!ids.length||ids.length>limits.maxFiles||requestedIds.size!==ids.length)throw uploadError(400,'Invalid attachment IDs');
@@ -145,7 +183,7 @@ export async function createUploadService(options:{dataDir:string;maxFileBytes?:
             throw uploadError(409,'Request already claimed different attachments','RUNTIME_IDEMPOTENCY_CONFLICT');
           }
           // The runtime deduplicates within a Web lifetime. Older claims must be verified in history.
-          if(existing.some(row=>row.claim_epoch!==claimEpoch)){
+          if(existing.some(row=>row.claim_epoch!==claimEpoch||createRetry&&(!createRetry.threadId||row.claimed_thread_id!==createRetry.threadId))){
             const confirmed=existing.every(row=>row.accepted_at!==null);
             const error=confirmed
               ?uploadError(409,'The attachment request was already accepted','RUNTIME_IDEMPOTENCY_CONFLICT')
@@ -160,26 +198,32 @@ export async function createUploadService(options:{dataDir:string;maxFileBytes?:
       });
     },
     bindClaim(ownerId:string,requestId:string,threadId:string,{confirmed=true}={}){return exclusive(()=>{const conflict=db.prepare('SELECT 1 FROM uploads WHERE owner_id=? AND claimed_request_id=? AND claimed_thread_id IS NOT NULL AND claimed_thread_id<>?').get(ownerId,requestId,threadId);if(conflict)throw uploadError(409,'Upload claim belongs to another thread');return Number(db.prepare('UPDATE uploads SET claimed_thread_id=?,accepted_at=COALESCE(accepted_at,?) WHERE owner_id=? AND claimed_request_id=?').run(threadId,confirmed?Date.now():null,ownerId,requestId).changes);});},
-    confirmClaims(ownerId:string,threadId:string,messages:Iterable<NativeMessage>){
-      const pending=pendingClaims.all(ownerId,threadId,ownerId) as (Parameters<typeof nativeInput>[0]&{claimed_request_id:string})[];
+    confirmClaims(ownerId:string,threadId:string,messages:Iterable<NativeMessage>,legacyThreadId?:string,allowed?:ClaimAccess){
+      const keys={owner:ownerId,target:threadId,legacy:legacyThreadId&&legacyThreadId!==threadId?legacyThreadId:null};
+      const pending=pendingClaims.all(keys) as (Parameters<typeof nativeInput>[0]&{claimed_request_id:string;claimed_thread_id:string|null;accepted_at:number|null})[];
       if(!pending.length)return;
       const claims=Map.groupBy(pending,row=>row.claimed_request_id);
       for(const {clientId,content} of messages){
         const rows=claims.get(clientId);
-        if(!rows)continue;
+        if(!rows||rows.every(row=>row.claimed_thread_id===threadId&&row.accepted_at!==null)||
+          allowed&&rows.some(row=>!allowed(clientId,row.claimed_thread_id)))continue;
         const present=rows.every(row=>{
           const input=nativeInput(row);
           return content.some(item=>item?.type===input.type&&(input.type==='text'?item.text===input.text:item.path===input.path));
         });
         if(present){
-          confirmClaim.run(threadId,Date.now(),ownerId,clientId,threadId,threadId);
+          confirmClaim.run({...keys,now:Date.now(),request:clientId});
           claims.delete(clientId);
           if(!claims.size)break;
         }
       }
     },
     rollbackClaim(ownerId:string,requestId:string){return exclusive(()=>Number(db.prepare('UPDATE uploads SET claimed_thread_id=NULL,claimed_request_id=NULL,claim_epoch=NULL WHERE owner_id=? AND claimed_request_id=? AND accepted_at IS NULL').run(ownerId,requestId).changes));},
-    listForThread(ownerId:string,threadId:string){return(db.prepare('SELECT * FROM uploads WHERE owner_id=? AND claimed_thread_id=? AND accepted_at IS NOT NULL ORDER BY created_at').all(ownerId,threadId) as any[]).map(row=>({...metadata(row),path:resolve(uploadDir,row.relative_path)}));},
+    acceptedRequestIds(ownerId:string,threadId:string){return acceptedRequests.all(ownerId,threadId).map(row=>String(row.claimed_request_id));},
+    listForThread(ownerId:string,threadId:string,allowed?:ClaimAccess){
+      return(acceptedUploads.all(ownerId,threadId) as any[]).filter(row=>!allowed||allowed(row.claimed_request_id??undefined,threadId))
+        .map(row=>({...metadata(row),path:resolve(uploadDir,row.relative_path)}));
+    },
     async read(ownerId:string,id:string){const row=get.get(id,ownerId) as any;if(!row)throw uploadError(404,'Upload not found');return{...row,path:join(uploadDir,row.relative_path),data:await readFile(join(uploadDir,row.relative_path))};},
     cleanup(now=Date.now()){return exclusive(async()=>{const rows=db.prepare('SELECT id,relative_path FROM uploads WHERE claimed_request_id IS NULL AND created_at<?').all(now-limits.draftTtlMs) as any[];for(const row of rows){await rm(join(uploadDir,row.relative_path),{force:true});db.prepare('DELETE FROM uploads WHERE id=? AND claimed_request_id IS NULL').run(row.id);}return rows.length;});},
     close(){db.close();}

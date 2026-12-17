@@ -12,12 +12,12 @@
 
 | 检查 | 最终结果 | 证据 |
 | --- | --- | --- |
-| `node --test tests/file-links.test.ts tests/panel-state.test.ts tests/project-file-preview.test.ts` | 18 通过，0 失败、取消、跳过 | [Node 日志](../../.local/preview-header-unit-verified.log) |
-| `npx playwright test --config .local/qa-temp/foreground-playwright.config.mts tests/preview-header.spec.ts --reporter=line` | Chrome 7 通过，0 失败 | [标题栏日志](../../.local/preview-header-browser-accepted.log) |
-| `node tests/preview-fullscreen.browser.mjs` | 1280、390 两档均通过 | [全屏日志](../../.local/preview-header-fullscreen-accepted.log) |
-| `npx tsc --noEmit`，随后 Vite 生产构建 | 均成功；保留原有大于 500k 的分包警告 | [构建日志](../../.local/preview-header-build-final.log) |
+| `node --test tests/file-links.test.ts tests/panel-state.test.ts tests/project-file-preview.test.ts` | 18 通过，0 失败、取消、跳过 | Node 日志（未随源码发布） |
+| `npx playwright test --config .local/qa-temp/foreground-playwright.config.mts tests/preview-header.spec.ts --reporter=line` | Chrome 7 通过，0 失败 | 标题栏日志（未随源码发布） |
+| `node tests/preview-fullscreen.browser.mjs` | 1280、390 两档均通过 | 全屏日志（未随源码发布） |
+| `npx tsc --noEmit`，随后 Vite 生产构建 | 均成功；保留原有大于 500k 的分包警告 | 构建日志（未随源码发布） |
 | 独立源码审查 | 最终无未解决问题；审查者仅只读，没有运行服务或真实 Native | 本会话 `foreground_readonly_review` 最终复核 |
-| 线上静态资源 | 首页和 4 个入口资源均 HTTP 200，与本地文件逐字节一致 | [部署结果 JSON](../../.local/web/preview-header-deployment-result.json) |
+| 线上静态资源 | 首页和 4 个入口资源均 HTTP 200，与本地文件逐字节一致 | 部署结果 JSON（未随源码发布） |
 
 Chrome 标题栏场景覆盖桌面/窄屏两行布局、纯图标、28px/44px 操作区域、绝对路径成功/失败、旧文件迟到反馈、Git 历史主仓库/子仓库、根路径缺失、工作区差异，以及反馈恢复。复制时没有额外文件读取或正文重建，各场景无 pageerror。
 
@@ -34,13 +34,13 @@ Chrome 标题栏场景覆盖桌面/窄屏两行布局、纯图标、28px/44px �
 
 以下保留失败记录，不将初始失败合并到最终通过结果：
 
-1. [初始 Node 红测](../../.local/preview-header-unit-red.log)：7 项中 6 通过、1 失败，复制路径辅助函数尚未实现。
-2. [初始浏览器红测](../../.local/preview-header-browser-red.log)：6 项全部失败，产品尚无复制按钮。
-3. [首次浏览器集成](../../.local/preview-header-browser-green.log)：3 通过、3 失败。宽泛 `role=status` 定位器同时匹配复制反馈和现有 Markdown 状态；改为定位具体复制反馈，保留值、DOM、滚动及请求断言。此后先 6 项通过，再加入工作区差异场景。
+1. 初始 Node 红测（未随源码发布）：7 项中 6 通过、1 失败，复制路径辅助函数尚未实现。
+2. 初始浏览器红测（未随源码发布）：6 项全部失败，产品尚无复制按钮。
+3. 首次浏览器集成（未随源码发布）：3 通过、3 失败。宽泛 `role=status` 定位器同时匹配复制反馈和现有 Markdown 状态；改为定位具体复制反馈，保留值、DOM、滚动及请求断言。此后先 6 项通过，再加入工作区差异场景。
 4. 首次三文件 Node 套件在受限环境中因系统 Temp 的 `mkdtemp EPERM` 未完成。对同一套件使用授权隔离执行后 18 项通过。最初失败日志被成功重试覆盖，未保存完整失败分母；不将权限失败算成产品通过。
-5. [首次全屏回归](../../.local/preview-header-fullscreen.log)：1280 导航冷启动超过 30 秒，390 通过。测试服务先预热样式转换，交互、焦点、性能及无重复请求阈值不变；随后两档通过。
-6. 目视检查发现成功浮签遮挡最近文件按钮；[新反馈红测](../../.local/preview-header-feedback-red.log)的 2 项断言均失败。成功改为对勾、悬停及读屏反馈，失败浮签下移。
-7. 独立审查发现按固定按钮高度定位浮签仍会覆盖较高的差异切换按钮。[实际差异反馈检查](../../.local/preview-header-diff-feedback-check.log) 1 项失败：浮签 top 为 414.5px，控制行 bottom 为 418.6875px。最终相对完整工具栏定位，移除固定高度推算；最终 7 项及两档全屏均通过。
+5. 首次全屏回归（未随源码发布）：1280 导航冷启动超过 30 秒，390 通过。测试服务先预热样式转换，交互、焦点、性能及无重复请求阈值不变；随后两档通过。
+6. 目视检查发现成功浮签遮挡最近文件按钮；新反馈红测（未随源码发布）的 2 项断言均失败。成功改为对勾、悬停及读屏反馈，失败浮签下移。
+7. 独立审查发现按固定按钮高度定位浮签仍会覆盖较高的差异切换按钮。实际差异反馈检查（未随源码发布） 1 项失败：浮签 top 为 414.5px，控制行 bottom 为 418.6875px。最终相对完整工具栏定位，移除固定高度推算；最终 7 项及两档全屏均通过。
 
 ## dist 与边界
 

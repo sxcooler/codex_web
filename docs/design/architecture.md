@@ -1,12 +1,14 @@
 # 当前架构
 
-Codex Web 是单用户远程客户端：React 页面经同源 Fastify API 与 SSE 连接宿主上的官方独立 `codex app-server`。原生 Thread ID 就是 Web Session ID；不另建聊天后端。平台验证范围见 [首页](../../README.md)，部署见 [指南](../guides/deployment.md)。
+Codex Web 是单用户远程客户端。React 页面通过同源 Fastify API 与 SSE 访问宿主上的 Agent。统一会话地址 `/conversations/:id` 使用平台会话 ID。协调器在当前身份和工作区内核对来源绑定，再访问 Codex Thread 或编辑器 Agent 会话。原生入口 `/sessions/:id` 仍使用 Codex Thread ID。[平台验证范围](../../README.md) · [部署指南](../guides/deployment.md)
 
 ```mermaid
 flowchart LR
   Browser[桌面或手机浏览器] -->|私网 HTTPS| Serve[受限网络 HTTPS 入口]
   Serve -->|回环| Web[Fastify API 与静态页面]
-  Web -->|stdio JSONL| Codex[官方 codex app-server]
+  Web --> Orchestration[会话身份、绑定与轮次协调]
+  Orchestration -->|stdio JSONL| Codex[官方 codex app-server]
+  Orchestration -->|ACP| Agent[编辑器 Agent]
   Web --> Meta[Web SQLite 与私有附件]
   Web --> Git[受控项目与 Git 查询]
   Codex --> Native[原生 Thread 与执行历史]
@@ -18,14 +20,19 @@ flowchart LR
 | 模块 | 责任 |
 | --- | --- |
 | `src/server/` | 配置、认证、API、SSE、元数据、上传、Push 与响应压缩 |
-| `src/codex/` | CLI 定位、stdio RPC、Thread/Turn 生命周期、审批与同步 |
+| `src/orchestration/` | 平台会话身份、来源绑定、轮次协调与交接回执 |
+| `src/adapters/codex/` | 原生 Thread、轮次、审批、权限和事件同步 |
+| `src/adapters/antigravity/` | Antigravity 适配、ACP 会话与模型发现 |
+| `src/codex/` | CLI 定位、通知目标、消息时间等共用实现，以及仍被服务入口、脚本和测试引用的兼容导出 |
 | `src/projects.ts` | 一级项目发现、创建与克隆，文件访问、Git 查询与受限的远程引用刷新 |
 | `src/web/` | 页面、会话交互、布局、Markdown、文件/Git 面板 |
 | `scripts/` | 本地配置、协议诊断、Windows 启动与便携打包 |
 
-Node 内置 SQLite/crypto 保存 Web 元数据和登录 token 散列；聊天与工具历史以 Codex 原生存储为准。附件保存为私有文件及 Web 数据库引用，已发送资源持续保留。浏览器只持久化布局与轻量面板选择，不把聊天正文写入持久缓存。构建使用 TypeScript、React、Vite；依赖版本以 package-lock.json 为准，无 ORM、队列或外部数据库。
+Web 的 SQLite 保存平台会话与来源绑定、受管轮次、操作回执及本地元数据，登录 token 以散列保存。Codex 原生正文和工具历史取自官方 App Server。统一页面读取平台时间线，绑定的 Codex 页面还按需读取原生正文并续接原生事件。附件保存为私有文件及 Web 数据库引用。浏览器持久化布局与轻量面板选择，聊天正文保留在内存里。构建使用 TypeScript、React 和 Vite，依赖版本见 package-lock.json。
 
 ## 运行与协议
+
+CLI 适配器按功能声明最低支持版本，采用软件包依赖的 SemVer 范围（如 Antigravity 模型目录使用 `>=1.5.25`）。通过版本检查后仍校验命令退出状态、响应结构及目标会话能力。验收覆盖下限前一版、下限本身和更高版本。
 
 Backend 常驻，单个 app-server 按需启动并管理多个 Thread；每个 Thread 仅一个活动 Turn。stdio 参数数组启动、`shell:false`，stdout 专用于 JSONL，stderr 仅诊断。先 initialize 再 initialized，RPC ID 关联响应，服务端请求单次答复；消息有大小上限、超时和退出处理。仅排除继承的宿主会话身份变量，不改 CODEX_HOME、凭据或强制权限配置。
 

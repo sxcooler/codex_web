@@ -13,5 +13,5 @@ export const UPLOAD_FORMATS = [
 ] satisfies ReadonlyArray<{ extensions: readonly string[]; mime: string; label: string; kind: 'image' | 'file' | 'video' }>;
 
 export const UPLOAD_VALIDATION_CODES = new Set([
-  'UPLOAD_TYPE_UNSUPPORTED', 'UPLOAD_TYPE_MISMATCH', 'UPLOAD_VIDEO_INVALID', 'UPLOAD_TOO_MANY_FILES',
+  'UPLOAD_TYPE_UNSUPPORTED', 'UPLOAD_TYPE_MISMATCH', 'UPLOAD_IMAGE_PIXEL_LIMIT', 'UPLOAD_VIDEO_INVALID', 'UPLOAD_TOO_MANY_FILES',
 ]);

@@ -87,3 +87,12 @@ test('primary visualize requires its own paragraph rather than merely its own li
  for(const input of ['Before\n'+vis({path:'/a.html'})+'\nAfter',vis({path:'/a.html'})+'\nAfter','Before\n'+vis({path:'/a.html'})])assert.equal(parseRichContent(input).filter(part=>part.type==='preview').length,0);
  assert.equal(parseRichContent('Before\n\n'+vis({path:'/a.html'})+'\n\nAfter').filter(part=>part.type==='preview').length,1);
 });
+test('ordinary text runs preserve inline references and the next escaped or fenced line',()=>{
+ const prose='Read [the guide](https://example.test) and compare ';
+ const citation='【C:/work/source.md†L2-L4】';
+ const tail=' before editing.\r\n\\:codex-file-citation{path="/escaped"}\r\n```text\r\n:codex-file-citation{path="/example"}\r\n```';
+ for(const streaming of [true,false]){
+  const parts=parseRichContent(prose+citation+tail,streaming);
+  assert.deepEqual(parts.map(part=>[part.type,part.raw]),[['markdown',prose],['file',citation],['markdown',tail]]);
+ }
+});

@@ -195,16 +195,23 @@ for(const mode of ['fork-timeout','fork-disconnect']) test(`${mode} is unknown a
   const runtime=await start(t,mode);
   (runtime as any).server.timeoutMs=100;
   const pending=runtime.fork('source',input);
-  await assert.rejects(pending,{code:'RUNTIME_RESULT_UNKNOWN',statusCode:504});
-  assert.strictEqual(runtime.fork('source',input),pending);
-  if(mode==='fork-timeout')assert.equal((await stats(runtime)).forks,1);
+  const outcome=await pending.catch(error=>error);
+  assert.match(outcome.code,/^RUNTIME_RESULT_UNKNOWN$/);
+  assert.equal(outcome.statusCode,504);
+  if(mode==='fork-timeout')assert.strictEqual(runtime.fork('source',input),pending);
+  await assert.rejects(runtime.fork('source',input),error=>error===outcome);
+  assert.equal((await stats(runtime)).forks,mode==='fork-timeout'?1:0);
 });
 
 test('fork readback disconnect retains the created ID without retrying mutation',async t=>{
   const runtime=await start(t,'fork-readback-disconnect');
   const pending=runtime.fork('source',input);
-  await assert.rejects(pending,(error:any)=>{assert.equal(error.code,'RUNTIME_RESULT_UNKNOWN');assert.equal(error.statusCode,504);assert.deepEqual(error.partial,{threadId:'fork-1'});return true;});
-  assert.strictEqual(runtime.fork('source',input),pending);
+  const outcome=await pending.catch(error=>error);
+  assert.equal(outcome.code,'RUNTIME_RESULT_UNKNOWN');
+  assert.equal(outcome.statusCode,504);
+  assert.deepEqual(outcome.partial,{threadId:'fork-1'});
+  await assert.rejects(runtime.fork('source',input),error=>error===outcome);
+  assert.equal((await stats(runtime)).forks,0);
 });
 
 for(const mode of ['fork-missing-approvalPolicy','fork-missing-model','fork-missing-cwd','fork-permission']) test(`${mode} partial opens with verified native config and can send`,async t=>{

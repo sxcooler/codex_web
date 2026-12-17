@@ -8,7 +8,7 @@
 
 当前服务 PID 11252，启动于 2026-10-12 05:55:07，早于 15:50:23 提交的 `ca42622` 会话前台/只读修复。后台尚未加载这次接口和读写边界修改。源码中的唯一活动回合恢复保护已存在于 10-07 的 `1f98ffe`，不能将它误写成待部署的新修复，也不能凭版本滞后直接断言重启即可解决本次 UNKNOWN。已确认异常来自 Web 运行状态与原生回合进度不一致，具体内存状态偏离原因还需在最新后台中核对。此调查未发送、接续、获取 writer、取消释放或更改原生数据库。
 
-只读诊断还核对到 14:26:11 的 `turn/start` 和 Web messages 请求结束，随后多次只读历史获取；原生最终在 14:30:32 完成。两个“执行中”过程块也可能是同一轮被用户插话拆开，不能仅凭截图断言存在两个活动回合。相关请求元数据见[只读追踪](../../.local/web/session-status-readonly-trace.json)。
+只读诊断还核对到 14:26:11 的 `turn/start` 和 Web messages 请求结束，随后多次只读历史获取；原生最终在 14:30:32 完成。两个“执行中”过程块也可能是同一轮被用户插话拆开，不能仅凭截图断言存在两个活动回合。相关请求元数据见只读追踪（未随源码发布）。
 
 ## 提示布局修复
 
@@ -25,11 +25,11 @@
 
 复用现有 composer 通知容器，采用绝对定位放在输入区上方，展开与收起均不占据正文布局。最大高度为 `min(35dvh,320px)`，超长提示可滚动；空容器隐藏，权限菜单仍处于更高层级。没有修改会话运行状态、写入门控或历史轮次的错误展示。
 
-- `npm test`：752 项，747 通过、5 跳过、0 失败/取消；[完整日志](../../.local/session-feedback-tests-final.log)。跳过为 4 项 Linux 检查及 1 项依赖解压发布包的检查。
-- `node tests/session-foreground.browser.mjs`：前台核对、只读、排序、旧接口兼容等既有场景通过；新增 1280/390 × 输入区展开/收起的 4 组长历史场景全部通过。[最终日志](../../.local/session-feedback-browser-accepted.log)。核对中、成功恢复、同步错误及错误恢复时 composer/timeline 的尺寸、位置、scrollTop、scrollHeight 均与基线完全相同，阅读中不产生会话写入，无横向溢出和 pageerror。
+- `npm test`：752 项，747 通过、5 跳过、0 失败/取消；完整日志（未随源码发布）。跳过为 4 项 Linux 检查及 1 项依赖解压发布包的检查。
+- `node tests/session-foreground.browser.mjs`：前台核对、只读、排序、旧接口兼容等既有场景通过；新增 1280/390 × 输入区展开/收起的 4 组长历史场景全部通过。最终日志（未随源码发布）。核对中、成功恢复、同步错误及错误恢复时 composer/timeline 的尺寸、位置、scrollTop、scrollHeight 均与基线完全相同，阅读中不产生会话写入，无横向溢出和 pageerror。
 - 使用真实组件及模拟接口，Browser plugin not available，沿用仓库的 Playwright/Chrome 回归。已目视检查[桌面展开](C:/Users/Developer/AppData/Local/Temp/codex-session-foreground-WvJo3Q/floating-1280-expanded.png)及[窄屏收起](C:/Users/Developer/AppData/Local/Temp/codex-session-foreground-WvJo3Q/floating-390-collapsed.png)截图，浮层留在输入区上方。
-- TypeScript 检查及 Vite 构建成功，保留已有大分包警告；[构建日志](../../.local/session-feedback-build-final.log)。dist 已更新，保留旧哈希资源；线上首页及 4 个入口资源 HTTP 200，与构建文件逐字节一致。[部署结果 JSON](../../.local/web/session-feedback-deployment-result.json)。
+- TypeScript 检查及 Vite 构建成功，保留已有大分包警告；构建日志（未随源码发布）。dist 已更新，保留旧哈希资源；线上首页及 4 个入口资源 HTTP 200，与构建文件逐字节一致。部署结果 JSON（未随源码发布）。
 
-失败记录：旧布局红测在首个桌面展开场景失败，核对时 composer 高度由 327.328125px 变为 281.53125px，聊天区增加约 45.8px（[日志](../../.local/session-feedback-browser-red.log)），其余新增组合未执行。初次改为浮层后尺寸已经稳定，但测试在 Markdown 的 Suspense 文本占位完成前取基线，随后正文高度由 5969px 变为 6417px（[日志](../../.local/session-feedback-browser-final.log)）；夹具先等待最后一条历史的实际 Markdown 及字体完成，再使用同样的完整几何断言，最终四组通过，没有放宽断言。
+失败记录：旧布局红测在首个桌面展开场景失败，核对时 composer 高度由 327.328125px 变为 281.53125px，聊天区增加约 45.8px（日志（未随源码发布）），其余新增组合未执行。初次改为浮层后尺寸已经稳定，但测试在 Markdown 的 Suspense 文本占位完成前取基线，随后正文高度由 5969px 变为 6417px（日志（未随源码发布））；夹具先等待最后一条历史的实际 Markdown 及字体完成，再使用同样的完整几何断言，最终四组通过，没有放宽断言。
 
 边界：真实原生状态异常只做了只读调查，尚未宣称修复；本次没有重启后台或验证真实手机。日志、截图与部署 JSON 是本机证据，不随 Git 提交分发。

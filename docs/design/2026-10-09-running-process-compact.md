@@ -16,7 +16,7 @@
 
 验证截图保存在隔离测试记录中，不随公开源码分发。
 
-其他图：[运行中窄屏](2026-10-09-running-process-compact-running-mobile.png)、[图片展开窄屏](2026-10-09-running-process-compact-image-expanded-mobile.png)、[完成后桌面](2026-10-09-running-process-compact-completed-desktop.png)、[完成后窄屏](2026-10-09-running-process-compact-completed-mobile.png)。图片内容为 [示例截图](2026-10-09-running-process-image-sample.svg)，只演示预览位置。
+其他图：运行中窄屏（未随源码发布）、图片展开窄屏（未随源码发布）、完成后桌面（未随源码发布）、完成后窄屏（未随源码发布）。图片内容为 [示例截图](2026-10-09-running-process-image-sample.svg)，只演示预览位置。
 
 ## 排版与查看图片
 

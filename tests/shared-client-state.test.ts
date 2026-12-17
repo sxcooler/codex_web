@@ -46,19 +46,37 @@ test('foreground model reads expose current runtime blockers even with a prior m
  assert.deepEqual(await state.readModels(true,true),{...snapshot,deferred:true});assert.equal(calls,3);
 });
 
-test('model catalog maintenance shares one visible background read and defers when sleeping',async t=>{
+test('model catalog polling and invalidation leave reads to viewers that request them',async t=>{
  t.mock.timers.enable({apis:['setTimeout','setInterval','Date'],now:1_800_000_000_000});
- const {state,runtime}=sharedFixture(t),events:any[]=[];let reads=0,running=true,inBackground=false;
- const snapshot={data:[{model:'A'}],nextCursor:null,revision:1,source:{readAt:1,remote:'unknown'}};
- Object.assign(runtime,{isRunning:()=>running,background:async(work:any)=>{inBackground=true;try{return await work();}finally{inBackground=false;}},modelSnapshot:()=>snapshot,models:async(refresh:boolean)=>{
-  assert.equal(inBackground,true);assert.equal(refresh,true);reads++;snapshot.data=[{model:'A'},{model:'B'}];snapshot.revision++;runtime.emit('modelsChanged',snapshot);return snapshot;
+ const {state,runtime,query}=sharedFixture(t),reads:boolean[]=[],firstEvents:number[]=[],secondEvents:number[]=[];
+ let running=true,valid=true;
+ let snapshot={data:[{model:'A'}],nextCursor:null,revision:1,source:{readAt:1,remote:'unknown'},stale:false};
+ Object.assign(runtime,{isRunning:()=>running,modelSnapshot:()=>snapshot,models:async(refresh:boolean)=>{
+  reads.push(refresh);snapshot={...snapshot,data:[{model:'B'}],revision:snapshot.revision+1,stale:false};runtime.emit('modelsChanged',snapshot);return snapshot;
  }});
- t.mock.timers.tick(60_000);await flush();assert.equal(reads,0);
- const first=state.subscribe(()=>true,(kind,data)=>{if(kind==='models')events.push(data.data.map((entry:any)=>entry.model));}),second=state.subscribe(()=>true,()=>{});
- t.mock.timers.tick(60_000);await flush();assert.equal(reads,1);assert.deepEqual(events,[['A'],['A','B']]);
- running=false;t.mock.timers.tick(60_000);await flush();
- const deferred=await state.readModels(true,true);assert.equal(deferred.deferred,true);assert.deepEqual(deferred.data,snapshot.data);assert.equal(reads,1);
- first();second();running=true;t.mock.timers.tick(60_000);await flush();assert.equal(reads,1);
+ await state.readSessions(query);
+ const tick=async(ms:number)=>{t.mock.timers.tick(ms);await flush();};
+ const periodic=async()=>{await tick(60_000);await tick(60_000);};
+ await periodic();assert.deepEqual(reads,[],'no model reads without viewers');
+ assert.equal(runtime.lists,1);
+ const first=state.subscribe(()=>valid,(kind,data)=>{if(kind==='models')firstEvents.push(data.revision);});
+ await periodic();assert.deepEqual(reads,[],'no model reads with one viewer');
+ const second=state.subscribe(()=>true,(kind,data)=>{if(kind==='models')secondEvents.push(data.revision);});
+ snapshot={...snapshot,revision:2,stale:true};runtime.emit('modelsChanged',snapshot,true);
+ await tick(100);
+ assert.deepEqual(firstEvents,[1,2]);assert.deepEqual(secondEvents,[1,2]);
+ assert.deepEqual(reads,[],'invalidating the catalog must not fetch it');
+ await periodic();assert.deepEqual(reads,[],'no model reads with multiple viewers');
+ assert.ok(runtime.lists>1);assert.ok(runtime.reads>0);
+ running=false;await periodic();
+ assert.deepEqual(await state.readModels(true,true),{...snapshot,deferred:true});
+ assert.deepEqual(reads,[],'passive reads must not wake the native process');
+ running=true;
+ assert.deepEqual((await state.readModels(true)).data,[{model:'B'}]);
+ assert.deepEqual(reads,[true]);assert.deepEqual(firstEvents,[1,2,3]);assert.deepEqual(secondEvents,[1,2,3]);
+ valid=false;snapshot={...snapshot,revision:4,stale:true};runtime.emit('modelsChanged',snapshot,true);
+ assert.deepEqual(firstEvents,[1,2,3]);assert.deepEqual(secondEvents,[1,2,3,4]);
+ first();second();await periodic();assert.deepEqual(reads,[true]);
 });
 
 async function fixture(t:TestContext){
@@ -70,8 +88,18 @@ async function fixture(t:TestContext){
 }
 
 test('completed session responses are shared and explicit refresh bypasses the snapshot',async t=>{
-  const {app,runtime}=await fixture(t);
-  const first=(await app.inject('/api/sessions')).json();
+  const {app,runtime,dir}=await fixture(t);
+  Object.assign(runtime,{isRunning:()=>true,projectContext:async()=>({home:dir,epoch:'test'}),assertProjectContext:()=>{},listProjects:async()=>[],accountIdentity:async()=>({identity:'fixture',resetProtocol:true}),readAccountUsage:async()=>({accountId:'fixture',rateLimits:{primary:{usedPercent:25}}})});
+  const response=await app.inject('/api/sessions'),first=response.json();
+  assert.equal(response.statusCode,200);
+  assert.equal(response.headers['x-codex-state-version'],'0');
+  assert.ok(response.headers['x-codex-state-instance']);
+  for(const path of ['/api/projects','/api/project-catalog','/api/account/usage']){
+    const other=await app.inject(path);
+    assert.equal(other.statusCode,200,path);
+    assert.equal(other.headers['x-codex-state-instance'],response.headers['x-codex-state-instance']);
+    assert.match(String(other.headers['x-codex-state-version']),/^\d+$/);
+  }
   for(let tab=0;tab<6;tab++)assert.deepEqual((await app.inject('/api/sessions')).json(),first);
   assert.equal(runtime.listCalls.length,1);
   assert.equal((await app.inject('/api/sessions?refresh=true')).statusCode,200);
@@ -403,18 +431,20 @@ test('Runtime forwards account notification kinds while legacy listeners still r
 test('global state also flows through a thread SSE and each kind of stream releases its shared subscription',async t=>{
   const {app,runtime}=await fixture(t);
   Object.assign(runtime,{accountIdentity:async()=>({identity:'a',resetProtocol:true}),readAccountUsage:async()=>({accountId:'a',rateLimits:{primary:{usedPercent:25}}}),replay:()=>({reset:false,events:[]})});
+  const persistentListeners=runtime.listenerCount('change');
   const address=await app.listen({host:'127.0.0.1',port:0});
   const connect=async(path:string)=>{
     const response:any=await new Promise(resolve=>get(address+path,resolve));let text='';response.on('data',(data:Buffer)=>{text+=data.toString();});
     t.after(()=>response.destroy());return {response,text:()=>text};
   };
   const thread=await connect('/api/sessions/thread-1/events'),global=await connect('/api/state/events');await flush();
+  assert.equal(runtime.listenerCount('change'),persistentListeners+1);
   assert.deepEqual(runtime.viewerCounts,[0,1,2],'both SSE routes report demand to automatic runtime reclamation');
   await app.inject('/api/sessions');await app.inject('/api/account/usage');await flush();
   assert.match(thread.text(),/event: ready/);assert.match(global.text(),/event: ready/);assert.match(thread.text(),/event: usage/);assert.match(global.text(),/event: sessions/);
   runtime.emit('change',{kind:'delta',threadId:'thread-1',patch:{}});await flush();assert.match(thread.text(),/event: change/);assert.doesNotMatch(global.text(),/event: change/);
   thread.response.destroy();await flush();assert.deepEqual(runtime.viewerCounts,[0,1,2,1]);
-  global.response.destroy();await flush();assert.deepEqual(runtime.viewerCounts,[0,1,2,1,0]);assert.equal(runtime.listenerCount('change'),1);
+  global.response.destroy();await flush();assert.deepEqual(runtime.viewerCounts,[0,1,2,1,0]);assert.equal(runtime.listenerCount('change'),persistentListeners);
   await app.close();assert.equal(runtime.listenerCount('change'),0);assert.equal(runtime.listenerCount('accountChanged'),0);
 });
 

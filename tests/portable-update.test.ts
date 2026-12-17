@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,writeFile,readFile,rm,link,copyFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {dirname,join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
 import {spawn,spawnSync} from 'node:child_process';
 import {once} from 'node:events';
@@ -32,7 +33,7 @@ async function installedFixture(t:import('node:test').TestContext){
   return {root,payload,controlFile,manifest};
 }
 
-async function controlFixture(root:string,token:string,pid=process.pid,updateLaunchId?:string){
+async function controlFixture(root:string,token:string,pid=process.pid,updateLaunchId?:string,legacy=false){
   const requests:string[]=[];
   let reply=async (_path:string):Promise<{status?:number;body?:unknown}>=>({});
   const server=createServer(async(req,res)=>{
@@ -46,7 +47,8 @@ async function controlFixture(root:string,token:string,pid=process.pid,updateLau
   await once(server,'listening');
   const address=server.address();
   assert.ok(address&&typeof address!=='string');
-  const state={root,port:address.port,token,pid,origin:'http://localhost:3000',diagnosticsEnabled:false,updateLaunchId};
+  const state={root,port:address.port,token,pid,origin:'http://localhost:3000',diagnosticsEnabled:false,updateLaunchId,
+    maintenanceProtocol:legacy?undefined:1 as const};
   return {state,requests,respond(handler:typeof reply){reply=handler;},close:()=>new Promise<void>(resolve=>server.close(()=>resolve()))};
 }
 
@@ -81,6 +83,22 @@ async function configuredPackage(root:string,payload:string,manifest:(version:nu
   await writeFile(join(root,'.local/web/auth.json'),'{}');
   await writeFile(join(root,'.local/web/config.json'),await configFor(root));
 }
+
+test('current update requires a supported Web-wide maintenance guard before preparation',async t=>{
+  const {root,payload,controlFile}=await installedFixture(t);
+  const legacy=await controlFixture(root,'a'.repeat(64),process.pid,undefined,true);
+  try{
+    legacy.respond(async path=>path==='/prepare-update'?{status:409}:{});
+    for(const version of [undefined,0,1,10,'10',1.5,null]){
+      Object.assign(legacy.state,{maintenanceProtocol:version});
+      await writeFile(controlFile,JSON.stringify(legacy.state));
+      const supported=version===1||version===10;
+      await assert.rejects(applyUpdate(root,payload),supported?/Service rejected \/prepare-update/:/does not support the current maintenance guard/);
+      assert.deepEqual(legacy.requests.splice(0),supported?['/status','/prepare-update']:['/status']);
+    }
+    assert.equal(await readFile(join(root,'package.json'),'utf8'),'{"version":"1.0.0"}');
+  }finally{await legacy.close();}
+});
 
 test('update refuses a replacement published by prepare and leaves both services alone',async t=>{
   const {root,payload,controlFile}=await installedFixture(t);
@@ -317,10 +335,75 @@ function zip(entries:Array<[string,string,number?]>){
   for(const [path,value,mode=0] of entries){const name=Buffer.from(path),bytes=Buffer.from(value),header=Buffer.alloc(30),index=Buffer.alloc(46);header.writeUInt32LE(0x04034b50);header.writeUInt32LE(bytes.length,18);header.writeUInt32LE(bytes.length,22);header.writeUInt16LE(name.length,26);index.writeUInt32LE(0x02014b50);index.writeUInt32LE(bytes.length,20);index.writeUInt32LE(bytes.length,24);index.writeUInt16LE(name.length,28);index.writeUInt32LE(mode,38);index.writeUInt32LE(offset,42);local.push(header,name,bytes);central.push(index,name);offset+=header.length+name.length+bytes.length;}
   const directory=Buffer.concat(central),end=Buffer.alloc(22);end.writeUInt32LE(0x06054b50);end.writeUInt16LE(entries.length,8);end.writeUInt16LE(entries.length,10);end.writeUInt32LE(directory.length,12);end.writeUInt32LE(offset,16);return Buffer.concat([...local,directory,end]);
 }
+
+test('new portable updater bootstraps a stopped old-layout installation from an external verified archive',async t=>{
+  const {root,payload,manifest}=await installedFixture(t);
+  const entry=(path:string,content:string|Buffer)=>({path,size:Buffer.byteLength(content),sha256:createHash('sha256').update(content).digest('hex')});
+  const {path:runtimePath,executable}=await fixtureNode(root);
+  const runtime=entry(runtimePath,await readFile(executable));
+  const sharpSource='module.exports=()=>({png:()=>({toBuffer:async()=>Buffer.alloc(0)})});';
+  const oldApp='export const oldRuntime = true;';
+  const oldPackage='{"type":"module","version":"1.0.0"}';
+  const oldFiles={
+    'src/codex/runtime.ts':oldApp,
+    'src/server/app.ts':'export {};',
+    'package.json':oldPackage,
+    'node_modules/sharp/index.js':sharpSource,
+  };
+  for(const [path,content] of Object.entries(oldFiles)){
+    await mkdir(dirname(join(root,path)),{recursive:true});await writeFile(join(root,path),content);
+  }
+  const installed={...manifest(1),files:[runtime,entry('node_modules/example/index.js','dependency'),...Object.entries(oldFiles).map(([path,text])=>entry(path,text))]};
+  await writeFile(join(root,'manifest.json'),JSON.stringify(installed));
+  const data='synthetic user database';
+  const userData=join(root,'.local/web/data.sqlite');
+  await writeFile(userData,data);
+
+  const app:Record<string,string>={
+    'package.json':'{"type":"module","version":"2.0.0"}',
+    'src/server/app.ts':`import {runtime} from '../codex/runtime.ts';import {version} from '../harness.ts';import {store} from '../orchestration/store.ts';import {brief} from '../shared/knowledge.ts';if(runtime+version+store+brief!==10)throw Error('layered imports incomplete');`,
+    'src/harness.ts':'export const version=1;',
+    'src/codex/runtime.ts':`export * from '../adapters/codex/runtime.ts';`,
+    'src/adapters/codex/runtime.ts':'export const runtime=2;',
+    'src/orchestration/store.ts':'export const store=3;',
+    'src/shared/knowledge.ts':'export const brief=4;',
+    'scripts/harness.ts':'export {};',
+  };
+  for(const name of ['update-portable.ts','portable-manifest.ts','managed-instance.ts'])app['scripts/'+name]=await readFile(new URL('../scripts/'+name,import.meta.url),'utf8');
+  const next={...manifest(2),files:[...installed.files.filter(file=>file.path.startsWith('runtime/')||file.path.startsWith('node_modules/')),...Object.entries(app).map(([path,text])=>entry(path,text))]};
+  assert.equal(runtimeFingerprint(next),runtimeFingerprint(installed));
+  const archive=zip([['release/manifest.json',JSON.stringify(next)],...Object.entries(app).map(([path,text]):[string,string]=>['release/'+path,text])]);
+  const archivePath=join(dirname(root),'verified update.zip');
+  await writeFile(archivePath,archive);
+  const external=join(payload,'external updater');await mkdir(external);
+  await extractUpdate(archive,external);
+  const updater=join(external,'scripts/update-portable.ts');
+
+  const invalidRoot=spawnSync(executable,[updater,archivePath,hash('bad'),'--root'],{cwd:payload,encoding:'utf8',windowsHide:true,timeout:10000});
+  assert.equal(invalidRoot.status,1,invalidRoot.stdout+invalidRoot.stderr);
+  assert.match(invalidRoot.stderr,/--root.*path/i);
+  await assert.rejects(readFile(join(payload,'.local')),{code:'ENOENT'});
+
+  const incompatible=spawnSync(executable,[updater,archivePath,hash('bad'),'--root',root],{cwd:payload,encoding:'utf8',windowsHide:true,timeout:10000});
+  assert.equal(incompatible.status,1,incompatible.stdout+incompatible.stderr);
+  assert.match(incompatible.stderr,/Archive SHA256 mismatch/);
+  assert.equal(await readFile(join(root,'src/codex/runtime.ts'),'utf8'),oldApp);
+  const result=spawnSync(executable,[updater,archivePath,entry('archive',archive).sha256,'--root',root],{cwd:payload,encoding:'utf8',windowsHide:true,timeout:15000});
+  assert.equal(result.status,0,result.stdout+result.stderr);
+  assert.match(result.stdout,/Application update verified/);
+  assert.equal(await readFile(userData,'utf8'),data);
+  assert.equal(await readFile(join(root,'src/adapters/codex/runtime.ts'),'utf8'),app['src/adapters/codex/runtime.ts']);
+  assert.equal(await readFile(join(root,'src/codex/runtime.ts'),'utf8'),app['src/codex/runtime.ts']);
+  assert.deepEqual(JSON.parse(await readFile(join(root,'manifest.json'),'utf8')),next);
+  const journal=JSON.parse(await readFile(join(root,'.local/updates/last-update.json'),'utf8'));
+  assert.equal(journal.phase,'complete');assert.equal(journal.wasRunning,false);
+  assert.equal(await readFile(join(root,'.local/updates',journal.backup,'src/codex/runtime.ts'),'utf8'),oldApp);
+});
+
 test('ZIP preflight rejects traversal, symlinks, duplicate names and private files before extraction',async()=>{
   const root=await mkdtemp(join(tmpdir(),'update zip '));
   try{
-    for(const bad of ['payload/../escape','payload/.local/web/auth.json','payload/src/server/CON','payload/src/server/a:stream'])await assert.rejects(extractUpdate(zip([['payload/manifest.json','{}'],[bad,'bad']]),root));
+    for(const bad of ['payload/../escape','payload/.local/web/auth.json','payload/src/shared/.local/auth.json','payload/src/server/CON','payload/src/server/a:stream','payload/src/adapterz/index.ts','payload/runtime/node.exe','payload/node_modules/sharp/a.js'])await assert.rejects(extractUpdate(zip([['payload/manifest.json','{}'],[bad,'bad']]),root));
     await assert.rejects(extractUpdate(zip([['payload/manifest.json','{}'],['payload/src/a','target',0xa0000000]]),root));
     await assert.rejects(extractUpdate(zip([['payload/manifest.json','{}'],['payload/manifest.json','{}']]),root));
     await extractUpdate(zip([['payload/manifest.json','{}'],['payload/src/server/a.ts','valid']]),root);

@@ -1,5 +1,20 @@
 import {createTranslator,msg} from './i18n/messages.ts';
 import type {Locale} from './i18n/types.ts';
+import type {AgentDescriptor,AgentOperations} from '../harness.ts';
+
+// The older registry derived Codex usage from the adapter callback, while the account route was already available.
+const legacyNativeUsage=(usage:AgentOperations['usage']|undefined)=>
+  usage?.state==='unsupported'&&usage.reason==='not-declared'&&usage.source===undefined;
+
+export const nativeUsageTarget=(id:string,usage:AgentOperations['usage']|undefined)=>id==='codex'&&
+  (!usage||usage.state==='supported'&&usage.source==='native-account'||legacyNativeUsage(usage));
+
+export function nativeAccountUsageAvailable(agent:AgentDescriptor|undefined){
+  if(!agent?.available||agent.view!=='native'||!nativeUsageTarget(agent.id,agent.operations?.usage))return false;
+  const operations=agent.operations,usage=operations?.usage;
+  return !operations||usage?.source==='native-account'||
+    agent.conversation===true&&operations.nativeSettings?.state==='supported'&&legacyNativeUsage(usage);
+}
 export type UsageWindow={usedPercent?:unknown;windowDurationMins?:unknown;resetsAt?:unknown};
 export type UsageGroup={limitId?:unknown;limitName?:unknown;primary?:UsageWindow|null;secondary?:UsageWindow|null;credits?:{hasCredits:boolean|null;unlimited:boolean|null;balance:string|null}|null};
 export type ResetCredit={id?:unknown;resetType?:unknown;status?:unknown;grantedAt?:unknown;expiresAt?:unknown;title?:unknown;description?:unknown};

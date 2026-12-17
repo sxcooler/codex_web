@@ -147,7 +147,7 @@ test('unsafe or unrecognizable video fails with a stable reason and rolls back t
   }
   const otherValidation = await upload({ name: 'document.pdf', mime: 'application/pdf', data: Buffer.from('not a PDF') });
   assert.equal(otherValidation.statusCode, 400);
-  assert.equal(otherValidation.json().code, 'REQUEST_VALIDATION_FAILED');
+  assert.equal(otherValidation.json().code, 'UPLOAD_TYPE_MISMATCH');
 });
 
 test('video uploads retain per-file, multipart count, and private quota boundaries', async t => {
@@ -248,7 +248,7 @@ test('multipart receipt waits for raw EOF even after an otherwise complete final
 const nativeFixture = fileURLToPath(new URL('./fixtures/runtime-server.mjs', import.meta.url));
 
 function createNativeRuntime(dir: string) {
-  return new Runtime({ executable: process.execPath, args: [nativeFixture, 'steering'], cwd: dir, sandbox: 'danger-full-access' });
+  return new Runtime({ executable: process.execPath, args: [nativeFixture, 'steering'], cwd: dir });
 }
 
 test('video-only creation, mixed messages, and steering send private file references to the native runtime', async t => {
@@ -354,7 +354,7 @@ test('a rejected video send releases its claim and a lost reply is reconciled fr
 
 test('replaying accepted or uncertain video attachment requests across web lifecycles dispatches each native turn once', async t => {
   const { app, database, dir, headers, upload, runtime, restart } = await setup(t, cwd => new Runtime({
-    executable: process.execPath, args: [nativeFixture, 'recovery-browser'], cwd, sandbox: 'danger-full-access', idleMs: 60_000,
+    executable: process.execPath, args: [nativeFixture, 'recovery-browser'], cwd, idleMs: 60_000,
   }));
   const mp4 = await fixture('sample.mp4');
   const create = (server: typeof app, payload: object) => server.inject({ url: '/api/sessions', method: 'POST', headers, payload });
@@ -368,6 +368,10 @@ test('replaying accepted or uncertain video attachment requests across web lifec
   const unbound = await makeTask('persist-unbound');
   const original = await create(app, accepted);
   assert.equal(original.statusCode, 200, original.payload);
+  const first = original.json();
+  const readAcceptedClaim = () => database.prepare('SELECT claimed_thread_id AS thread,accepted_at AS accepted FROM uploads WHERE id=?').get(accepted.attachmentIds[0])!;
+  assert.equal(readAcceptedClaim().thread, `web:${first.conversationId}`);
+  assert.ok(readAcceptedClaim().accepted);
   const native = runtime as any;
   const transport = native.server;
   const request = transport.request.bind(transport);
@@ -379,8 +383,11 @@ test('replaying accepted or uncertain video attachment requests across web lifec
   const lost = await create(app, uncertain);
   assert.equal(lost.statusCode, 504, lost.payload);
   const threadId = lost.json().partial.threadId;
+  const origin = await app.inject({ url: `/api/conversation-aliases/native/${threadId}`, headers });
+  assert.equal(origin.statusCode, 200, origin.payload);
+  const claimThread = 'web:' + origin.json().conversationId;
   const readUncertainClaim = () => database.prepare('SELECT claimed_thread_id AS thread,accepted_at AS accepted FROM uploads WHERE id=?').get(uncertain.attachmentIds[0])!;
-  assert.deepEqual({ ...readUncertainClaim() }, { thread: threadId, accepted: null });
+  assert.deepEqual({ ...readUncertainClaim() }, { thread: claimThread, accepted: null });
 
   const runtimeCreate = native.create.bind(native);
   let unboundThreadId: string;
@@ -396,23 +403,39 @@ test('replaying accepted or uncertain video attachment requests across web lifec
   assert.equal(interrupted.statusCode, 504, interrupted.payload);
   assert.equal(interrupted.json().partial, undefined);
   const readUnboundClaim = () => database.prepare('SELECT claimed_thread_id AS thread,accepted_at AS accepted FROM uploads WHERE id=?').get(unbound.attachmentIds[0])!;
+  const interruptedOrigin = await app.inject({ url: `/api/conversation-aliases/native/${unboundThreadId!}`, headers });
+  assert.equal(interruptedOrigin.statusCode, 200, interruptedOrigin.payload);
+  assert.deepEqual({ ...readUnboundClaim() }, { thread: 'web:' + interruptedOrigin.json().conversationId, accepted: null });
+  // A Web exit before catch can still leave a pending group with only the native creation receipt.
+  database.prepare('UPDATE uploads SET claimed_thread_id=NULL WHERE id=?').run(unbound.attachmentIds[0]);
   assert.deepEqual({ ...readUnboundClaim() }, { thread: null, accepted: null });
 
   const secondLifetime = await restart();
+  const assertUnverified = (response: typeof original, nativeId: string, conversationId?: string) => {
+    assert.equal(response.statusCode, 504, response.payload);
+    assert.equal(response.json().code, 'RUNTIME_RESULT_UNKNOWN');
+    assert.equal(response.json().partial, undefined);
+    for (const id of [nativeId, conversationId, 'web:']) if (id) assert.equal(response.payload.includes(id), false, response.payload);
+  };
+  // The recovery fixture's account response has no stable user/workspace identity.
+  // Reopening an existing URL can verify attachment history independently of the create receipt.
   const replayAccepted = await create(secondLifetime.app, accepted);
-  assert.equal(replayAccepted.statusCode, 409, replayAccepted.payload);
+  assertUnverified(replayAccepted, first.threadId, first.conversationId);
   async function nativeSends() {
     const rpc = (await readFile(join(dir, 'rpc.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
-    return rpc.filter(({ method, clientId }) => method === 'turn/start' && [accepted.clientRequestId, uncertain.clientRequestId, unbound.clientRequestId].includes(clientId)).map(({ clientId }) => clientId);
+    return rpc.filter(({ method }) => method === 'turn/start').map(({ clientId }) => clientId);
   }
   const expectedSends = [accepted.clientRequestId, uncertain.clientRequestId, unbound.clientRequestId];
   assert.deepEqual(await nativeSends(), expectedSends);
-  assert.equal(replayAccepted.json().partial.threadId, original.json().threadId);
+  assert.equal(readAcceptedClaim().thread, `web:${first.conversationId}`);
+  assert.ok(readAcceptedClaim().accepted);
+  const acceptedHistory = await secondLifetime.app.inject({ url: `/api/sessions/${first.threadId}`,
+    headers: { ...headers, 'X-Web-Conversation': first.conversationId } });
+  assert.equal(acceptedHistory.statusCode, 200, acceptedHistory.payload);
+  assert.deepEqual(acceptedHistory.json().attachmentPreviews.map(({ uploadId }: any) => uploadId), accepted.attachmentIds);
   const replayUncertain = await create(secondLifetime.app, uncertain);
-  assert.equal(replayUncertain.statusCode, 504, replayUncertain.payload);
-  assert.equal(replayUncertain.json().code, 'RUNTIME_RESULT_UNKNOWN');
-  assert.equal(replayUncertain.json().partial.threadId, threadId);
-  assert.deepEqual({ ...readUncertainClaim() }, { thread: threadId, accepted: null });
+  assertUnverified(replayUncertain, threadId);
+  assert.deepEqual({ ...readUncertainClaim() }, { thread: claimThread, accepted: null });
 
   const history = await secondLifetime.app.inject({ url: `/api/sessions/${threadId}`, headers });
   assert.equal(history.statusCode, 200, history.payload);
@@ -420,14 +443,20 @@ test('replaying accepted or uncertain video attachment requests across web lifec
   assert.ok(readUncertainClaim().accepted);
 
   const replayUnbound = await create(secondLifetime.app, unbound);
-  assert.equal(replayUnbound.statusCode, 504, replayUnbound.payload);
-  assert.equal(replayUnbound.json().partial, undefined);
+  assertUnverified(replayUnbound, unboundThreadId!);
   assert.deepEqual({ ...readUnboundClaim() }, { thread: null, accepted: null });
   const recovered = await secondLifetime.app.inject({ url: `/api/sessions/${unboundThreadId!}`, headers });
   assert.equal(recovered.statusCode, 200, recovered.payload);
   assert.deepEqual(recovered.json().attachmentPreviews.map(({ uploadId }: any) => uploadId), unbound.attachmentIds);
-  assert.equal(readUnboundClaim().thread, unboundThreadId!);
+  const recoveredAlias=await secondLifetime.app.inject({url:'/api/conversation-aliases/native/'+unboundThreadId,headers});
+  assert.equal(recoveredAlias.statusCode,200,recoveredAlias.payload);
+  assert.equal(readUnboundClaim().thread,'web:'+recoveredAlias.json().conversationId);
   assert.ok(readUnboundClaim().accepted);
+  for (const { attachmentIds: [id] } of [accepted, uncertain, unbound]) {
+    const download = await secondLifetime.app.inject({ url: `/api/uploads/${id}`, headers });
+    assert.equal(download.statusCode, 200, download.payload);
+    assert.equal(sha256(download.rawPayload), sha256(mp4));
+  }
   assert.deepEqual(await nativeSends(), expectedSends);
 });
 

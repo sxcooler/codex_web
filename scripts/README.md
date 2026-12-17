@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | 后台启动（Windows）/ 前台启动（Linux） | `windows/start-server.cmd` | `linux/start-server.sh` |
 | 状态 | `windows/status-server.cmd` | `linux/status-server.sh` |
-| 移除登录自启 | `windows/uninstall-startup.cmd` | `systemctl --user disable --now 单元名` |
+| 移除登录自启 | `windows/uninstall-startup.cmd` | `systemctl --user disable 单元名` |
 | 停止 | `windows/stop-server.cmd` | `linux/stop-server.sh` |
 | 登录后自启 | `windows/install-startup.cmd -Start` | `linux/install-startup.sh --start` |
 | 私网 HTTPS（默认使用已有客户端） | `windows/configure-serve.cmd [-Port N] [-Interactive]` | `linux/configure-serve.sh [PORT] [--interactive]` |

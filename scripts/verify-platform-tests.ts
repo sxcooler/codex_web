@@ -59,11 +59,13 @@ async function verify(variant: string) {
     return runCases(linuxCases);
   }
   assert.equal(variant, 'portable', 'Use linux or portable');
-  const variables = ['PORTABLE_TEST_DIR', 'PORTABLE_TEST_CODEX', 'PORTABLE_TEST_UPDATE'];
+  const scenario=process.env.PORTABLE_TEST_AGENT??'codex';
+  assert.ok(['codex','antigravity','none'].includes(scenario),'Select codex, antigravity or none for PORTABLE_TEST_AGENT');
+  const variables = ['PORTABLE_TEST_DIR','PORTABLE_TEST_UPDATE',...(scenario==='none'?[]:[scenario==='codex'?'PORTABLE_TEST_CODEX':'PORTABLE_TEST_AGY'])];
   for (const key of variables) assert.ok(isAbsolute(process.env[key] ?? ''), `Set ${key} to an absolute path`);
-  const [directory, codex, update] = variables.map(key => process.env[key]!);
+  const [directory, update, binary] = variables.map(key => process.env[key]!);
   assert.ok((await stat(directory)).isDirectory(), 'Use a fresh extracted package directory');
-  for (const file of [codex, update]) assert.ok((await stat(file)).isFile(), `Expected a file: ${file}`);
+  for (const file of binary?[binary,update]:[update]) assert.ok((await stat(file)).isFile(), `Expected a file: ${file}`);
   const manifest = async () => JSON.parse(await readFile(join(directory, 'manifest.json'), 'utf8'));
   const commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8', windowsHide: true }).trim();
   const before = await manifest();

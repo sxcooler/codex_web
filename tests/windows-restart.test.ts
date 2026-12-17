@@ -11,9 +11,9 @@ function windowsPowerShell(){
   return join(process.env.SystemRoot!,'System32/WindowsPowerShell/v1.0/powershell.exe');
 }
 
-function fixtureInstance(root:string,options:{port?:number;diagnosticsEnabled?:boolean}={}){
+function fixtureInstance(root:string,options:{port?:number;diagnosticsEnabled?:boolean;maintenanceProtocol?:number}={}){
   const {port=3333,diagnosticsEnabled=false}=options;
-  return {root,token:'a'.repeat(64),port,pid:process.pid,origin:'http://localhost:'+port,diagnosticsEnabled};
+  return {root,token:'a'.repeat(64),port,pid:process.pid,origin:'http://localhost:'+port,diagnosticsEnabled,maintenanceProtocol:options.maintenanceProtocol??1};
 }
 
 async function setupWorker(root:string){
@@ -47,6 +47,7 @@ if(['--stop','--stop-if-idle','--stop-for-restart'].includes(args[0])){
   const expected=process.env.CODEX_WEB_EXPECTED_INSTANCE??null;
   write('stop-attempt',{args,expected});
   if(expected!==null&&expected!==instanceFingerprint(state))process.exit(8);
+  if(process.env.FIXTURE_BECAME_BUSY==='1'){console.error('Fixture active work');process.exit(3);}
   if(args[0]==='--stop-for-restart'){
     const request=JSON.parse(readFileSync(args.at(-1),'utf8').replace(/^\\uFEFF/,''));
     write('received-scope',request.forceScope);
@@ -55,7 +56,8 @@ if(['--stop','--stop-if-idle','--stop-for-restart'].includes(args[0])){
 }
 if(args[0]==='--background'){
   write('start-attempt',{args,expected:process.env.CODEX_WEB_EXPECTED_INSTANCE??null});
-  write('state',{...await managedServer(),token:'c'.repeat(64),pid:Number(process.env.FIXTURE_WORKER_PID),diagnosticsEnabled:args.includes('--diagnostics'),stopped:false});
+  write('state',{...await managedServer(),token:'c'.repeat(64),pid:Number(process.env.FIXTURE_WORKER_PID),diagnosticsEnabled:args.includes('--diagnostics'),stopped:false,
+    restartAttemptId:process.env.FIXTURE_WRONG_ATTEMPT==='1'?'e'.repeat(32):process.env.CODEX_WEB_RESTART_ATTEMPT_ID});
 }
 `);
   const session=spawnSync(windowsPowerShell(),['-NoProfile','-Command',`(Get-Process -Id ${process.pid}).SessionId`],{encoding:'utf8',windowsHide:true});
@@ -82,6 +84,25 @@ async function fixtureJson(root:string,name:string){
 }
 
 const forceScope={epoch:'approved-native',sessions:[{threadId:'approved-task',turnId:'approved-turn'}]};
+
+test('desktop preflight rejects a legacy maintenance protocol before any stop', {skip:process.platform!=='win32'}, async()=>{
+  const root=await mkdtemp(join(tmpdir(),'restart-legacy-'));
+  try{
+    const identity=await setupWorker(root);
+    await writeFile(join(root,'.local/web/state.json'),JSON.stringify(fixtureInstance(root,{maintenanceProtocol:0})));
+    const blocked=await runWorker(root,'legacy',identity,{checkOnly:true});
+    assert.equal(blocked.result.status,'failed');
+    assert.equal(blocked.result.stage,'precheck');
+    assert.equal(blocked.result.reasonCode,'protocol');
+    await assert.rejects(fixtureJson(root,'stop-attempt'),{code:'ENOENT'});
+    for(const maintenanceProtocol of [1,10]){
+      await writeFile(join(root,'.local/web/state.json'),JSON.stringify(fixtureInstance(root,{maintenanceProtocol})));
+      const allowed=await runWorker(root,'supported',identity,{checkOnly:true});
+      assert.equal(allowed.result.status,'ready');
+      assert.equal(allowed.result.maintenanceProtocol,maintenanceProtocol);
+    }
+  }finally{await rm(root,{recursive:true,force:true});}
+});
 
 test('direct restart schedules five seconds after preflight by default and honors a delay override', { skip: process.platform !== 'win32' }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'restart-delay-'));
@@ -143,6 +164,41 @@ test('diagnostic restart passes the requested flag to the new worker and preserv
   }finally{await rm(root,{recursive:true,force:true});}
 });
 
+test('worker verification binds the replacement instance to this restart attempt',{skip:process.platform!=='win32'},async()=>{
+  const root=await mkdtemp(join(tmpdir(),'restart-attempt-'));
+  try{
+    const identity=await setupWorker(root),state=fixtureInstance(root,{maintenanceProtocol:10}),attemptId='f'.repeat(32);
+    for(const wrongAttempt of [false,true]){
+      await writeFile(join(root,'.local/web/state.json'),JSON.stringify(state));
+      const {run,result}=await runWorker(root,'CodexWeb-Restart-'+attemptId,{...identity,environment:{FIXTURE_WRONG_ATTEMPT:wrongAttempt?'1':'0'},attemptId,maintenanceProtocol:10});
+      assert.equal(run.status,wrongAttempt?1:0,run.stderr);
+      assert.equal(result.stage,wrongAttempt?'verification':'verified');
+      assert.equal(result.attemptId,attemptId);
+      assert.equal(result.instanceAttemptId,wrongAttempt?'e'.repeat(32):attemptId);
+      assert.equal(result.oldStopped,true);
+      assert.notEqual(result.newPid,state.pid);
+      assert.equal(result.listenerVerified,!wrongAttempt);
+      assert.equal(result.httpStatus,wrongAttempt?0:200);
+    }
+  }finally{await rm(root,{recursive:true,force:true});}
+});
+
+test('new activity after preflight leaves the original service running',{skip:process.platform!=='win32'},async()=>{
+  const root=await mkdtemp(join(tmpdir(),'restart-new-work-'));
+  try{
+    const identity=await setupWorker(root),state=fixtureInstance(root);
+    await writeFile(join(root,'.local/web/state.json'),JSON.stringify(state));
+    const request={...identity,environment:{FIXTURE_BECAME_BUSY:'1'}};
+    assert.equal((await runWorker(root,'busy',request,{checkOnly:true})).result.status,'ready');
+    const {run,result}=await runWorker(root,'busy',request);
+    assert.equal(run.status,1,run.stderr);
+    assert.equal(result.stage,'not-stopped');
+    assert.equal(result.reasonCode,'activity');
+    assert.deepEqual(await fixtureJson(root,'state'),state);
+    await assert.rejects(fixtureJson(root,'start-attempt'),{code:'ENOENT'});
+  }finally{await rm(root,{recursive:true,force:true});}
+});
+
 test('restart worker refuses a replacement after preflight and at each stop command boundary',{skip:process.platform!=='win32'},async()=>{
   const root=await mkdtemp(join(tmpdir(),'codex restart replacement '));
   try{
@@ -162,13 +218,13 @@ test('restart worker refuses a replacement after preflight and at each stop comm
     await assert.rejects(fixtureJson(root,'stop-attempt'),{code:'ENOENT'});
     assert.deepEqual(await fixtureJson(root,'state'),replacement);
 
-    for(const [command,flags] of [
-      ['--stop',{}],
-      ['--stop-if-idle',{requireIdle:true}],
-      ['--stop-for-restart',{requireIdle:true,forceScope}],
+    for(const [mode,command,flags] of [
+      ['default','--stop-if-idle',{}],
+      ['require-idle','--stop-if-idle',{requireIdle:true}],
+      ['force','--stop-for-restart',{requireIdle:true,forceScope}],
     ] as const){
       await writeFile(stateFile,JSON.stringify(original));
-      const {run,result}=await runWorker(root,command.slice(2),{...request,...flags,environment:{FIXTURE_REPLACE_ON_STOP:'1'}});
+      const {run,result}=await runWorker(root,mode,{...request,...flags,environment:{FIXTURE_REPLACE_ON_STOP:'1'}});
       assert.equal(run.status,1,run.stdout+run.stderr);
       assert.equal(result.status,'failed');
       assert.match(result.message,/managed stop failed/i);

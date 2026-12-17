@@ -7,8 +7,13 @@ const renamedFile = 'docs/new name #guide.txt';
 const missingFile = 'docs/missing.txt';
 const recreatedFile = 'docs/recreated.txt';
 const binaryFile = 'assets/logo.bin';
+const sharedFile = 'src/same-path.txt';
+const conversationId = 'c4100000-0000-4000-8000-000000000001';
+const conversationUrl = '/conversations/' + conversationId;
 const diff = { hunks: [{ oldStart: 1, newStart: 1, oldLines: 0, newLines: 1, lines: [{ kind: 'add', newLine: 1, text: 'Content at diff time' }] }] };
 const commit = { id: 'a'.repeat(40), parents: [], subject: 'Change documentation', author: 'Demo Developer', date: '2026-11-26T08:00:00Z', refs: [] };
+const other = { ...commit, id: 'b'.repeat(40), subject: 'Commit on another branch' };
+const branches = [{ ref: 'refs/heads/main', name: 'main', current: true }, { ref: 'refs/heads/other', name: 'other', current: false }];
 const worktreeFiles = [
   { path: worktreeFile, status: 'M', added: 7, deleted: 2 },
   { path: missingFile, status: 'D', added: 0, deleted: 2 },
@@ -29,17 +34,19 @@ const labels = {
   },
 } as const;
 
-async function mockGitFiles(page: Page, locale: keyof typeof labels, latePath?: string, unconfirmedRepository?: string) {
-  const pendingEntry = latePath ? Promise.withResolvers<void>() : undefined;
+async function mockGitFiles(page: Page, locale: keyof typeof labels, latePath?: string, unconfirmedRepository?: string, snapshot?: {worktree:string[];staged:string[];count:number;fail?:boolean;revision?:string|null;historyPaths?:string[]}) {
+  let pendingEntry = latePath ? Promise.withResolvers<void>() : undefined;
   const pendingRepositories = unconfirmedRepository ? Promise.withResolvers<void>() : undefined;
   const opened: string[] = [], edited: string[] = [];
-  const errors: string[] = [];
+  const errors: string[] = [], statusReads: string[] = [];
   await page.addInitScript(({ language, latePath, unconfirmedRepository }) => {
     localStorage.setItem('codex-web:locale:v1', language);
     localStorage.setItem('codex-web:panels:v1', JSON.stringify({ version: 1, left: false, right: true }));
-    if (unconfirmedRepository) localStorage.setItem('codex.project-panel.git-files-project', JSON.stringify({ tab: 'history', history: { repository: unconfirmedRepository } }));
+    localStorage.setItem('codex.project-panel.git-files-project', JSON.stringify({
+      tab: 'history', history: { repository: unconfirmedRepository, uncommitted: !unconfirmedRepository },
+    }));
     window.EventSource = class extends EventTarget {
-      constructor() { super(); queueMicrotask(() => this.dispatchEvent(new Event('ready'))); }
+      constructor() { super(); queueMicrotask(() => this.dispatchEvent(new MessageEvent('ready', { data: JSON.stringify({ instance: 'git-files', projectCatalog: 0, sessions: 0, usage: 0 }) }))); }
       close() {}
     } as typeof EventSource;
     if (latePath) {
@@ -62,6 +69,7 @@ async function mockGitFiles(page: Page, locale: keyof typeof labels, latePath?: 
     else if (path === '/api/sessions') json = { data: [], nextCursor: null };
     else if (path === '/api/models') json = { data: [] };
     else if (path === '/api/permission-modes') json = { modes: [] };
+    else if (path === '/api' + conversationUrl) json = { conversationId, conversationUrl, source: 'native', sourceId: 'git-files', agentId: 'codex', legacyUrl: '/sessions/git-files' };
     else if (path === '/api/sessions/git-files') json = {
       project: { id: 'git-files-project', path: 'C:/work/demo' },
       thread: { id: 'git-files', cwd: 'C:/work/demo', turns: unconfirmedRepository ? [
@@ -70,7 +78,18 @@ async function mockGitFiles(page: Page, locale: keyof typeof labels, latePath?: 
       phase: 'IDLE',
       pending: [],
     };
-    else if (path.endsWith('/git/files')) json = { files: url.searchParams.get('repository') ? [] : url.searchParams.get('staged') === 'true' ? [{ path: stagedFile, status: 'A', added: 2, deleted: 0 }] : worktreeFiles };
+    else if (path.endsWith('/git/files')) {
+      const staged = url.searchParams.get('staged'); statusReads.push(staged ?? '');
+      if (snapshot) {
+        if (snapshot.fail && !url.searchParams.get('repository')) { status = 503; json = { error: 'Status temporarily unavailable' }; }
+        else {
+          const files = (paths:string[]) => paths.map(path => ({ path, status: 'M' }));
+          const result = url.searchParams.get('repository') ? { worktree: [], staged: [], count: 0, revision: other.id }
+            : { worktree: files(snapshot.worktree), staged: files(snapshot.staged), count: snapshot.count, revision: snapshot.revision === undefined ? commit.id : snapshot.revision };
+          json = staged === 'both' ? result : { files: staged === 'true' ? result.staged : result.worktree, revision: result.revision };
+        }
+      } else json = { files: url.searchParams.get('repository') ? [] : staged === 'true' ? [{ path: stagedFile, status: 'A', added: 2, deleted: 0 }] : worktreeFiles };
+    }
     else if (path.endsWith('/git/diff') || path.endsWith('/git/commit/diff')) json = diff;
     else if (path.endsWith('/git/repositories')) {
       await pendingRepositories?.promise;
@@ -79,8 +98,11 @@ async function mockGitFiles(page: Page, locale: keyof typeof labels, latePath?: 
         { path: nestedRepository, kind: 'nested', available: true },
       ], complete: true };
     }
-    else if (path.endsWith('/git/log')) json = { repository: true, commits: [commit], branches: [], nextCursor: null };
-    else if (path.endsWith('/git/commit')) json = { commit: { ...commit, message: commit.subject }, parent: null, files: [
+    else if (path.endsWith('/git/log')) {
+      const ref = url.searchParams.get('ref');
+      json = { repository: true, commits: snapshot && ref !== 'HEAD' ? ref === 'all' ? [other, commit] : [other] : [commit], branches: snapshot ? branches : [], nextCursor: null, revision: commit.id };
+    }
+    else if (path.endsWith('/git/commit')) json = { commit: { ...commit, message: commit.subject }, parent: null, files: snapshot?.historyPaths?.map(path => ({ path, added: 1, deleted: 0 })) ?? [
       { path: renamedFile, oldPath: 'docs/old name.txt', status: 'renamed', added: 6, deleted: 3 },
       { path: missingFile, status: 'deleted', added: 0, deleted: 3 },
       { path: recreatedFile, status: 'deleted', added: 0, deleted: 8 },
@@ -105,8 +127,220 @@ async function mockGitFiles(page: Page, locale: keyof typeof labels, latePath?: 
     await route.fulfill({ status, json });
   });
 
-  return { opened, edited, errors, releaseEntry: pendingEntry?.resolve, releaseRepositories: pendingRepositories?.resolve };
+  return { opened, edited, errors, statusReads, releaseEntry: pendingEntry?.resolve, releaseRepositories: pendingRepositories?.resolve,
+    holdNextEntry: () => (pendingEntry = Promise.withResolvers<void>()).resolve };
 }
+
+for (const width of [1440, 390]) for (const locale of ['zh-CN', 'en'] as const) {
+  test(`uncommitted graph row and HEAD align in ${locale} at ${width}px`, async ({ page }, info) => {
+    await page.setViewportSize({ width, height: 900 });
+    const snapshot = { worktree: [sharedFile, ...Array.from({ length: 8 }, (_, i) => `draft-${i}.txt`)], staged: [sharedFile], count: 9 };
+    const { statusReads, errors } = await mockGitFiles(page, locale, undefined, undefined, snapshot);
+    await page.goto('/sessions/git-files');
+    if (width <= 1280) await page.locator('[data-panel-toggle="right"]').click();
+    const graph = page.locator('.git-commit-graph'), first = graph.locator('.git-uncommitted'), ordinary = graph.locator('.git-commit');
+    await expect(first.locator('.commit-summary')).toHaveText(locale === 'en' ? 'Uncommitted Changes (9)' : '未提交变更（9）');
+    await expect(page.locator('.git-change-group .git-file-diff')).toHaveCount(10);
+    expect(statusReads).toEqual(['both']);
+    const measure = await graph.evaluate(node => {
+      const rect = (selector:string) => node.querySelector(selector)!.getBoundingClientRect();
+      const row = rect('.git-uncommitted'), circle = rect('circle.git-worktree-node');
+      return { height: row.height, centerError: Math.abs((circle.top + circle.bottom - row.top - row.bottom) / 2), summaryError: Math.abs(rect('.git-commit .commit-summary').left - rect('.git-uncommitted .commit-summary').left), selected: getComputedStyle(node.querySelector('.git-uncommitted')!).backgroundColor, ordinary: getComputedStyle(node.querySelector('.git-commit')!).backgroundColor };
+    });
+    expect(measure.height).toBe(48); expect(measure.centerError).toBeLessThanOrEqual(1); expect(measure.summaryError).toBeLessThanOrEqual(1);
+    expect(measure.selected).not.toBe(measure.ordinary);
+    await ordinary.focus(); await page.keyboard.press('Shift+Tab'); await expect(first).toBeFocused();
+    await expect(first).toHaveCSS('outline-width', '2px');
+    await page.screenshot({ path: info.outputPath('git-uncommitted-focus.png') });
+    await ordinary.press('Enter'); await expect(ordinary).toHaveAttribute('aria-pressed', 'true');
+    await first.press('Space'); await expect(first).toHaveAttribute('aria-pressed', 'true');
+    const branch = page.locator('.git-history-controls select').last();
+    await branch.selectOption('all'); await expect(ordinary).toHaveCount(2);
+    const end = await graph.locator('path.git-worktree-link').evaluate((path:SVGPathElement) => {
+      const { x, y } = path.getPointAtLength(path.getTotalLength()); return { x, y };
+    });
+    const head = graph.locator('circle').nth(2);
+    expect(end.x).toBeCloseTo(Number(await head.getAttribute('cx'))); expect(end.y).toBeCloseTo(Number(await head.getAttribute('cy')));
+    await branch.selectOption('refs/heads/other');
+    await expect(graph.locator('path.git-worktree-link')).toHaveCount(0); await expect(first).toContainText('main');
+    await page.screenshot({ path: info.outputPath('git-filtered-uncommitted.png') });
+    expect(statusReads).toEqual(['both']); expect(errors).toEqual([]);
+  });
+}
+
+for (const operation of ['open', 'edit'] as const) test(`shared Git file only reports a failed ${operation} on the triggering group`, async ({ page }, info) => {
+  const snapshot = { worktree: [sharedFile], staged: [sharedFile], count: 1 };
+  await mockGitFiles(page, 'en', undefined, undefined, snapshot);
+  await page.goto('/sessions/git-files');
+  const rows = page.locator('.git-change-group .git-file-row');
+  await expect(rows).toHaveCount(2);
+  const description = labels.en[operation](sharedFile);
+  for (const index of [0, 1]) {
+    const trigger = rows.nth(index).getByRole('button', { name: description, exact: true });
+    await trigger.press('Enter');
+    await expect(rows.nth(index).getByRole('alert')).toHaveText(operation === 'edit' ? labels.en.editMissing : labels.en.unavailable);
+    await expect(trigger).toBeFocused(); await expect(trigger).toHaveAttribute('aria-describedby');
+    await expect(rows.nth(1 - index).getByRole('alert')).toHaveCount(0);
+    await expect(rows.nth(index).locator('.git-file-diff')).toHaveAttribute('aria-selected', 'false');
+    await page.screenshot({ path: info.outputPath(`git-${operation}-group-${index}.png`) });
+  }
+});
+
+test('worktree and staged trees keep independent expansion and complete action paths',async({page},info)=>{
+  const path=worktreeFile;
+  const worktree=[path,...Array.from({length:20},(_,i)=>`src/draft-${i}.txt`)];
+  const stagedPaths=[stagedFile,...worktree.slice(1)];
+  await mockGitFiles(page,'en',undefined,undefined,{worktree,staged:stagedPaths,count:worktree.length+1});
+  await page.goto('/sessions/git-files');
+  const changed=page.getByRole('tree',{name:'Working tree',exact:true}),staged=page.getByRole('tree',{name:'Staged',exact:true});
+  const folder=changed.getByRole('treeitem',{name:'src',exact:true}),stagedFolder=staged.getByRole('treeitem',{name:'src',exact:true});
+  await expect(folder).toHaveAttribute('aria-expanded','true');
+  await expect(stagedFolder).toHaveAttribute('aria-expanded','true');
+  await folder.press('ArrowLeft');
+  await expect(folder).toHaveAttribute('aria-expanded','false');
+  await expect(stagedFolder).toHaveAttribute('aria-expanded','true');
+  await folder.press('ArrowRight');
+  const changedFile=changed.locator(`[data-path="${path}"]`);
+  await expect(changedFile).toBeVisible();
+  await expect(changed.getByRole('button',{name:labels.en.open(path),exact:true})).toBeVisible();
+  for(const [tree,file] of [[changed,path],[staged,stagedFile]] as const){
+    const edit=tree.getByRole('button',{name:labels.en.edit(file),exact:true});
+    await edit.press('Enter');
+    await expect(page.locator('.preview-shell:modal .cm-content')).toHaveText('Working copy of '+file);
+    await page.getByRole('button',{name:labels.en.done,exact:true}).click();
+    await expect(edit).toBeFocused();
+  }
+  await page.screenshot({path:info.outputPath('git-worktree-and-staged.png')});
+  await folder.press('ArrowLeft');
+  await expect(changedFile).toHaveCount(0);
+  await expect(staged.locator(`[data-path="${stagedFile}"]`)).toBeVisible();
+});
+
+for (const width of [1440, 390]) for (const locale of ['zh-CN', 'en'] as const) {
+  test(`Git file lists offer bulk expansion in ${locale} at ${width}px`, async ({ page }, info) => {
+    const language = locale === 'en'
+      ? { collapse: 'Collapse all', expand: 'Expand all', refresh: '↻ Refresh' }
+      : { collapse: '全部收起', expand: '全部展开', refresh: '↻ 刷新' };
+    const worktree = ['README.md', worktreeFile, ...Array.from({ length: 20 }, (_, i) => `src/features/nested-${i}.txt`)];
+    const staged = [stagedFile, 'docs/guide.md'];
+    const historyPaths = ['README.md', ...Array.from({ length: 21 }, (_, i) => `docs/history/file-${i}.md`)];
+    const snapshot = { worktree, staged, count: worktree.length + staged.length, historyPaths };
+    await page.setViewportSize({ width, height: 900 });
+    const { errors, statusReads } = await mockGitFiles(page, locale, undefined, undefined, snapshot);
+    await page.goto('/sessions/git-files');
+    if (width <= 1280) await page.locator('[data-panel-toggle="right"]').click();
+
+    const uncommitted = page.locator('.uncommitted-files-section');
+    const groups = uncommitted.locator('.git-change-group');
+    const worktreeRows = groups.first().locator('.git-file-diff'), stagedRows = groups.last().locator('.git-file-diff');
+    const collapse = uncommitted.getByRole('button', { name: language.collapse, exact: true });
+    const expand = uncommitted.getByRole('button', { name: language.expand, exact: true });
+    await expect(collapse).toBeVisible();
+    await expect(worktreeRows).toHaveCount(worktree.length);
+    await expect(stagedRows).toHaveCount(staged.length);
+    const heading = uncommitted.locator('.panel-section-toggle');
+    await heading.focus();
+    await page.keyboard.press('Tab');
+    await expect(collapse).toBeFocused();
+    await expect(collapse).toHaveCSS('outline-width', '2px');
+    const headingBox = await heading.boundingBox(), controlBox = await collapse.boundingBox();
+    expect(controlBox!.x - headingBox!.x - headingBox!.width).toBeGreaterThanOrEqual(width <= 680 ? 6 : 8);
+    await page.screenshot({ path: info.outputPath('git-expanded-focus.png') });
+
+    await page.keyboard.press('Space');
+    await expect(expand).toBeFocused();
+    await expect(worktreeRows).toHaveCount(1);
+    await expect(stagedRows).toHaveCount(0);
+    snapshot.worktree = [...worktree, 'fresh-draft.md'];
+    snapshot.count++;
+    await page.getByRole('button', { name: language.refresh, exact: true }).click();
+    await expect.poll(() => statusReads.length).toBe(2);
+    await expect(worktreeRows).toHaveCount(2);
+    await expect(stagedRows).toHaveCount(0);
+    await expect(expand).toBeVisible();
+    await expand.click();
+    await expect(worktreeRows).toHaveCount(snapshot.worktree.length);
+    await expect(stagedRows).toHaveCount(staged.length);
+    const folder = groups.first().locator('[data-path="src/"]');
+    await folder.press('ArrowLeft');
+    await expect(stagedRows).toHaveCount(staged.length);
+    await expect(expand).toBeVisible();
+    await expand.click();
+    await expect(worktreeRows).toHaveCount(snapshot.worktree.length);
+
+    await page.locator('.git-commit').first().click();
+    const history = page.locator('.commit-files-section');
+    const historyRows = history.locator('.git-file-diff');
+    await expect(historyRows).toHaveCount(historyPaths.length);
+    const collapseHistory = history.getByRole('button', { name: language.collapse, exact: true });
+    await collapseHistory.click();
+    await expect(historyRows).toHaveCount(1);
+    await page.screenshot({ path: info.outputPath('git-history-collapsed.png') });
+    await history.getByRole('button', { name: language.expand, exact: true }).click();
+    await expect(historyRows).toHaveCount(historyPaths.length);
+    await expect(page.locator('vite-error-overlay')).toHaveCount(0);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    expect(errors).toEqual([]);
+  });
+}
+
+test('a failed status refresh keeps the count and details for that repository until retry', async ({ page }) => {
+  const snapshot = { worktree: [sharedFile], staged: [] as string[], count: 1, fail: true, revision: commit.id };
+  const { statusReads } = await mockGitFiles(page, 'en', undefined, undefined, snapshot);
+  await page.goto('/sessions/git-files');
+  const panel = page.locator('#right-sidebar'), row = panel.locator('.git-uncommitted'), error = panel.locator('.git-status-error');
+  await expect(error).toContainText('Status temporarily unavailable');
+  await expect(row).toHaveCount(0);
+  const retry = error.getByRole('button', { name: 'Retry' });
+  snapshot.fail = false; await retry.click();
+  await expect(row).toContainText('Uncommitted Changes (1)');
+  await expect(panel.locator('.git-change-group .git-file-diff')).toHaveCount(1);
+  snapshot.fail = true; await panel.getByRole('button', { name: '↻ Refresh' }).click();
+  await expect(error).toBeVisible(); await expect(row).toContainText('Uncommitted Changes (1)');
+  await expect(panel.locator('.git-change-group .git-file-diff')).toHaveCount(1);
+  snapshot.fail = false; snapshot.revision = other.id; await retry.click();
+  await expect(error).toHaveCount(0); await expect(panel.locator('.git-worktree-link')).toHaveCount(0);
+  snapshot.worktree = []; snapshot.count = 0;
+  await panel.getByRole('button', { name: '↻ Refresh' }).click(); await expect(row).toHaveCount(0);
+  await panel.getByRole('combobox', { name: 'Git repository' }).selectOption(nestedRepository);
+  await expect.poll(() => statusReads).toEqual(Array(6).fill('both'));
+  await expect(row).toHaveCount(0);
+});
+
+test('history can still display the two single groups from an older server', async ({ page }) => {
+  const { statusReads } = await mockGitFiles(page, 'en');
+  await page.route(url => url.pathname.endsWith('/git/files') && url.searchParams.get('staged') === 'both', route => route.fulfill({ status: 400, json: { error: 'Invalid request', code: 'REQUEST_VALIDATION_FAILED' } }));
+  await page.goto('/sessions/git-files');
+  const panel = page.locator('#right-sidebar');
+  await expect(panel.locator('.git-uncommitted')).toContainText('Uncommitted Changes (4)');
+  await expect(panel.locator('.git-change-group .git-file-diff')).toHaveCount(4);
+  expect(statusReads.sort()).toEqual(['false', 'true']);
+  await expect(panel.locator('.git-status-error')).toHaveCount(0);
+});
+
+test('a removed action row leaves one list error and late errors are dropped after changing repositories', async ({ page }, info) => {
+  const snapshot = { worktree: [sharedFile], staged: [sharedFile], count: 1 };
+  const { opened, releaseEntry, holdNextEntry } = await mockGitFiles(page, 'en', sharedFile, undefined, snapshot);
+  await page.goto(conversationUrl);
+  const panel = page.locator('#right-sidebar'), rows = panel.locator('.git-change-group .git-file-row');
+  const action = labels.en.open(sharedFile);
+  await rows.first().getByRole('button', { name: action }).press('Enter');
+  await expect.poll(() => opened).toEqual([sharedFile]);
+  snapshot.worktree = [];
+  await panel.getByRole('button', { name: 'Fetch remote updates' }).click();
+  await expect(rows).toHaveCount(1);
+  await deliverLateEntry(page, sharedFile, releaseEntry!);
+  await expect(panel.locator('.change-details').getByRole('alert')).toHaveText(sharedFile + ' · ' + labels.en.unavailable);
+  await expect(rows.first().getByRole('alert')).toHaveCount(0);
+  await page.screenshot({ path: info.outputPath('git-removed-action-error.png') });
+  const releaseNext = holdNextEntry();
+  await rows.first().getByRole('button', { name: action }).press('Enter');
+  await expect.poll(() => opened).toEqual([sharedFile, sharedFile]);
+  await panel.getByRole('combobox', { name: 'Git repository' }).selectOption(nestedRepository);
+  await expect(rows).toHaveCount(0);
+  await deliverLateEntry(page, sharedFile, releaseNext);
+  await expect(panel.getByText(labels.en.unavailable)).toHaveCount(0);
+});
 
 async function deliverLateEntry(page: Page, path: string, releaseEntry: () => void, operation: 'entry' | 'edit' = 'entry') {
   const delivered = page.waitForResponse(response => {
@@ -137,7 +371,7 @@ for (const width of [1440, 390]) for (const locale of ['zh-CN', 'en'] as const) 
       await expect(button(copy.files)).toBeFocused();
     };
 
-    const diffButton = panel.getByRole('button', { name: new RegExp('^src/work tree #draft') });
+    const diffButton = panel.locator(`.git-file-diff[data-path="${worktreeFile}"]`);
     await diffButton.click();
     await expect(preview).toContainText('Content at diff time');
     expect(opened).toEqual([]);
@@ -161,7 +395,7 @@ for (const width of [1440, 390]) for (const locale of ['zh-CN', 'en'] as const) 
     await button(copy.history).click();
     await expect(uncommitted).toHaveAttribute('aria-pressed', 'true');
     await expect(openInFiles(missingFile)).toHaveCount(0);
-    await panel.locator('.git-file-diff').filter({hasText:missingFile}).click();
+    await panel.locator(`.git-file-diff[data-path="${missingFile}"]`).click();
     await expect(preview).toContainText('Content at diff time');
 
     await openInFiles(stagedFile).click();
@@ -172,7 +406,7 @@ for (const width of [1440, 390]) for (const locale of ['zh-CN', 'en'] as const) 
     await button(copy.history).click();
     await panel.getByRole('combobox', { name: copy.repository }).selectOption(nestedRepository);
     await panel.getByRole('button', { name: new RegExp(commit.subject) }).click();
-    await panel.getByRole('button', { name: /^docs\/old name.txt → docs\/new name/ }).click();
+    await panel.getByRole('treeitem', { name: /^docs\/old name.txt → new name/ }).click();
     const historyDialog = panel.locator('dialog:modal');
     await expect(historyDialog).toContainText('Content at diff time');
     await page.keyboard.press('Escape');
@@ -215,7 +449,7 @@ for (const width of [1440, 390]) for (const locale of ['zh-CN', 'en'] as const) 
       await expect(history).toHaveAttribute('aria-pressed', 'true');
       await expect(pencil(path)).toBeFocused();
     };
-    const diffButton = panel.locator('.git-file-diff').filter({ hasText: worktreeFile });
+    const diffButton = panel.locator(`.git-file-diff[data-path="${worktreeFile}"]`);
     await diffButton.click();
     const open = panel.getByRole('button', { name: copy.open(worktreeFile), exact: true }), edit = pencil(worktreeFile);
     await expect(edit).toBeVisible({ timeout: 2500 });
@@ -227,7 +461,7 @@ for (const width of [1440, 390]) for (const locale of ['zh-CN', 'en'] as const) 
     if (width === 390) expect(Math.min(b.width, b.height)).toBeGreaterThanOrEqual(44);
     await page.screenshot({ path: info.outputPath('git-edit-focused.png') });
     await selectAndFinish(worktreeFile);
-    await expect(diffButton).toHaveAttribute('aria-pressed', 'true');
+    await expect(diffButton).toHaveAttribute('aria-selected', 'true');
     await selectAndFinish(worktreeFile);
     await expect(pencil(missingFile)).toHaveCount(0);
     await selectAndFinish(stagedFile);
@@ -281,7 +515,7 @@ for (const operation of ['entry', 'edit'] as const) test('a late history ' + ope
   const action = operation === 'edit' ? labels.en.edit : labels.en.open;
   await panel.getByRole('button', { name: action(latePath), exact: true }).click();
   await expect.poll(() => operation === 'edit' ? edited : opened).toEqual([latePath]);
-  await panel.getByRole('button', { name: /^docs\/recreated.txt / }).click();
+  await panel.locator(`.git-file-diff[data-path="${recreatedFile}"]`).click();
   const dialog = panel.locator('dialog:modal');
   await expect(dialog).toContainText('Content at diff time');
   await deliverLateEntry(page, latePath, releaseEntry!, operation);
@@ -293,10 +527,12 @@ test('a late worktree file lookup leaves the current project selection intact', 
   const { opened, releaseEntry } = await mockGitFiles(page, 'en', worktreeFile);
   await page.goto('/tests/git-fetch-notice.html');
   const panel = page.locator('#right-sidebar');
+  await panel.locator('.git-uncommitted').click();
   await expect(panel.getByRole('button', { name: labels.en.edit(worktreeFile), exact: true })).toHaveCount(0);
   await panel.getByRole('button', { name: labels.en.open(worktreeFile), exact: true }).click();
   await expect.poll(() => opened).toEqual([worktreeFile]);
   await page.evaluate(() => (window as any).renderNoticeSession('other-session', 'other-project'));
+  await panel.locator('.git-uncommitted').click();
   await panel.getByRole('button', { name: labels.en.open(stagedFile), exact: true }).click();
   const preview = panel.locator('.preview-content:visible');
   await expect(preview).toContainText('Working copy of ' + stagedFile);

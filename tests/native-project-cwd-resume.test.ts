@@ -2,18 +2,22 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {join} from 'node:path';
 import {Runtime} from '../src/codex/runtime.ts';
+import {connectTestPeer} from './fixtures/connected-runtime.ts';
 
 const cwd=process.cwd(),target=join(cwd,'target');
 const policy=(kind:string,directory:string)=>({mode:'custom',approvalPolicy:'on-request',approvalsReviewer:'user',sandbox:kind==='workspaceWrite'?{type:kind,writableRoots:[directory],networkAccess:false,excludeTmpdirEnvVar:true,excludeSlashTmp:true}:kind==='readOnly'?{type:kind,networkAccess:false}:{type:kind}});
 const native=(kind:string,directory=target)=>({thread:{id:'one',cwd:directory,projectId:'p',status:{type:'idle'},turns:[]},cwd:directory,model:'fixture',modelProvider:'openai',reasoningEffort:null,approvalPolicy:'on-request',approvalsReviewer:'user',sandbox:policy(kind,directory).sandbox});
 async function fixture(t:any,kind:string){
   const runtime=new Runtime({executable:'unused',cwd}),internal=runtime as any; t.after(()=>runtime.close());let reads=0,turns=0,resumes=0;
+  connectTestPeer(runtime);
   const state=internal.state('one');Object.assign(state,{cwd,loaded:true,nativeStatus:{type:'idle'},permissions:policy(kind,cwd)});
   let response=native(kind),header=native(kind).thread;
   t.mock.method(runtime,'threadHeaderRead',async()=>++reads===1?native(kind,cwd).thread:native(kind).thread);
   t.mock.method(internal,'call',async()=>({thread:header}));
   t.mock.method(internal,'resolvePermissions',async(_mode:any,directory:string,previous:any)=>{assert.equal(directory,target);if(previous)assert.deepEqual(previous.sandbox,policy(kind,target).sandbox);return policy(kind,directory);});
-  t.mock.method(internal,'mutation',async(method:string)=>{if(method==='thread/resume'){resumes++;return response;}return {};});
+  t.mock.method(internal,'mutation',async(method:string,_params:unknown,_context:unknown,_guard:unknown,beforeSend?:()=>void)=>{
+    beforeSend?.();if(method==='thread/resume'){resumes++;return response;}return {};
+  });
   t.mock.method(internal,'startTurn',async(_id:any,_text:any,_input:any,_state:any,permissions:any)=>{turns++;assert.deepEqual(permissions.sandbox,policy(kind,target).sandbox);state.reserved=false;return {threadId:'one'};});
   await runtime.setThreadCwd('one',target,'p');
   return {runtime,state,counts:()=>({turns,resumes}),response,header};
@@ -43,7 +47,7 @@ for(const changed of ['cwd','project'])test(`verified settings identity remains 
 test('external cwd notifications revoke old grants until authoritative open verifies new identity and permissions',async t=>{
  const runtime=new Runtime({executable:'unused',cwd}),internal=runtime as any;t.after(()=>runtime.close());const state=internal.state('one');let turns=0,resumes=0;
  Object.assign(state,{cwd,loaded:true,nativeStatus:{type:'idle'},permissions:policy('dangerFullAccess',cwd)});
- t.mock.method(internal,'getServer',async()=>({}));t.mock.method(internal,'loadThread',async()=>native('readOnly').thread);
+ connectTestPeer(runtime);t.mock.method(internal,'loadThread',async()=>native('readOnly').thread);
  t.mock.method(internal,'call',async(method:string)=>method==='thread/read'?{thread:native('readOnly').thread}:{data:[],nextCursor:null});
  t.mock.method(internal,'resolvePermissions',async(_mode:any,directory:string,previous:any)=>{assert.equal(directory,target);if(previous)assert.deepEqual(previous,policy('readOnly',target),'only newly verified grants may be reused');return policy('readOnly',target);});
  t.mock.method(internal,'mutation',async()=>{resumes++;return native('readOnly');});

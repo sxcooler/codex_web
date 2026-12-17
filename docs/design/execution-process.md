@@ -57,14 +57,14 @@
 
 | 验证 | 结果与证据 |
 | --- | --- |
-| 项目 Node 套件 `npm test` | 752 项：747 通过、5 跳过、0 失败/取消，[完整日志](../../.local/sleep-process-tests-final.log)。跳过为 4 项 Linux 场景及 1 项依赖解压发布包的检查。 |
-| Chrome 1280×900 / 390×900 | 两档均通过，[最终日志](../../.local/sleep-process-browser-accepted.log)。使用真实 TurnMessages 与隔离模拟接口；Browser plugin not available，使用仓库现有 Playwright/Chrome 回归。 |
+| 项目 Node 套件 `npm test` | 752 项：747 通过、5 跳过、0 失败/取消，完整日志（未随源码发布）。跳过为 4 项 Linux 场景及 1 项依赖解压发布包的检查。 |
+| Chrome 1280×900 / 390×900 | 两档均通过，最终日志（未随源码发布）。使用真实 TurnMessages 与隔离模拟接口；Browser plugin not available，使用仓库现有 Playwright/Chrome 回归。 |
 | UI 检查 | 标题及 URL 正确、非空、无 Vite 错误浮层、无 pageerror/console error、无横向溢出。终态只显示一个 4 项执行过程；等待详情更新后保留外层/记录/详情展开，异常等待显示“已中止”，最终回答和未知类型仍外显。已有正文、插话、异步问题、通知定位、延迟输出与生命周期回归通过。 |
-| 类型与构建 | `npx tsc --noEmit` 成功；[Vite 构建日志](../../.local/sleep-process-build-final.log)成功，保留已有大于 500k 的分包警告。 |
-| dist 及线上核对 | 2026-10-13 14:30:28 +08，首页及 4 个入口资源 HTTP 200，与本地构建逐字节一致；入口 JS 为 `index-BKPdT1Vz.js`。[部署结果 JSON](../../.local/web/sleep-process-deployment-result.json)。刷新页面加载新版，无需后台重启。 |
+| 类型与构建 | `npx tsc --noEmit` 成功；Vite 构建日志（未随源码发布）成功，保留已有大于 500k 的分包警告。 |
+| dist 及线上核对 | 2026-10-13 14:30:28 +08，首页及 4 个入口资源 HTTP 200，与本地构建逐字节一致；入口 JS 为 `index-BKPdT1Vz.js`。部署结果 JSON（未随源码发布）。刷新页面加载新版，无需后台重启。 |
 
-已目视检查[桌面收起态](../../.local/compact-ui-20261009/turn-activity-browser/1791872965300/sleep-collapsed-1280.png)与[窄屏展开态](../../.local/compact-ui-20261009/turn-activity-browser/1791872965300/sleep-expanded-390.png)。这些日志、截图及部署结果是本机证据，位于 Git 忽略目录，不随源码提交分发。
+已目视检查桌面收起态（未随源码发布）与窄屏展开态（未随源码发布）。这些日志、截图及部署结果是本机证据，位于 Git 忽略目录，不随源码提交分发。
 
-保留失败分母：新增单元红测 18 项中 16 通过、2 失败，均为等待错误拆组（[日志](../../.local/sleep-process-unit-red.log)）。首次浏览器尚未到断言，因 Vite 冷启动导航超过 30 秒失败（[日志](../../.local/sleep-process-browser-red.log)）；测试服务改为先预热样式，页面超时与交互断言不变。重跑准确复现 1280 档 1 次分组失败，实际 2 个执行过程、期望 1 个，390 档未执行（[日志](../../.local/sleep-process-browser-red-confirmed.log)）。补入类型后两档通过，再加控制台错误捕获完成最终验收。
+保留失败分母：新增单元红测 18 项中 16 通过、2 失败，均为等待错误拆组（日志（未随源码发布））。首次浏览器尚未到断言，因 Vite 冷启动导航超过 30 秒失败（日志（未随源码发布））；测试服务改为先预热样式，页面超时与交互断言不变。重跑准确复现 1280 档 1 次分组失败，实际 2 个执行过程、期望 1 个，390 档未执行（日志（未随源码发布））。补入类型后两档通过，再加控制台错误捕获完成最终验收。
 
 此次只验证前端投影及隔离浏览器行为，未操作真实原生会话、重启服务或验证实体手机。等待时长只展示条目提供的原始字段，不代表验证了真实计时准确性。

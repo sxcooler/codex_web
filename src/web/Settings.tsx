@@ -10,14 +10,22 @@ import {InstructionsSettings} from './InstructionsSettings.tsx';
 import {InstalledPlugins} from './InstalledPlugins.tsx';
 import {readSendShortcut,writeSendShortcut,type SendShortcut} from './preferences.ts';
 import {WebSettings} from './WebSettings.tsx';
+import type {AgentDescriptor} from '../harness.ts';
+import {AgentNativePlugins} from './AgentNativePlugins.tsx';
+import {ConversationUsageButton} from './ConversationUsage.tsx';
+import {legacyAcp} from './AgentOptions.tsx';
 
 export type SettingsProject={id:string;name:string;path:string};
 export type DraftActions={save:()=>Promise<boolean>;discard:()=>void;isSaving?:()=>boolean};
 export type DraftProps={onDirtyChange:(dirty:boolean)=>void;onLeave:(proceed:()=>void)=>void;actions:MutableRefObject<DraftActions|null>};
 
-export function Settings({onChanged,projects,route}:{onChanged:()=>void;projects:SettingsProject[];route:string}){
+export function Settings({onChanged,projects,route,agents,agentsChecking,nativeSettings,nativeUsage}:{onChanged:()=>void;projects:SettingsProject[];route:string;agents:AgentDescriptor[]|null;agentsChecking:boolean;nativeSettings:boolean;nativeUsage:boolean}){
  const {t,text}=useLocale();
- const sections=[['general',t("settings.general")],['configuration',t("settings.configuration")],['personalization',t("settings.personalization")],['usage',t("settings.usage")],['plugins',t("extensions.title")],['web','Codex Web']] as const;
+ const native=agents?.find(agent=>agent.view==='native');
+ const adapters=agents?.filter(agent=>agent.view==='standard')??[];
+ const plugins=adapters.filter(agent=>agent.available&&(agent.operations?.plugins?.state==='supported'||legacyAcp(agent.id,agent)));
+ const sections=([['general',t('settings.general')],['web','Codex Web'],['configuration',t('settings.configuration')],['personalization',t('settings.personalization')],['usage',t('settings.usage')],['plugins',t('extensions.title')]] as const)
+  .filter(([id])=>id==='configuration'||id==='personalization'?nativeSettings||agentsChecking:id==='plugins'?nativeSettings||agentsChecking||plugins.length>0:true);
   const panes=usePanes(),requested=new URLSearchParams(route.split('?')[1]??'').get('section');
   const [section,label]=sections.find(([id])=>id===requested)??sections[0];
   const instructions=section==='personalization'&&new URLSearchParams(route.split('?')[1]??'').get('view')==='instructions',scroll=useRef<HTMLDivElement>(null);
@@ -36,9 +44,16 @@ export function Settings({onChanged,projects,route}:{onChanged:()=>void;projects
   const returnFromInstructions=(saved:boolean)=>{onDirtyChange(false);setPending(null);setInstructionNotice(saved?msg("settings.instructions.saved"):'');if(saved&&pending)pending();else navigate('/settings?section=personalization');};
   return <main className="settings" inert={panes.mobile&&panes.drawer!==null}>
     <header className="settings-header"><h1>{t("settings.title")}</h1><label className="settings-mobile-navigation">{t("settings.categories")}<select aria-label={t("settings.categories")} value={section} onChange={event=>navigate('/settings?section='+event.target.value)}>{sections.map(([id,name])=><option key={id} value={id}>{name}</option>)}</select></label></header>
-    <div className="settings-layout"><nav className="settings-navigation" aria-label={t("settings.categories")}><p className="settings-nav-group">Codex</p>{sections.map(([id,name])=><div key={id}>{id==='web'?<p className="settings-nav-group">Codex Web</p>:null}<a href={'/settings?section='+id} aria-current={section===id?'page':undefined} onClick={event=>{if(event.button||event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;event.preventDefault();navigate('/settings?section='+id);}}>{name}</a></div>)}</nav>
+    <div className="settings-layout"><nav className="settings-navigation" aria-label={t("settings.categories")}>{sections.map(([id,name])=><div key={id}>
+      {id==='configuration'?<p className="settings-nav-group settings-provider-group">{native?.label??'Codex'}</p>:id==='general'?<p className="settings-nav-group">Codex Web</p>:null}
+      <a href={'/settings?section='+id} aria-current={section===id?'page':undefined} onClick={event=>{if(event.button||event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;event.preventDefault();navigate('/settings?section='+id);}}>{name}</a></div>)}</nav>
       <section className="settings-section" aria-labelledby="settings-section-title"><h2 id="settings-section-title" className="settings-section-title">{instructions?t("settings.instructions.title"):label}</h2><div ref={scroll} className="settings-scroll"><div className="settings-content">
-      {section==='general'?<><BrowserGeneral/><ConfigSettings key="speed" mode="speed" projects={projects} {...draftProps}/></>:section==='usage'?<AccountUsagePanel/>:section==='configuration'?<ConfigSettings key="config" projects={projects} {...draftProps}/>:section==='personalization'?instructions?<><a className="settings-back" href="/settings?section=personalization" onClick={event=>{event.preventDefault();navigate('/settings?section=personalization');}}>{t("settings.instructions.back")}</a><InstructionsSettings projects={projects} onReturn={returnFromInstructions} {...draftProps}/></>:<><div className="settings-group"><h3>{t("settings.instructions.title")}</h3>{instructionNotice?<p role="status" className="settings-feedback">{text(instructionNotice)}</p>:null}<div className="settings-card"><div className="settings-row"><div><h4>{t("settings.instructions.codex")}</h4><p>{t("settings.instructions.entryHelp")}</p></div><a className="settings-entry" href="/settings?section=personalization&view=instructions" onClick={event=>{event.preventDefault();navigate('/settings?section=personalization&view=instructions');}}>{t("settings.instructions.edit")}</a></div></div></div><ConfigSettings key="memory" mode="memory" projects={projects} {...draftProps}/></>:section==='web'?<WebSettings onChanged={onChanged}/>:<InstalledPlugins/>}
+      {section==='general'?<><BrowserGeneral/>{nativeSettings?<ConfigSettings key="speed" mode="speed" projects={projects} {...draftProps}/>:native?.reason?<p role="status" className="muted small">{native.reason}</p>:null}</>:section==='usage'?<>{nativeUsage?<AccountUsagePanel/>:!adapters.length&&!agentsChecking?<p className="muted">{t('account.unavailable')}</p>:null}
+          {adapters.map(agent=><section className="settings-group" key={agent.id}><h3>{agent.label}</h3><div className="settings-card"><div className="settings-row">
+            {agent.available&&(agent.operations?.usage?.state==='supported'||legacyAcp(agent.id,agent))?
+              <ConversationUsageButton target={{agentId:agent.id,label:agent.label,phase:'account',usage:agent.operations?.usage}}/>:
+              <p className="muted">{agent.reason??agent.operations?.usage?.reason??t('account.unavailable')}</p>}
+          </div></div></section>)}</>:section==='configuration'?nativeSettings?<ConfigSettings key="config" projects={projects} {...draftProps}/>:null:section==='personalization'?nativeSettings?instructions?<><a className="settings-back" href="/settings?section=personalization" onClick={event=>{event.preventDefault();navigate('/settings?section=personalization');}}>{t("settings.instructions.back")}</a><InstructionsSettings projects={projects} onReturn={returnFromInstructions} {...draftProps}/></>:<><div className="settings-group"><h3>{t("settings.instructions.title")}</h3>{instructionNotice?<p role="status" className="settings-feedback">{text(instructionNotice)}</p>:null}<div className="settings-card"><div className="settings-row"><div><h4>{t("settings.instructions.codex")}</h4><p>{t("settings.instructions.entryHelp")}</p></div><a className="settings-entry" href="/settings?section=personalization&view=instructions" onClick={event=>{event.preventDefault();navigate('/settings?section=personalization&view=instructions');}}>{t("settings.instructions.edit")}</a></div></div></div><ConfigSettings key="memory" mode="memory" projects={projects} {...draftProps}/></>:null:section==='web'?<WebSettings onChanged={onChanged} agents={agents} nativeSettings={nativeSettings}/>:<>{nativeSettings?<InstalledPlugins nativePlugins={agents===null}/>:null}{plugins.map(agent=><AgentNativePlugins key={agent.id} agent={agent}/>)}</>}
       </div></div></section>
     </div>
     <dialog ref={leaveDialog} className="restart-dialog" aria-labelledby="leave-settings-title" onCancel={event=>{event.preventDefault();if(!saving)setPending(null);}}>

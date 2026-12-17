@@ -29,7 +29,7 @@ test('send preference defaults safely and reports storage failures',t=>{
   t.mock.method(storage,'getItem',()=>{throw Error('storage blocked');});assert.equal(readSendShortcut(),'enter');
 });
 
-test('desktop shortcuts protect Shift, IME and mobile Enter for both modes',()=>{
+test('desktop shortcuts protect Shift, IME and mobile Enter for both modes',t=>{
   const enter={key:'Enter',shiftKey:false,ctrlKey:false,metaKey:false,isComposing:false,keyCode:13};
   for(const [event,mobile,shortcut,want] of [
     [enter,false,'enter',true],
@@ -44,6 +44,16 @@ test('desktop shortcuts protect Shift, IME and mobile Enter for both modes',()=>
       [{...enter,ctrlKey:true,metaKey:true},true,shortcut,false],
     ]),
   ] as const)assert.equal(shouldSubmit(event as typeof enter,{mobile:mobile as boolean,shortcut:shortcut as 'enter'|'mod-enter'}),want,JSON.stringify({event,mobile,shortcut}));
+  let reads=0;
+  const storage=Object.getOwnPropertyDescriptor(globalThis,'localStorage');
+  Object.defineProperty(globalThis,'localStorage',{configurable:true,value:{getItem:()=>{reads++;return 'mod-enter';}}});
+  t.after(()=>{if(storage)Object.defineProperty(globalThis,'localStorage',storage);else Reflect.deleteProperty(globalThis,'localStorage');});
+  assert.equal(shouldSubmit({...enter,key:'a'},{mobile:false}),false);
+  assert.equal(shouldSubmit({...enter,isComposing:true},{mobile:false}),false);
+  assert.equal(shouldSubmit(enter,{mobile:true}),false);
+  assert.equal(reads,0);
+  assert.equal(shouldSubmit(enter,{mobile:false}),false);
+  assert.equal(reads,1);
 });
 
 test('fresh and legacy clients use the same project grouping and preserve directory folds',t=>{
